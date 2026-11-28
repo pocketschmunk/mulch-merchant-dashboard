@@ -2,7 +2,7 @@ import type { Route, Store, Session, Access } from '../types';
 export const routes: Route[] = [
   { path: '', title: 'Home', group: 'Home', description: 'Your money, when you need it' },
   { path: 'analytics/overview', title: 'Overview', group: 'Analytics', description: 'Collected revenue and checkout performance.' },
-  { path: 'analytics/orders', title: 'Orders', group: 'Analytics', description: 'Confirmed payments and Shopify order evidence.' },
+  { path: 'analytics/orders', title: 'Orders', group: 'Analytics', description: 'Verified fee-ledger payment evidence. Shopify imports stay in Store & Shopify.' },
   { path: 'analytics/abandoned', title: 'Abandoned checkouts', group: 'Analytics', description: 'Where customers leave before payment.' },
   { path: 'subscriptions/setup', title: 'Setup', group: 'Subscriptions', description: 'Customer subscription rules, separate from your Mulch membership.', premium: true },
   { path: 'subscriptions/portal', title: 'Portal', group: 'Subscriptions', description: 'Customer self-service and cancellation preferences.', premium: true },
@@ -15,7 +15,7 @@ export const routes: Route[] = [
   { path: 'checkout/surveys', title: 'Surveys', group: 'Checkout', description: 'Ask useful post-purchase questions.' },
   { path: 'checkout/tests', title: 'Tests', group: 'Checkout', description: 'Compare owned Mulch designs only; drafts do not allocate traffic.' },
   { path: 'settings/general', title: 'General', group: 'Settings', description: 'Checkout preferences, domains and support details.' },
-  { path: 'settings/shopify', title: 'Store & Shopify', group: 'Settings', description: 'Verify ownership through the server-bound connection flow.' },
+  { path: 'settings/shopify', title: 'Store & Shopify', group: 'Settings', description: 'Server-verified ownership and explicit read-only product/order sync.' },
   { path: 'settings/payments', title: 'Payments', group: 'Settings', description: 'Merchant-owned payments. Verification before collection.' },
   { path: 'settings/shipping', title: 'Shipping', group: 'Settings', description: 'Country and rate drafts, before activation.' },
   { path: 'settings/integrations', title: 'Integrations', group: 'Settings', description: 'Saved tracking identifiers are not verified delivery.' },

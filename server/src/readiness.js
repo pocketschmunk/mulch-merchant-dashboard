@@ -1,14 +1,16 @@
 import { PREMIUM_KINDS } from './validation.js';
 
 const NOT_READY = 'The external provider/deployment runtime is not implemented or verified; drafts do not enable live operations.';
-export function capabilities(plan) {
+export function capabilities(plan, store) {
   const data = {
     configuration: { available: true }, analytics: { available: true },
     'checkout-design': { available: true }, 'thank-you': { available: true }, offer: { available: true },
     discount: { available: true }, 'buy-link': { available: true }, survey: { available: true },
     experiment: { available: true }, general: { available: true }, shipping: { available: true }, integration: { available: true },
     checkoutActivation: { available: false, reason: NOT_READY }, livePayments: { available: false, reason: NOT_READY },
-    shopifyConnection: { available: false, reason: 'Verified Shopify OAuth and paid-order synchronization adapters are not configured.' },
+    shopifyConnection: store?.readiness?.shopify === 'verified'
+      ? { available: true, reason: 'Provider ownership verified for read-only products and recent orders. Paid-order write-back and payment activation remain unavailable.' }
+      : { available: false, reason: 'Authorize Shopify ownership before syncing read-only products and recent orders. Paid-order write-back is not implemented.' },
     storeReview: { available: false, reason: 'A verified review adapter is not configured.' },
     pixelDelivery: { available: false, reason: NOT_READY }, customerCheckout: { available: false, reason: NOT_READY },
     customerPortalRuntime: { available: false, reason: NOT_READY }, renewalRuntime: { available: false, reason: NOT_READY },
@@ -25,7 +27,7 @@ export function capabilities(plan) {
 export function setupChecks(store, fees) {
   return [
     { id: 'plan', label: 'Paid Mulch plan', status: 'verified', detail: `An active paid ${store.plan === 'premium' ? 'Premium' : 'Standard'} membership is bound to this store; its proof is checked on every request.` },
-    { id: 'shopify', label: 'Shopify ownership', status: 'blocked', detail: 'Shop domain saved as a declaration only. Verified Shopify OAuth is not configured.' },
+    { id: 'shopify', label: 'Shopify ownership', status: store.readiness.shopify === 'verified' ? 'verified' : 'blocked', detail: store.readiness.shopify === 'verified' ? 'Provider shop identity and read-only authorization are verified. Product/order snapshots are visible in Store & Shopify; this does not verify payment processing or order write-back.' : 'A saved shop domain is not ownership proof. Complete Shopify authorization from Store & Shopify.' },
     { id: 'country', label: 'Merchant country', status: 'configured', detail: 'Country is saved; provider identity/country verification has not been implemented.' },
     { id: 'consent', label: 'Tax-inclusive fee consent', status: store.readiness.consent ? 'verified' : 'missing', detail: store.readiness.consent ? 'Current policy acceptance is durably recorded. This does not verify a payment connection.' : 'Accept the current 2.8% → 1.5% → 0.5% fee policy.' },
     { id: 'payments', label: 'Connected merchant payments', status: 'blocked', detail: 'Merchant-owned per-store Whop onboarding remains blocked until verified upstream ownership/country evidence and fee-service configuration exist. No legacy API-key/business-ID shortcut.' },

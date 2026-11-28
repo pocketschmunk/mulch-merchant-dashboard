@@ -11,5 +11,5 @@
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "test:postgres": "node --test --test-concurrency=1 tests/postgres.test.mjs"
   },
-  "dependencies": { "pg": "8.23.1", "@mulch/merchant-fees": "workspace:*" }
+  "dependencies": { "pg": "8.23.1", "@mulch/merchant-fees": "workspace:*", "@shopify/admin-api-client": "2.0.1" }
 }

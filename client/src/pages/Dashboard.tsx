@@ -7,6 +7,7 @@ import { Badge, Empty, Loading, Notice, Panel, money } from '../components/UI';
 import { ResourceManager } from '../components/ResourceManager';
 import { Connections, Overview, Records, SetupCheck } from './Operations';
 import { HelpPage, ToolsPage } from './Help';
+import { ShopifyIntegration } from './Shopify';
 import { PlanCards, StoreCreator } from './Purchase';
 export const configKindsByRoute: Record<string, ResourceKind[]> = {
   'subscriptions/setup': ['subscription-rule'], 'subscriptions/portal': ['portal', 'cancel-flow'],
@@ -17,7 +18,7 @@ export const configKindsByRoute: Record<string, ResourceKind[]> = {
 export const screenTypes: Record<string, string> = {
   '': 'overview', 'analytics/overview': 'overview', 'analytics/orders': 'orders', 'analytics/abandoned': 'abandoned',
   ...Object.fromEntries(Object.keys(configKindsByRoute).map(path => [path, 'configuration'])),
-  'subscriptions/subscribers': 'subscribers', 'settings/shopify': 'connections', 'settings/payments': 'connections',
+  'subscriptions/subscribers': 'subscribers', 'settings/shopify': 'shopify', 'settings/payments': 'connections',
   'settings/ai-mcp': 'ai-mcp', 'settings/billing': 'billing', 'settings/stores': 'stores', 'settings/setup-check': 'setup-check', tools: 'tools', help: 'help',
 };
 function Billing({ storeId, api }: { storeId: string; api: Requester }) {
@@ -32,10 +33,11 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
   if (resources) return <div className="stack">{route.path === 'subscriptions/recovery' && <Records storeId={storeId} api={api} endpoint="recovery" title="Failed-renewal evidence" description="Recovery history appears only after verified renewals and failed-payment evidence." />}{resources.map(kind => <ResourceManager key={kind} kind={kind} storeId={storeId} csrf={csrf} api={api} premium={premium} designs={bootstrap.resources['checkout-design'] ?? []} onChanged={onChanged} />)}</div>;
   switch (route.path) {
     case '': case 'analytics/overview': return <Overview bootstrap={bootstrap} full={route.path !== ''} />;
-    case 'analytics/orders': return <><Notice>Order synchronization and refund operations need verified provider evidence. No one-click refund control is enabled without a real reconciled refund runtime.</Notice><Records storeId={storeId} api={api} endpoint="orders" title="Orders" description="Confirmed payment and order-sync records will appear here when available." /></>;
+    case 'analytics/orders': return <><Notice>These Orders are verified fee-ledger payment evidence. Shopify read-only imports remain separate in Store &amp; Shopify and do not prove Mulch-captured payment or fulfillment. No one-click refund control is enabled without a real reconciled refund runtime.</Notice><Records storeId={storeId} api={api} endpoint="orders" title="Orders" description="Confirmed fee-ledger payment records will appear here when available." /></>;
     case 'analytics/abandoned': return <Records storeId={storeId} api={api} endpoint="abandoned" title="Abandoned checkouts" description="Recorded checkout sessions without confirmed payment appear here." />;
     case 'subscriptions/subscribers': return <Records storeId={storeId} api={api} endpoint="subscribers" title="Subscribers" description="Only real customer subscriptions are listed; Mulch SaaS membership is separate." />;
-    case 'settings/shopify': case 'settings/payments': return <Connections bootstrap={bootstrap} csrf={csrf} api={api} type={route.path.endsWith('shopify') ? 'shopify' : 'payments'} onChanged={onChanged} />;
+    case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api} />;
+    case 'settings/payments': return <Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" onChanged={onChanged} />;
     case 'settings/setup-check': return <SetupCheck storeId={storeId} api={api} />;
     case 'settings/ai-mcp': return <Panel title="AI & MCP readiness"><Empty title="No verified AI or MCP runtime">This observed settings destination does not promise an AI feature, agent connection or API. Capabilities, consent, server authorization and owner activation need a separate implementation definition. No fabricated connection control is shown.</Empty></Panel>;
     case 'settings/billing': return <Billing storeId={storeId} api={api} />;

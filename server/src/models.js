@@ -38,12 +38,13 @@ export class Models {
   }
   async publicStore(row) {
     const fees = await this.fees.summary(row.id);
+    const shopify = this.shopify ? await this.shopify.status(row) : null;
     return {
       id: row.id, name: row.name, shopDomain: row.shop_domain, country: row.country,
       plan: row.plan, planStatus: 'active',
-      // Domain/country declarations, operator notes, and old fee-service readiness
-      // flags are not provider evidence. OAuth/review runtime remains unconfigured.
-      readiness: { shopify: 'unconnected', payments: 'unconnected', storeReview: 'pending', consent: row.consent === true },
+      // Only the verified provider connection, not the declared shop domain,
+      // supplies Shopify ownership evidence. Payment engines remain separate.
+      readiness: { shopify: shopify?.connected === true ? 'verified' : 'unconnected', payments: 'unconnected', storeReview: 'pending', consent: row.consent === true },
       lifetimeGrossMinor: fees.lifetimeGrossMinor, earnedBasisPoints: fees.earnedBasisPoints
     };
   }

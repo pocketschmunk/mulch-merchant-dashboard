@@ -5,6 +5,7 @@ import { premium } from './validation.js';
 import { PLANS, TIERS } from './fees.js';
 import { capabilities, setupChecks } from './readiness.js';
 import { securityHeaders, serveStatic } from './static.js';
+import { createShopify } from './shopify.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -25,14 +26,34 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
+  const shopify = suppliedShopify ?? createShopify({ pool, env, models });
+  models.shopify = shopify;
   const server = createServer(async (req, res) => {
     securityHeaders(res, env);
     try {
       const url = new URL(req.url, 'http://application.invalid');
       const pathname = url.pathname;
+      if (pathname === '/api/shopify/callback') {
+        if (req.method !== 'GET') fail('not_found', 'API route not found.', 404);
+        // Provider signature verification is independent of browser Origin/CSRF.
+        // This route never creates a session or bypasses the purchased-store gate.
+        shopify.validateCallback(url);
+        const session = await auth.session(req);
+        if (!session?.user) fail('unauthenticated', 'Return to Mulch and sign in before authorizing this store.', 401);
+        const access = await entitlements.refresh(session.user);
+        if (access?.hasAccess !== true) fail('subscription_required', 'An active paid membership is required before claiming a Shopify store.', 402);
+        await shopify.callback(req, url, session);
+        res.writeHead(303, { Location: '/dashboard/settings/shopify', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
+        return res.end();
+      }
+      if (pathname === '/api/shopify/webhooks') {
+        if (req.method !== 'POST') fail('not_found', 'API route not found.', 404);
+        await shopify.webhook(req);
+        return send(res, 200, { ok: true });
+      }
       if (req.method === 'GET' && pathname === '/healthz') return send(res, 200, { ok: true, sourceOnly: true });
       if (req.method === 'GET' && pathname === '/api/public-config') return send(res, 200, {
         brand: 'Mulch Checkout', authMode: 'email', authConfigured: auth.configured === true,
@@ -69,6 +90,16 @@ export function createApp({ pool, env = process.env, auth, entitlements }) {
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'shopify' && part && !resourceId && !action) {
+        if (req.method === 'GET' && part === 'status') return send(res, 200, await shopify.status(row));
+        if (req.method === 'GET' && part === 'products') return send(res, 200, await shopify.products(row));
+        if (req.method === 'GET' && part === 'orders') return send(res, 200, await shopify.orders(row));
+        if (req.method === 'POST' && part === 'sync') {
+          object(await readBody(req), []);
+          return send(res, 200, await shopify.sync(session, row));
+        }
+        fail('not_found', 'API route not found.', 404);
+      }
       if (section === 'resources' && part) {
         if (!resourceId && !action && req.method === 'GET') return send(res, 200, { items: await models.resources(row, part) });
         if (!resourceId && !action && req.method === 'POST') return send(res, 201, { item: await models.saveResource(session.user, storeId, part, await readBody(req)) });
@@ -88,7 +119,7 @@ export function createApp({ pool, env = process.env, auth, entitlements }) {
           object(body, ['shopDomain'], ['shopDomain']);
           const { domain } = await import('./security.js');
           if (domain(body.shopDomain) !== row.shop_domain) fail('invalid_input', 'Connect only the shop domain bound to this store.');
-          fail('connection_not_configured', 'Verified Shopify OAuth and ownership adapters are not configured. No external authorization URL was invented.', 503);
+          return send(res, 200, await shopify.begin(session, row));
         }
         if (part === 'payments') {
           object(body, ['action'], ['action']);
@@ -102,7 +133,7 @@ export function createApp({ pool, env = process.env, auth, entitlements }) {
       switch (section) {
         case 'bootstrap': {
           const [store, resources, analytics, fees] = await Promise.all([models.publicStore(row), models.resourcesForBootstrap(row), models.analytics(row), models.fees.summary(storeId)]);
-          return send(res, 200, { store, user: publicUser(session.user), resources, analytics, fees, capabilities: capabilities(row.plan) });
+          return send(res, 200, { store, user: publicUser(session.user), resources, analytics, fees, capabilities: capabilities(row.plan, store) });
         }
         case 'analytics': {
           for (const key of url.searchParams.keys()) if (key !== 'period') fail('invalid_input', 'Only the analytics period query is supported.');

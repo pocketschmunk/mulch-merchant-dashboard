@@ -32,3 +32,24 @@ export interface Order {
   id: string; orderReference: string; status: string; grossMinor: string; refundedMinor: string;
   paidAt: string | null; source: 'verified-fee-ledger'; shopifyFulfillmentVerified: boolean;
 }
+
+// Shopify imports are read-only provider snapshots, never fee-ledger payment evidence.
+export interface ShopifyStatus {
+  configured: boolean; connected: boolean; status: string; shopDomain: string; shopId?: string;
+  apiVersion: string; scopes: string[]; orderWindowDays: 60;
+  sync: { state: string; lastSyncedAt: string | null; products: number; orders: number; truncated?: boolean; message?: string };
+}
+export interface ShopifyProduct {
+  id: string; title: string; handle: string; status: string; updatedAt: string;
+}
+export interface ShopifyMoney { amount: string; currencyCode: string }
+export interface ShopifyOrder {
+  id: string; name: string; createdAt: string; updatedAt: string; currencyCode: string;
+  displayFinancialStatus: string | null; displayFulfillmentStatus: string;
+  currentTotalPrice: ShopifyMoney; currentSubtotalPrice: ShopifyMoney; currentTotalTax: ShopifyMoney;
+  source: 'shopify-read-only';
+  mulchPaymentVerified: false; shopifyFulfillmentVerified: false;
+}
+export interface ShopifySnapshots<T> {
+  items: T[]; truncated?: boolean; message?: string; total?: number; lastSyncedAt?: string | null;
+}

@@ -1,0 +1,152 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from 'node:crypto';
+import { fail } from './security.js';
+
+export const API_VERSION = '2026-10';
+export const SCOPES = Object.freeze(['read_products', 'read_orders']);
+export const TEST_SHOP = 'mulch-integration-test.myshopify.com';
+export const digest = value => createHash('sha256').update(value).digest('hex');
+export const opaque = () => randomBytes(32).toString('base64url');
+export const validOpaque = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value) && Buffer.from(value, 'base64url').toString('base64url') === value;
+export function exactShop(value) {
+  if (typeof value !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(value) || value !== TEST_SHOP) {
+    fail('shopify_shop_invalid', 'This Shopify shop is not allowed.', 400);
+  }
+  return value;
+}
+export function shopifyConfiguration(env = {}) {
+  try {
+    const origin = new URL(env.APP_ORIGIN);
+    if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash || origin.origin !== env.APP_ORIGIN) return { configured: false };
+    if (env.SHOPIFY_SYNC_ENABLED !== 'yes' || env.SHOPIFY_ALLOWED_SHOPS !== TEST_SHOP) return { configured: false };
+    const clientId = env.MULCH_SHOPIFY_CLIENT_ID;
+    const secret = env.MULCH_SHOPIFY_CLIENT_SECRET;
+    // App registration ID/secret are server-only, not an Admin connector token.
+    if (typeof clientId !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(clientId) || typeof secret !== 'string' || !/^[A-Za-z0-9_-]{16,256}$/.test(secret)) return { configured: false };
+    const encoded = env.MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY;
+    if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return { configured: false };
+    const key = Buffer.from(encoded, 'base64');
+    if (key.length !== 32 || key.toString('base64') !== encoded || key.equals(Buffer.alloc(32)) || encoded === secret) return { configured: false };
+    return { configured: true, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks`, clientId, secret, key };
+  } catch { return { configured: false }; }
+}
+export function requireConfigured(config) {
+  if (!config.configured) fail('shopify_not_configured', 'Shopify Store Sync is not configured. No connection is implied.', 503);
+}
+
+// Shopify's official Node ProcessedQuery serialization: decoded unique keys,
+// sorted alphabetically, URLSearchParams encoding with spaces as %20. Reject
+// duplicates first: do not normalize arrays or let first/last-value parsers differ.
+export function validateOAuth(url, config, now = Date.now()) {
+  requireConfigured(config);
+  const bad = () => fail('shopify_callback_invalid', 'The Shopify authorization callback is invalid or expired.', 400);
+  if (!(url instanceof URL) || url.pathname !== '/api/shopify/callback' || url.hash || url.search.length > 4096 || /%(?![0-9a-fA-F]{2})/.test(url.search)) bad();
+  const fields = new Map();
+  const allowed = new Set(['shop', 'code', 'state', 'timestamp', 'hmac', 'host']);
+  for (const [key, value] of url.searchParams) {
+    if (!allowed.has(key) || fields.has(key) || /[\u0000-\u001f\u007f\uFFFD]/.test(key + value)) bad();
+    fields.set(key, value);
+  }
+  for (const key of ['shop', 'code', 'state', 'timestamp', 'hmac']) if (!fields.has(key)) bad();
+  const hmac = fields.get('hmac');
+  if (!/^[0-9a-f]{64}$/.test(hmac)) bad();
+  const ordered = new URLSearchParams([...fields].filter(([key]) => key !== 'hmac').sort(([a], [b]) => a.localeCompare(b)));
+  const calculated = createHmac('sha256', config.secret).update(ordered.toString().replaceAll('+', '%20')).digest();
+  if (!timingSafeEqual(calculated, Buffer.from(hmac, 'hex'))) bad();
+  const timestamp = fields.get('timestamp');
+  if (!/^[1-9][0-9]{9}$/.test(timestamp) || Math.abs(now - Number(timestamp) * 1000) > 300000) bad();
+  exactShop(fields.get('shop'));
+  if (!validOpaque(fields.get('state')) || !/^[A-Za-z0-9_-]{1,512}$/.test(fields.get('code'))) bad();
+  if (fields.has('host')) {
+    const host = fields.get('host');
+    if (!/^[A-Za-z0-9_-]{1,512}={0,2}$/.test(host)) bad();
+    const decoded = Buffer.from(host, 'base64url').toString('utf8');
+    if (Buffer.from(decoded).toString('base64url') !== host.replace(/=+$/, '') || !/^(?:[a-z0-9-]+\.myshopify\.com\/admin|admin\.shopify\.com\/store\/[a-z0-9-]+)$/.test(decoded)) bad();
+    // host is authenticated but never used for redirection or outbound targets.
+  }
+  return { shop: fields.get('shop'), code: fields.get('code'), state: fields.get('state') };
+}
+export function encryptToken(key, token, shop, storeId, use) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(`mulch-shopify:v1:${shop}:${storeId}:${use}`));
+  const encrypted = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  return ['v1', iv.toString('base64'), cipher.getAuthTag().toString('base64'), encrypted.toString('base64')].join('.');
+}
+export function decryptToken(key, encoded, shop, storeId, use) {
+  try {
+    const parts = encoded.split('.');
+    if (parts.length !== 4 || parts[0] !== 'v1') throw new Error();
+    const [iv, tag, ciphertext] = parts.slice(1).map(part => {
+      const bytes = Buffer.from(part, 'base64');
+      if (bytes.toString('base64') !== part) throw new Error();
+      return bytes;
+    });
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length > 4096) throw new Error();
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from(`mulch-shopify:v1:${shop}:${storeId}:${use}`));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch { fail('shopify_reauthorization_required', 'Shopify authorization must be renewed.', 409); }
+}
+// Only positive safe integer numbers or canonical decimal strings are accepted.
+// Strings preserve provider IDs that cannot be represented safely as numbers.
+export function privacyResourceId(value) {
+  if (Number.isSafeInteger(value) && value > 0) return String(value);
+  if (typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value)) return value;
+  fail('shopify_webhook_invalid', 'Invalid Shopify privacy resource identifier.', 401);
+}
+function privacyOrderIds(value) {
+  if (!Array.isArray(value) || value.length > 1000) fail('shopify_webhook_invalid', 'Invalid Shopify privacy order list.', 401);
+  return [...new Set(value.map(id => `gid://shopify/Order/${privacyResourceId(id)}`))].sort();
+}
+export async function signedWebhook(req, config) {
+  requireConfigured(config);
+  const bad = () => fail('shopify_webhook_invalid', 'Invalid Shopify webhook signature or headers.', 401);
+  const names = ['x-shopify-hmac-sha256', 'x-shopify-shop-domain', 'x-shopify-topic', 'x-shopify-webhook-id'];
+  // Node merges duplicate headers; inspect rawHeaders to reject that ambiguity.
+  for (const name of names) {
+    if (typeof req.headers[name] !== 'string') bad();
+    const count = (req.rawHeaders || []).filter((value, index) => index % 2 === 0 && value.toLowerCase() === name).length;
+    if (count > 1) bad();
+  }
+  const signature = req.headers[names[0]];
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(signature)) bad();
+  const supplied = Buffer.from(signature, 'base64');
+  if (supplied.length !== 32 || supplied.toString('base64') !== signature) bad();
+  const shop = exactShop(req.headers[names[1]]);
+  const topic = req.headers[names[2]];
+  if (!['app/uninstalled', 'customers/data_request', 'customers/redact', 'shop/redact'].includes(topic)) fail('shopify_webhook_topic_invalid', 'Webhook topic is not supported.', 400);
+  const id = req.headers[names[3]];
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) bad();
+  if (!/^application\/json(?:\s*;.*)?$/i.test(req.headers['content-type'] || '')) bad();
+  const length = req.headers['content-length'];
+  if (length !== undefined && (!/^[0-9]+$/.test(length) || Number(length) > 65536)) fail('body_too_large', 'Webhook body exceeds 64 KiB.', 413);
+  let size = 0; const chunks = [];
+  for await (const chunk of req) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > 65536) fail('body_too_large', 'Webhook body exceeds 64 KiB.', 413);
+    chunks.push(bytes);
+  }
+  const body = Buffer.concat(chunks);
+  const calculated = createHmac('sha256', config.secret).update(body).digest();
+  if (!timingSafeEqual(calculated, supplied)) bad();
+  // The HMAC signs the body, not the delivery headers. Corroborate the topic's
+  // identity and retain only validated obligation IDs, never the raw payload,
+  // customer ID, email, phone, name or other customer-profile fields.
+  let payload;
+  try { payload = JSON.parse(body.toString('utf8')); } catch { bad(); }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) bad();
+  if (topic !== 'app/uninstalled' && payload.shop_domain !== shop) bad();
+  if (topic === 'app/uninstalled' && ('shop_id' in payload || 'customer' in payload)) bad();
+  if (topic === 'shop/redact' && Object.keys(payload).some(key => !['shop_id', 'shop_domain'].includes(key))) bad();
+  if (topic.startsWith('customers/') && (!payload.customer || typeof payload.customer !== 'object' || Array.isArray(payload.customer))) bad();
+  let privacy = {};
+  if (topic === 'customers/data_request') {
+    if (!payload.data_request || typeof payload.data_request !== 'object' || Array.isArray(payload.data_request)) bad();
+    privacy = { requestId: privacyResourceId(payload.data_request.id), orderIds: privacyOrderIds(payload.orders_requested) };
+  }
+  if (topic === 'customers/redact') privacy = { orderIds: privacyOrderIds(payload.orders_to_redact) };
+  const shopId = topic === 'app/uninstalled' ? payload.id : payload.shop_id;
+  return { shop, topic, id, shopId: `gid://shopify/Shop/${privacyResourceId(shopId)}`, ...privacy };
+}

@@ -67,6 +67,9 @@ function sandboxAuth(base, pool) {
       if (!allowed(body?.email)) fail('sandbox_account_restricted', 'This sandbox is restricted to the approved test account.', 403);
     } else if (url.pathname === '/api/auth/verify-email' || url.pathname === '/api/auth/reset-password') {
       await ensureTokenBelongsToTarget(body);
+    } else if (url.pathname === '/api/auth/logout') {
+      const current = await base.session(req);
+      if (current && !allowed(current.user?.email)) fail('sandbox_account_restricted', 'This sandbox is restricted to the approved test account.', 403);
     }
     return base.handle(req, res, url, body);
   }

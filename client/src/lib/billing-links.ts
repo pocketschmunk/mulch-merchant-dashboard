@@ -1,4 +1,4 @@
-const sandbox = import.meta.env.VITE_MULCH_SANDBOX === 'yes';
+const sandbox = import.meta.env?.VITE_MULCH_SANDBOX === 'yes';
 
 function checkedSandboxUrl(value: unknown): string | null {
   if (typeof value !== 'string' || !value) return null;
@@ -13,7 +13,7 @@ function checkedSandboxUrl(value: unknown): string | null {
 
 export function billingLink(plan: 'standard' | 'premium'): string | null {
   if (!sandbox) return `https://pay.mulchcheckout.com/?plan=${plan}`;
-  return checkedSandboxUrl(plan === 'standard' ? import.meta.env.VITE_MULCH_SANDBOX_STANDARD_URL : import.meta.env.VITE_MULCH_SANDBOX_PREMIUM_URL);
+  return checkedSandboxUrl(plan === 'standard' ? import.meta.env?.VITE_MULCH_SANDBOX_STANDARD_URL : import.meta.env?.VITE_MULCH_SANDBOX_PREMIUM_URL);
 }
 
 export const sandboxBilling = sandbox;

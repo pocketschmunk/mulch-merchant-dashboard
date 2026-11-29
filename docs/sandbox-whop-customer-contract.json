@@ -1,0 +1,4797 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Sandbox Whop customer checkout contract",
+    "version": "2026-11-29",
+    "description": "Official current v1 endpoint schema extracts with additional integration constraints. No actual sandbox resource identifiers, credentials, or customer data are stored."
+  },
+  "servers": [
+    {
+      "url": "https://sandbox-api.whop.com/api/v1",
+      "description": "Only authorized sandbox execution target"
+    }
+  ],
+  "x-contract": {
+    "researched_at": "2026-11-29",
+    "api_version_date": "2026-11-23-3",
+    "observed_current_documentation_date": "2026-11-25",
+    "pin_evidence": {
+      "url": "https://docs.whop.com/developer/api/versioning",
+      "explanation": "Target date is a published release. Subsequent documented 2026-11-25 release changes account reserves, not checkout configurations, payments, webhook input, or event envelopes. This document does not claim a live sandbox response was inspected."
+    },
+    "preserve_existing_resources": [
+      "Standard subscription",
+      "Premium subscription",
+      "Existing billing webhook",
+      "Existing billing input and mapping"
+    ],
+    "authorization_headers": {
+      "Authorization": "Bearer <protected-existing-sandbox-key>",
+      "Api-Version-Date": "2026-11-23-3",
+      "Content-Type": "application/json"
+    },
+    "idempotency_header": {
+      "name": "Idempotency-Key",
+      "applies_to": [
+        "POST /checkout_configurations",
+        "POST /webhooks"
+      ],
+      "instruction": "Reuse for the same request and unchanged body; use a different key for a different order attempt or registration."
+    },
+    "checkout_create_example": {
+      "account_id": "biz_REPLACE_WITH_EXISTING_SANDBOX_ACCOUNT",
+      "mode": "payment",
+      "metadata": {
+        "integration": "mulch-shopify-customer",
+        "environment": "sandbox",
+        "order_ref": "REPLACE_WITH_SERVER_ORDER_REFERENCE",
+        "attempt_ref": "REPLACE_WITH_SERVER_ATTEMPT_REFERENCE"
+      },
+      "variant": {
+        "account_id": "biz_REPLACE_WITH_EXISTING_SANDBOX_ACCOUNT",
+        "title": "Mulch customer sandbox purchase - USD 10",
+        "billing_type": "one_time",
+        "initial_price": 10.0,
+        "currency": "usd",
+        "release_method": "buy_now",
+        "visibility": "hidden",
+        "force_create_new_plan": true,
+        "stock": 1,
+        "unlimited_stock": false
+      }
+    },
+    "checkout": {
+      "sdk_minimum_inline_variant_version": "2.7.0",
+      "required_by_application": [
+        "account_id",
+        "mode",
+        "variant.account_id",
+        "variant.billing_type",
+        "variant.initial_price",
+        "variant.currency",
+        "variant.force_create_new_plan"
+      ],
+      "published_request_required_array_present": false,
+      "mutually_exclusive": [
+        "variant",
+        "variant_id"
+      ],
+      "inline_product_object_supported": false,
+      "product_id_required": false,
+      "optional_existing_product_path": "variant.product_id",
+      "initial_price_unit": "major currency units; 10.0 is USD 10, not USD 0.10",
+      "metadata_copied_from": "top-level checkout metadata",
+      "metadata_copied_to": [
+        "payments",
+        "memberships"
+      ],
+      "variant_metadata_copy_not_documented": true,
+      "save_response_fields": [
+        "id",
+        "account_id",
+        "mode",
+        "variant.id",
+        "variant.billing_type",
+        "variant.currency",
+        "variant.initial_price",
+        "purchase_url"
+      ],
+      "purchase_url_required_host": "sandbox.whop.com",
+      "response_status": 200
+    },
+    "webhook_create_example": {
+      "resource_id": "biz_REPLACE_WITH_EXISTING_SANDBOX_ACCOUNT",
+      "title": "Sandbox mulch customer payment succeeded",
+      "url": "https://REPLACE_WITH_PUBLIC_HTTPS_HOST/webhooks/whop/customer",
+      "events": [
+        "payment.succeeded"
+      ],
+      "enabled": true,
+      "child_resource_events": false,
+      "api_version_date": "2026-11-23-3"
+    },
+    "webhook": {
+      "response_status": 200,
+      "owner_input": "resource_id",
+      "list_account_filter": "account_id",
+      "api_version_input_allowed": false,
+      "new_webhook_api_version": "v1",
+      "api_version_input_removed_since": "2026-08-12",
+      "required_create_field": "url",
+      "signing_secret_response_field": "webhook_secret",
+      "signing_secret_later_api_key_reads": "null",
+      "child_resource_events_false_reason": "Receive own account events, not only subaccount events",
+      "list_example_relative_url": "/webhooks?account_id=biz_REPLACE_WITH_EXISTING_SANDBOX_ACCOUNT&first=100",
+      "list_cursor": "page_info.end_cursor",
+      "list_continue_when": "page_info.has_next_page == true",
+      "list_metadata_does_not_recover_secret": true
+    },
+    "verified_endpoint_permissions": {
+      "POST /checkout_configurations": [
+        "checkout_configuration:create"
+      ],
+      "GET /payments/{id}": [
+        "payment:basic:read"
+      ],
+      "POST /webhooks": [
+        "developer:manage_webhook"
+      ],
+      "GET /webhooks": [
+        "developer:manage_webhook"
+      ],
+      "checkout_response_metadata_visibility": [
+        "checkout_configuration:basic:read"
+      ]
+    },
+    "unsupported_guessed_permission_names": [
+      "checkout_configuration:basic:create",
+      "webhook:basic:create"
+    ],
+    "event_documented_required_permissions": [
+      "payment:basic:read",
+      "plan:basic:read",
+      "access_pass:basic:read",
+      "member:email:read",
+      "member:basic:read",
+      "member:phone:read",
+      "promo_code:basic:read",
+      "shipment:basic:read",
+      "payment:dispute:read",
+      "payment:resolution_center_case:read",
+      "webhook_receive:payments"
+    ],
+    "event_permission_uncertainty": "Current event reference labels all listed actions Required permissions. Exact narrower minimal delivery grants are not verified; do not assert that the endpoint permissions plus webhook_receive:payments alone suffice for full event delivery.",
+    "inline_create_permission_uncertainty": "The published create endpoint declares only checkout_configuration:create. No additional plan:create/product-create permission is documented for this inline flow, and runtime grants were not tested.",
+    "credential_grants_verified": false,
+    "read_only_key_sufficiency": "A truly read-only key lacks checkout_configuration:create and developer:manage_webhook. Existing billing key may have broader grants; do not infer its role from its name or purpose.",
+    "optional_permissions_preflight": {
+      "method": "GET",
+      "path": "/permissions",
+      "query": {
+        "resource_id": "biz_REPLACE_WITH_EXISTING_SANDBOX_ACCOUNT",
+        "actions": "checkout_configuration:create,developer:manage_webhook,payment:basic:read,webhook_receive:payments"
+      },
+      "response_shape": {
+        "data": [
+          {
+            "action": "<requested-action>",
+            "granted": false
+          }
+        ]
+      },
+      "executed": false,
+      "api_keys_me_endpoint_documented": false
+    },
+    "signature": {
+      "standard": "Standard Webhooks",
+      "sdk_package": "@whop/sdk",
+      "latest_public_version_observed": "2.8.1",
+      "sdk_latest_observed_default_api_date": "2026-11-13-1",
+      "sdk_import": "@whop/sdk/helpers",
+      "sdk_function": "unwrapWebhook",
+      "sdk_call": "unwrapWebhook(rawBody, { headers, key: signingSecret })",
+      "sdk_key_argument": "Whole issued ws_ string unchanged; no caller base64 encoding or prefix stripping",
+      "sdk_generic_is_schema_validator": false,
+      "hmac_algorithm": "HMAC-SHA256",
+      "hmac_key": "UTF-8 literal bytes of full issued ws_ secret including prefix",
+      "signed_message": "webhook-id + \".\" + webhook-timestamp + \".\" + raw request body",
+      "required_headers": [
+        "webhook-id",
+        "webhook-timestamp",
+        "webhook-signature"
+      ],
+      "signature_header_format": "v1,<base64-HMAC>",
+      "timestamp_unit": "Unix seconds, string",
+      "timestamp_tolerance_seconds": 300,
+      "standardwebhooks_adapter": "new Webhook(Buffer.from(signingSecret, \"utf8\").toString(\"base64\")).verify(rawBody, headers)",
+      "manual_comparison": "Constant-time signature comparison; require a matching supported v1 signature",
+      "envelope_timestamp_is_signature_timestamp": false,
+      "source": "https://unpkg.com/@whop/sdk@2.8.1/dist/esm/helpers/verifyWebhook.mjs"
+    },
+    "event_acceptance": {
+      "type": "payment.succeeded",
+      "api_version": "v1",
+      "api_version_date": "2026-11-23-3",
+      "required_by_application": [
+        "id",
+        "account_id",
+        "data.id",
+        "data.account_id",
+        "data.checkout_configuration_id",
+        "data.variant_id",
+        "data.metadata.order_ref",
+        "data.metadata.attempt_ref",
+        "data.status",
+        "data.paid_at"
+      ],
+      "account_id_schema_nullable": true,
+      "account_id_application_rule": "Envelope and payment account must match protected expected sandbox account",
+      "payment_status": "paid",
+      "substatus_not_primary_payment_status": true,
+      "deduplicate_delivery_by": "webhook-id",
+      "deduplicate_fulfillment_by": [
+        "data.id",
+        "persisted order attempt"
+      ],
+      "verify_before_parse_and_side_effects": true,
+      "reconcile_via": "GET /payments/{data.id}",
+      "reject_or_reconcile": [
+        "unknown checkout",
+        "unknown customer-only variant",
+        "Standard/Premium subscription variant",
+        "missing/mismatched metadata",
+        "missing/mismatched account",
+        "null/unknown relevant money",
+        "unexpected discounts/refunds/currencies"
+      ],
+      "redirect_is_payment_evidence": false
+    },
+    "money": {
+      "schema": "#/components/schemas/Money",
+      "amount_type": "exact decimal string",
+      "amount_unit": "major units",
+      "usd10_example": {
+        "amount": "10.00",
+        "currency": "usd",
+        "decimals": 2,
+        "display_decimals": 2
+      },
+      "decimals": "Charge precision, not an amount multiplier",
+      "display_decimals": "Display precision, not an amount multiplier",
+      "price_field": "subtotal or expected variant line_items[].subtotal before discounts/tax/fees",
+      "merchant_total_field": "total excludes buyer fees, includes exclusive tax and applicable surcharge",
+      "buyer_paid_field": "amount_charged includes buyer fees, in buyer presentment currency; not reduced by refunds",
+      "merchant_net_field": "amount_after_fees",
+      "settlement_currency_field": "currency",
+      "buyer_total_without_buyer_fees_field": "presentment_total",
+      "tax_field": "tax_amount",
+      "buyer_tax_field": "presentment_tax_amount",
+      "refund_settlement_field": "refunded_amount",
+      "refund_presentment_field": "presentment_refunded_amount",
+      "gross_buyer_charge_is_always_ten_usd": false,
+      "null_is_zero": false,
+      "use_decimal_arithmetic": true,
+      "never_subtract_different_currencies": true
+    },
+    "sandbox_marker": {
+      "native_payment_field": null,
+      "v1_envelope_field": null,
+      "documented_sandbox_boolean": false,
+      "metadata_environment_is_provider_proof": false,
+      "binding": [
+        "explicit sandbox API base",
+        "separate sandbox Account API key",
+        "separate sandbox endpoint signing secret",
+        "expected account_id",
+        "persisted checkout_configuration_id",
+        "persisted customer-only variant_id",
+        "server-created order metadata"
+      ]
+    },
+    "legacy": {
+      "sdk_major_v2_is_webhook_api_version_v2": false,
+      "legacy_webhook_v2_v5_uses_standard_webhooks": false,
+      "legacy_webhook_v2_v5_sunset": "End of December 6, 2026 Pacific time",
+      "old_unpinned_v1_account_field": "company_id",
+      "v1_account_id_pin_since": "2026-08-14",
+      "variant_naming_current_since": "2026-10-27-2",
+      "retained_legacy_names": [
+        "plan_ ID prefix",
+        "plan:* permission scopes",
+        "plan.* event names",
+        "force_create_new_plan"
+      ]
+    },
+    "delivery": {
+      "respond_with": "2xx",
+      "respond_within_seconds": 5,
+      "delivery_guarantee": "at least once",
+      "retry_delivery_id_stable": true,
+      "ordering_guaranteed": false,
+      "durable_queue_before_ack_recommended": true
+    },
+    "runtime_tests_performed": false,
+    "blockers": [
+      "Protected sandbox key/account grants were not inspected or tested",
+      "Public HTTPS receiver and protected new webhook secret must be available before payment",
+      "Actual sandbox fee/tax and genuine webhook delivery remain untested",
+      "Narrower minimum event delivery permissions are not proven by published docs"
+    ],
+    "requested_new_customer_key": {
+      "protected_input_name": "MULCH_SANDBOX_CUSTOMER_CHECKOUT_API_KEY",
+      "leave_existing_billing_key_unchanged": true,
+      "verified_endpoint_minimum_actions": [
+        "checkout_configuration:create",
+        "developer:manage_webhook",
+        "payment:basic:read"
+      ],
+      "recommended_custom_actions_for_full_documented_event_and_checkout_metadata": [
+        "checkout_configuration:create",
+        "developer:manage_webhook",
+        "payment:basic:read",
+        "checkout_configuration:basic:read",
+        "plan:basic:read",
+        "access_pass:basic:read",
+        "member:email:read",
+        "member:basic:read",
+        "member:phone:read",
+        "promo_code:basic:read",
+        "shipment:basic:read",
+        "payment:dispute:read",
+        "payment:resolution_center_case:read",
+        "webhook_receive:payments"
+      ],
+      "recommendation_is_verified_absolute_minimum": false,
+      "do_not_add_undocumented_inline_create_actions": [
+        "plan:create",
+        "plan:basic:create",
+        "access_pass:create",
+        "access_pass:basic:create"
+      ],
+      "inline_variant_required_create_action_from_published_schema": "checkout_configuration:create",
+      "parent_reported_preflight": {
+        "checkout_create_status": 403,
+        "existing_billing_key_used": true,
+        "payment_charged": false,
+        "checkout_resource_created": false,
+        "observed_by_research_subagent": false
+      },
+      "note": "Conservative full documented-event scope set, not an assertion all ancillary reads are required by native event delivery. No extra inline product or variant create grant is published."
+    }
+  },
+  "x-source-documents": [
+    {
+      "label": "checkout_create",
+      "url": "https://docs.whop.com/api-reference/checkout-configurations/create-a-checkout-configuration",
+      "observed_schema_api_version_date": "2026-11-25",
+      "canonical_parsed_openapi_sha256": "2a9fd06d223b1ca9fb23f6fd6d2e660faed14eb57a6a8243ce6fca246231e208"
+    },
+    {
+      "label": "payment_retrieve",
+      "url": "https://docs.whop.com/api-reference/payments/retrieve-payment.md",
+      "observed_schema_api_version_date": "2026-11-25",
+      "canonical_parsed_openapi_sha256": "d584210825d50ea8818f0a41d2b0b01780d66508dfc08b79050f75fea5a894bb"
+    },
+    {
+      "label": "webhook_create",
+      "url": "https://docs.whop.com/api-reference/webhooks/create-webhook",
+      "observed_schema_api_version_date": "2026-11-25",
+      "canonical_parsed_openapi_sha256": "9c42a5237b19f5b30df1ac7356a9cf9b995c59b19370aeed4e7b160ef168b5c4"
+    },
+    {
+      "label": "webhook_list",
+      "url": "https://docs.whop.com/api-reference/webhooks/list-webhooks",
+      "observed_schema_api_version_date": "2026-11-25",
+      "canonical_parsed_openapi_sha256": "9a4d55b8f6b25a0345af6962b7fd9ad22501c7236e3332e190cf05415c6a347f"
+    },
+    {
+      "label": "public_openapi_event_and_optional_permissions_preflight",
+      "url": "https://api.whop.com/api/v1/openapi.json",
+      "observed_schema_api_version_date": "2026-11-07",
+      "downloaded_content_sha256": "b997af1153c74983ecb2b81bb0db22d69ed8294bb962683daea6f5d5781e71bc",
+      "note": "Public unauthenticated specification only, not a business API call. Event schema matched current v1 guide; Payment components below are from newer current endpoint documentation."
+    }
+  ],
+  "x-additional-sources": [
+    "https://docs.whop.com/developer/guides/sandbox",
+    "https://docs.whop.com/developer/quickstart.md",
+    "https://docs.whop.com/developer/api/versioning",
+    "https://docs.whop.com/developer/guides/webhooks",
+    "https://docs.whop.com/api-reference/payments/payment-succeeded",
+    "https://unpkg.com/@whop/sdk@2.8.1/dist/esm/helpers/verifyWebhook.mjs",
+    "https://unpkg.com/@whop/sdk@2.8.1/dist/esm/BaseClient.mjs",
+    "https://registry.npmjs.org/@whop/sdk/latest",
+    "https://docs.whop.com/api-reference/permissions/check-permissions",
+    "https://docs.whop.com/developer/guides/auth-scoping.md"
+  ],
+  "paths": {
+    "/checkout_configurations": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApiVersionDate"
+        }
+      ],
+      "post": {
+        "summary": "Create a checkout configuration",
+        "description": "Creates a reusable checkout configuration for an existing or inline variant. Send customers to its `purchase_url` to check out.",
+        "operationId": "createCheckoutConfiguration",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "example": {
+                  "account_id": "biz_xxxxxxxxxxxxxx",
+                  "variant_id": "plan_xxxxxxxxxxxxx"
+                },
+                "properties": {
+                  "account_id": {
+                    "description": "Account ID, prefixed `biz_`.",
+                    "example": "biz_xxxxxxxxxxxxxx",
+                    "type": "string"
+                  },
+                  "affiliate_code": {
+                    "description": "Affiliate code to apply to the checkout.",
+                    "example": "tanyacole",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "currency": {
+                    "description": "Currency used for setup-mode payment method availability.",
+                    "example": "usd",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "metadata": {
+                    "description": "Custom key-value metadata copied to payments and memberships.",
+                    "example": {
+                      "booking_source": "front_desk"
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "description": "Controls whether checkout charges the buyer immediately or saves payment details for later. Defaults to `payment`.",
+                    "enum": [
+                      "payment",
+                      "setup"
+                    ],
+                    "example": "payment",
+                    "type": "string"
+                  },
+                  "payment_method_configuration": {
+                    "description": "Payment method overrides for this checkout. `null` uses the variant or platform defaults.",
+                    "properties": {
+                      "disabled": {
+                        "description": "Payment method types explicitly disabled for checkout — the `type` values from the payment method types catalogue. Types Whop no longer offers, and the read-only `unknown` placeholder, are dropped.",
+                        "example": [
+                          "paypal"
+                        ],
+                        "items": {
+                          "$ref": "#/components/schemas/PaymentMethodTypes"
+                        },
+                        "type": "array"
+                      },
+                      "enabled": {
+                        "description": "Payment method types explicitly enabled for checkout — the `type` values from the payment method types catalogue. Types Whop no longer offers, and the read-only `unknown` placeholder, are dropped.",
+                        "example": [
+                          "card"
+                        ],
+                        "items": {
+                          "$ref": "#/components/schemas/PaymentMethodTypes"
+                        },
+                        "type": "array"
+                      },
+                      "include_platform_defaults": {
+                        "description": "Whether platform default payment methods are included.",
+                        "example": true,
+                        "type": "boolean"
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "redirect_url": {
+                    "description": "URL customers are sent to after checkout.",
+                    "example": "https://shinetime.example/thanks",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "three_ds_level": {
+                    "description": "3D Secure behavior for supported on-session card payments. `mandate_challenge` requires a 3DS challenge before payment processing; `mandate_if_required` mandates a challenge only when the payment processor requires it; `frictionless_if_required` uses the regular frictionless 3DS flow. Payments of $1,000 or more use `mandate_if_required` unless `mandate_challenge` is selected. Risk and authentication recovery requirements can override the preference. Applies in setup mode; `null` uses frictionless 3DS. Payment mode uses the variant policy.",
+                    "enum": [
+                      "mandate_challenge",
+                      "mandate_if_required",
+                      "frictionless_if_required",
+                      null
+                    ],
+                    "example": "frictionless_if_required",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "variant": {
+                    "description": "Variant attributes used to create or find a variant for this checkout configuration. Mutually exclusive with `variant_id`.",
+                    "properties": {
+                      "account_id": {
+                        "description": "Account ID for the inline variant, prefixed `biz_`. Defaults to the account resolved from the request.",
+                        "example": "biz_xxxxxxxxxxxxxx",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "application_fee_amount": {
+                        "description": "Application fee the platform collects per unit, in the variant currency (5.00 means $5.00 for USD). Must be positive and below the initial price for one-time variants or renewal price for recurring variants. Paid to the parent account alongside other processing fees; collection is capped to remaining proceeds. Applies to subsequent payments on recurring variants. Only valid for subaccounts with a parent account.",
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "billing_period": {
+                        "description": "Recurring billing interval in days, such as 30 for monthly or 365 for annual.",
+                        "example": 30,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "billing_type": {
+                        "description": "Billing model for the variant.",
+                        "enum": [
+                          "renewal",
+                          "one_time",
+                          null
+                        ],
+                        "example": "one_time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "currency": {
+                        "description": "Three-letter ISO currency code for the variant's prices.",
+                        "example": "usd",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "description": {
+                        "description": "Customer-visible variant description.",
+                        "example": "Two hand washes a month, interior vacuum, and a quarterly sealant top-up.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "expiration_days": {
+                        "description": "Access duration in days for expiration-based variants.",
+                        "example": 365,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "force_create_new_plan": {
+                        "description": "Whether to create a new variant instead of reusing a matching one.",
+                        "example": true,
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "initial_price": {
+                        "description": "Initial purchase price in the variant currency.",
+                        "example": 249,
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "metadata": {
+                        "description": "Custom key-value metadata stored on the variant.",
+                        "example": {
+                          "bay": "2"
+                        },
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "override_tax_type": {
+                        "description": "Tax classification override for this variant.",
+                        "example": "inclusive",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "payment_method_configuration": {
+                        "description": "Payment method overrides for the inline variant. `null` uses platform defaults.",
+                        "properties": {
+                          "disabled": {
+                            "description": "Payment method types explicitly disabled for this variant — the `type` values from the payment method types catalogue. Types Whop no longer offers, and the read-only `unknown` placeholder, are dropped.",
+                            "example": [
+                              "paypal"
+                            ],
+                            "items": {
+                              "$ref": "#/components/schemas/PaymentMethodTypes"
+                            },
+                            "type": "array"
+                          },
+                          "enabled": {
+                            "description": "Payment method types explicitly enabled for this variant — the `type` values from the payment method types catalogue. Types Whop no longer offers, and the read-only `unknown` placeholder, are dropped.",
+                            "example": [
+                              "card"
+                            ],
+                            "items": {
+                              "$ref": "#/components/schemas/PaymentMethodTypes"
+                            },
+                            "type": "array"
+                          },
+                          "include_platform_defaults": {
+                            "description": "Whether platform default payment methods are included.",
+                            "example": true,
+                            "type": "boolean"
+                          }
+                        },
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "product_id": {
+                        "description": "Product ID the inline variant should belong to, prefixed `prod_`.",
+                        "example": "prod_xxxxxxxxxxxxxx",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "release_method": {
+                        "description": "Sales method for the variant.",
+                        "enum": [
+                          "buy_now",
+                          "waitlist",
+                          null
+                        ],
+                        "example": "buy_now",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "renewal_price": {
+                        "description": "Recurring price charged each billing period.",
+                        "example": 59,
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "stock": {
+                        "description": "Units available for purchase.",
+                        "example": 25,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "three_ds_level": {
+                        "description": "3D Secure behavior for supported on-session card payments. `mandate_challenge` requires a 3DS challenge before payment processing; `mandate_if_required` mandates a challenge only when the payment processor requires it; `frictionless_if_required` uses the regular frictionless 3DS flow. Payments of $1,000 or more use `mandate_if_required` unless `mandate_challenge` is selected. Risk and authentication recovery requirements can override the preference. `null` inherits the account default.",
+                        "enum": [
+                          "mandate_challenge",
+                          "mandate_if_required",
+                          "frictionless_if_required",
+                          null
+                        ],
+                        "example": "frictionless_if_required",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "title": {
+                        "description": "Variant display name shown to customers.",
+                        "example": "Ceramic Coating — Full Vehicle",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "trial_period_days": {
+                        "description": "Free trial days before the first renewal charge.",
+                        "example": 7,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "unlimited_stock": {
+                        "description": "Whether the variant has unlimited stock.",
+                        "example": false,
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "visibility": {
+                        "description": "Whether the variant is visible to customers or hidden from public view.",
+                        "enum": [
+                          "visible",
+                          "hidden",
+                          "archived",
+                          "quick_link",
+                          null
+                        ],
+                        "example": "visible",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "variant_id": {
+                    "description": "Existing variant ID, prefixed `plan_`. Mutually exclusive with `variant`.",
+                    "example": "plan_xxxxxxxxxxxxxx",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "account_id": {
+                      "description": "Account ID, prefixed `biz_`.",
+                      "example": "biz_xxxxxxxxxxxxxx",
+                      "type": "string"
+                    },
+                    "affiliate_code": {
+                      "description": "Affiliate code applied at checkout, or `null` when none is set.",
+                      "example": "tanyacole",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "created_at": {
+                      "description": "When the checkout configuration was created, as an ISO 8601 timestamp.",
+                      "example": "2026-01-01T12:00:00.000Z",
+                      "type": "string"
+                    },
+                    "currency": {
+                      "description": "Currency used for setup-mode payment method availability; defaults to `usd` when omitted.",
+                      "example": "usd",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "effective_payment_method_configuration": {
+                      "description": "The configuration governing a checkout mounted from this configuration, resolved through every layer (its own overrides, the variant's, and the account's) — the shape a session's `payment_method_configuration` carries. Apply it over the payment method types catalogue for the offerable set. `null` means platform defaults; `payment_method_configuration` stays this configuration's own editable override.",
+                      "properties": {
+                        "disabled": {
+                          "description": "Payment methods explicitly disabled.",
+                          "items": {
+                            "example": "paypal",
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "enabled": {
+                          "description": "Payment methods explicitly enabled.",
+                          "items": {
+                            "example": "card",
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "include_platform_defaults": {
+                          "description": "Whether platform default payment methods are included.",
+                          "example": true,
+                          "type": "boolean"
+                        }
+                      },
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "description": "Checkout configuration ID, prefixed `ch_`.",
+                      "example": "ch_xxxxxxxxxxxxxx",
+                      "type": "string"
+                    },
+                    "metadata": {
+                      "description": "Custom key-value metadata copied to payments and memberships. `null` without the `checkout_configuration:basic:read` scope.",
+                      "example": {},
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "mode": {
+                      "description": "Controls whether checkout charges the buyer immediately or saves payment details for later.",
+                      "enum": [
+                        "payment",
+                        "setup"
+                      ],
+                      "example": "setup",
+                      "type": "string"
+                    },
+                    "payment_method_configuration": {
+                      "description": "Payment method overrides for this checkout. `null` when it uses the variant or platform defaults.",
+                      "properties": {
+                        "disabled": {
+                          "description": "Payment methods explicitly disabled for checkout.",
+                          "items": {
+                            "example": "paypal",
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "enabled": {
+                          "description": "Payment methods explicitly enabled for checkout.",
+                          "items": {
+                            "example": "card",
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "include_platform_defaults": {
+                          "description": "Whether platform default payment methods are included.",
+                          "example": true,
+                          "type": "boolean"
+                        }
+                      },
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "purchase_url": {
+                      "description": "Checkout URL you can send to customers.",
+                      "example": "https://whop.com/checkout/ch_xxxxxxxxxxxxxx/",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "redirect_url": {
+                      "description": "URL customers are sent to after checkout, or `null` when no redirect is configured.",
+                      "example": "https://shinetime.example/thanks",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "three_ds_level": {
+                      "description": "3D Secure behavior for supported on-session card payments. `mandate_challenge` requires a 3DS challenge before payment processing; `mandate_if_required` mandates a challenge only when the payment processor requires it; `frictionless_if_required` uses the regular frictionless 3DS flow. Payments of $1,000 or more use `mandate_if_required` unless `mandate_challenge` is selected. Risk and authentication recovery requirements can override the preference. Applies in setup mode; `null` uses frictionless 3DS. Payment mode uses the variant policy.",
+                      "enum": [
+                        "mandate_challenge",
+                        "mandate_if_required",
+                        "frictionless_if_required",
+                        null
+                      ],
+                      "example": "mandate_challenge",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "updated_at": {
+                      "description": "When the checkout configuration was last updated, as an ISO 8601 timestamp.",
+                      "example": "2026-01-01T12:00:00.000Z",
+                      "type": "string"
+                    },
+                    "variant": {
+                      "description": "Variant used for payment checkout. `null` in setup mode.",
+                      "properties": {
+                        "adaptive_pricing_enabled": {
+                          "description": "Whether this variant accepts local currency payments via adaptive pricing.",
+                          "example": true,
+                          "type": "boolean"
+                        },
+                        "billing_period": {
+                          "description": "Recurring billing interval in days, such as 30 for monthly or 365 for annual. `null` for one-time variants.",
+                          "example": 30,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "billing_type": {
+                          "description": "Billing model for the variant.",
+                          "enum": [
+                            "renewal",
+                            "one_time"
+                          ],
+                          "example": "one_time",
+                          "type": "string"
+                        },
+                        "currency": {
+                          "description": "Three-letter ISO currency code for the variant's prices.",
+                          "example": "usd",
+                          "type": "string"
+                        },
+                        "expiration_days": {
+                          "description": "Access duration in days for expiration-based variants.",
+                          "example": 365,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "id": {
+                          "description": "Variant ID, prefixed `plan_`.",
+                          "example": "plan_xxxxxxxxxxxxxx",
+                          "type": "string"
+                        },
+                        "initial_price": {
+                          "description": "Initial purchase price in the variant currency.",
+                          "example": 249,
+                          "type": "number"
+                        },
+                        "release_method": {
+                          "description": "Sales method for the variant.",
+                          "enum": [
+                            "buy_now",
+                            "waitlist"
+                          ],
+                          "example": "buy_now",
+                          "type": "string"
+                        },
+                        "renewal_price": {
+                          "description": "Recurring price charged each billing period.",
+                          "example": 0,
+                          "type": "number"
+                        },
+                        "three_ds_level": {
+                          "description": "3D Secure behavior for supported on-session card payments. `mandate_challenge` requires a 3DS challenge before payment processing; `mandate_if_required` mandates a challenge only when the payment processor requires it; `frictionless_if_required` uses the regular frictionless 3DS flow. Payments of $1,000 or more use `mandate_if_required` unless `mandate_challenge` is selected. Risk and authentication recovery requirements can override the preference. `null` inherits the account default.",
+                          "enum": [
+                            "mandate_challenge",
+                            "mandate_if_required",
+                            "frictionless_if_required",
+                            null
+                          ],
+                          "example": "frictionless_if_required",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "trial_period_days": {
+                          "description": "Free trial days before the first renewal charge.",
+                          "example": 7,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "visibility": {
+                          "description": "Whether the variant is visible to customers or hidden from public view.",
+                          "enum": [
+                            "visible",
+                            "hidden",
+                            "archived",
+                            "quick_link"
+                          ],
+                          "example": "visible",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "visibility",
+                        "billing_type",
+                        "release_method",
+                        "currency",
+                        "billing_period",
+                        "expiration_days",
+                        "initial_price",
+                        "renewal_price",
+                        "trial_period_days",
+                        "three_ds_level",
+                        "adaptive_pricing_enabled"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "created_at",
+                    "updated_at",
+                    "account_id",
+                    "mode"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "checkout configuration created for an existing plan"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized",
+            "description": "missing or invalid authentication"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "checkout_configuration:create"
+            ]
+          }
+        ]
+      }
+    },
+    "/payments/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApiVersionDate"
+        },
+        {
+          "description": "The payment, prefixed `pay_`.",
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Retrieve Payment",
+        "description": "Returns one payment, including every purchased line item with its quantity and subtotal. Related records are ids — resolve a variant, membership, member or shipment on its own endpoint, and list this payment's refunds, disputes or Resolution Center cases with `?payment_id=`. A buyer can retrieve their own payment with a user credential; it leaves out the account's side of the payment, as the list does.",
+        "operationId": "retrievePayment",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            },
+            "description": "payment retrieved"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized",
+            "description": "unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden",
+            "description": "credential without payment:basic:read"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound",
+            "description": "unknown payment"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "payment:basic:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/webhooks": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApiVersionDate"
+        }
+      ],
+      "post": {
+        "summary": "Create Webhook",
+        "description": "Creates a webhook endpoint that receives event notifications via HTTP POST.",
+        "operationId": "createWebhook",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "api_version_date": {
+                    "description": "The dated API version (Api-Version-Date) to pin this webhook's payloads to. Omit to leave the webhook unpinned, tracking the current payload shape.",
+                    "example": "2026-01-01",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "child_resource_events": {
+                    "description": "Whether to send events for child resources. For example, if the webhook is created for an account, enabling this sends events only from its subaccounts.",
+                    "example": true,
+                    "type": "boolean"
+                  },
+                  "enabled": {
+                    "description": "Whether or not the webhook is enabled. Defaults to `true`.",
+                    "example": true,
+                    "type": "boolean"
+                  },
+                  "events": {
+                    "description": "The events to send the webhook for, in dot form (for example `payment.succeeded`).",
+                    "items": {
+                      "enum": [
+                        "account.updated",
+                        "account.financing_approved",
+                        "account.financing_denied",
+                        "account.financing_disabled",
+                        "invoice.created",
+                        "invoice.marked_uncollectible",
+                        "invoice.paid",
+                        "invoice.past_due",
+                        "invoice.voided",
+                        "membership.activated",
+                        "membership.deactivated",
+                        "membership.trial_ending_soon",
+                        "membership.updated",
+                        "entry.created",
+                        "entry.approved",
+                        "entry.denied",
+                        "entry.deleted",
+                        "export.completed",
+                        "export.failed",
+                        "setup_intent.requires_action",
+                        "setup_intent.succeeded",
+                        "setup_intent.canceled",
+                        "ledger_account.funds_available",
+                        "swap.completed",
+                        "deposit.succeeded",
+                        "financial_activity.funds_available",
+                        "transfer.created",
+                        "transfer.completed",
+                        "transfer.failed",
+                        "payout.created",
+                        "payout.updated",
+                        "payout.reversed",
+                        "card_transaction.created",
+                        "card_transaction.updated",
+                        "card_transaction.completed",
+                        "card_transaction.declined",
+                        "card_transaction.reversed",
+                        "card.created",
+                        "card.updated",
+                        "card.frozen",
+                        "card.canceled",
+                        "card_application.created",
+                        "card_application.updated",
+                        "card_application.approved",
+                        "card_application.denied",
+                        "course_lesson_interaction.completed",
+                        "domain.created",
+                        "domain.updated",
+                        "domain.deleted",
+                        "capital.created",
+                        "capital.updated",
+                        "payout_method.created",
+                        "verification.succeeded",
+                        "identity_profile.approved",
+                        "identity_profile.rejected",
+                        "identity_profile.needs_action",
+                        "identity_profile.updated",
+                        "payout_account.status_updated",
+                        "payment.authorized",
+                        "payment.canceled",
+                        "resolution_center_case.created",
+                        "resolution_center_case.updated",
+                        "resolution_center_case.decided",
+                        "product.created",
+                        "product.updated",
+                        "product.deleted",
+                        "product.published",
+                        "product.unpublished",
+                        "plan.created",
+                        "plan.updated",
+                        "plan.deleted",
+                        "shipment.created",
+                        "shipment.updated",
+                        "member.created",
+                        "member.updated",
+                        "ad_campaign.created",
+                        "ad_campaign.payment_failed",
+                        "ad_campaign.updated",
+                        "ad_campaign.events",
+                        "ad_campaign.deleted",
+                        "ad_campaign.claim_ended",
+                        "ad_group.created",
+                        "ad_group.updated",
+                        "ad_group.deleted",
+                        "ad.created",
+                        "ad.updated",
+                        "ad.deleted",
+                        "app_installation.created",
+                        "app_installation.deleted",
+                        "events.created",
+                        "chat.message.created",
+                        "chat.reaction.created",
+                        "payment.created",
+                        "payment.succeeded",
+                        "payment.failed",
+                        "payment.pending",
+                        "payment.requires_action",
+                        "dispute.created",
+                        "dispute.updated",
+                        "refund.created",
+                        "refund.updated",
+                        "dispute_alert.created",
+                        "membership.cancel_at_period_end_changed",
+                        "shipping_address.changed"
+                      ],
+                      "example": "payment.succeeded",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "resource_id": {
+                    "description": "The account or app to create the webhook for. Defaults to the current account.",
+                    "example": "biz_xxxxxxxxxxxxxx",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "title": {
+                    "description": "A label for the webhook, shown in the dashboard. Up to 255 characters.",
+                    "example": "Production",
+                    "maxLength": 255,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "url": {
+                    "description": "The URL to send the webhook to.",
+                    "example": "https://example.com/hooks",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Webhook"
+                }
+              }
+            },
+            "description": "webhook created"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidParameters",
+            "description": "api_version is no longer an input"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized",
+            "description": "missing or invalid authentication"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden",
+            "description": "credential lacks the required webhook-management scope"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound",
+            "description": "no resource with that ID"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "security": [
+          {
+            "accountApiKeyOrAppApiKeyOrAccountTokenOrAccountUserTokenAuth": [
+              "developer:manage_webhook"
+            ]
+          }
+        ]
+      },
+      "get": {
+        "summary": "List Webhooks",
+        "description": "Returns a paginated list of webhook endpoints configured for an account, ordered by most recently created.",
+        "operationId": "listWebhooks",
+        "parameters": [
+          {
+            "description": "The unique identifier of the account to list webhooks for.",
+            "in": "query",
+            "name": "account_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only return webhooks attached to this app. Omit to list the account's own webhooks.",
+            "in": "query",
+            "name": "app_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Also return webhooks attached to the account's apps, not just the account's own. Cannot be combined with `app_id`.",
+            "in": "query",
+            "name": "include_app_webhooks",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Only return webhooks whose endpoint is currently failing — every delivery since the current failure streak began has been rejected. Clears as soon as a delivery succeeds.",
+            "in": "query",
+            "name": "has_failures",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Number of results to return from the start of the range.",
+            "in": "query",
+            "name": "first",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Return results after this cursor. Use `page_info.end_cursor` from the previous response to fetch the next page.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of results to return from the end of the range.",
+            "in": "query",
+            "name": "last",
+            "required": false,
+            "schema": {
+              "maximum": 100,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Return results before this cursor. Use `page_info.start_cursor` from the previous response to fetch the previous page.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/WebhookListItem"
+                      },
+                      "type": "array"
+                    },
+                    "page_info": {
+                      "properties": {
+                        "end_cursor": {
+                          "example": null,
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "has_next_page": {
+                          "example": false,
+                          "type": "boolean"
+                        },
+                        "has_previous_page": {
+                          "example": false,
+                          "type": "boolean"
+                        },
+                        "start_cursor": {
+                          "example": "WyJjdXJzb3IiLDFd",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "end_cursor",
+                        "start_cursor",
+                        "has_next_page",
+                        "has_previous_page"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "page_info"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "webhooks listed"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidParameters",
+            "description": "missing account_id"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized",
+            "description": "missing or invalid authentication"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden",
+            "description": "credential lacks the required webhook-management scope"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound",
+            "description": "no account with that ID"
+          }
+        },
+        "security": [
+          {
+            "accountApiKeyOrAppApiKeyOrAccountTokenOrAccountUserTokenAuth": [
+              "developer:manage_webhook"
+            ]
+          }
+        ]
+      }
+    },
+    "/permissions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ApiVersionDate"
+        }
+      ],
+      "get": {
+        "description": "Lists permission actions and whether the calling credential is granted each one for a resource. Answers for whichever identity authenticated the request — a user session, an OAuth token, or an account or app API key — so it never describes who else can reach the resource.",
+        "operationId": "listPermissions",
+        "parameters": [
+          {
+            "description": "Tag of the resource to check against: an account (`biz_`), product (`prod_`), experience (`exp_`), or app (`app_`). A resource the credential cannot see is reported as granted nothing rather than as an error.",
+            "in": "query",
+            "name": "resource_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated permission actions to check, for example `stats:read,payment:basic:read`. Every action is returned when omitted.",
+            "in": "query",
+            "name": "actions",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "properties": {
+                          "action": {
+                            "$ref": "#/components/schemas/PermissionAction"
+                          },
+                          "granted": {
+                            "description": "Whether the credential is granted the action for the resource.",
+                            "example": false,
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "action",
+                          "granted"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "permissions listed"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidParameters",
+            "description": "the request parameters are invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized",
+            "description": "missing or invalid authentication"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Check Permissions"
+      }
+    }
+  },
+  "webhooks": {
+    "payment.succeeded": {
+      "post": {
+        "description": "Sent when a payment is succeeded\n\nRequired permissions:\n - `payment:basic:read`\n - `plan:basic:read`\n - `access_pass:basic:read`\n - `member:email:read`\n - `member:basic:read`\n - `member:phone:read`\n - `promo_code:basic:read`\n - `shipment:basic:read`\n - `payment:dispute:read`\n - `payment:resolution_center_case:read`\n - `webhook_receive:payments`",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "webhook-id",
+            "required": true,
+            "schema": {
+              "description": "A unique identifier for this webhook request",
+              "example": "msg_xxxxxxxxxxxxxxxxxxxxxxxx",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "webhook-signature",
+            "required": true,
+            "schema": {
+              "description": "The signature of the webhook request with the webhook version prepended",
+              "example": "v1,BASE64ENCODEDSIGNATURE",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "webhook-timestamp",
+            "required": true,
+            "schema": {
+              "description": "The timestamp in seconds since the Unix epoch that the webhook was sent at on the server",
+              "example": "1727606400",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "account_id": {
+                    "description": "The account ID that this webhook event is associated with",
+                    "example": "biz_xxxxxxxxxxxxxx",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "api_version": {
+                    "const": "v1",
+                    "description": "The API version for this webhook",
+                    "example": "v1",
+                    "type": "string"
+                  },
+                  "api_version_date": {
+                    "description": "The dated API version (Api-Version-Date) the payload is serialized to",
+                    "example": "2026-07-20",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "data": {
+                    "$ref": "#/components/schemas/Payment"
+                  },
+                  "id": {
+                    "description": "A unique ID for every single webhook request",
+                    "example": "msg_xxxxxxxxxxxxxxxxxxxxxxxx",
+                    "type": "string"
+                  },
+                  "previous_attributes": {
+                    "description": "For some `.updated` events, the old values of the payload fields that changed, keyed by field name. Omitted when no capture is available for the event",
+                    "type": "object"
+                  },
+                  "timestamp": {
+                    "description": "The timestamp in ISO 8601 format that the webhook was sent at on the server",
+                    "example": "2025-01-01T00:00:00.000Z",
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "payment.succeeded",
+                    "description": "The webhook event type",
+                    "example": "payment.succeeded",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "api_version",
+                  "api_version_date",
+                  "timestamp",
+                  "type",
+                  "data"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Return a 200 status to indicate that the data was received successfully"
+          }
+        },
+        "summary": "Payment Succeeded"
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "PaymentMethodTypes": {
+        "description": "The different types of payment methods that can be used.",
+        "enum": [
+          "acss_debit",
+          "addi",
+          "affirm",
+          "afterpay_clearpay",
+          "alipay",
+          "alipayhk",
+          "alma",
+          "amazon_pay",
+          "apple",
+          "apple_pay",
+          "au_bank_transfer",
+          "au_becs_debit",
+          "bacs_debit",
+          "bancolombia",
+          "bancontact",
+          "bank_wire",
+          "billie",
+          "bizum",
+          "blik",
+          "boleto",
+          "bre_b",
+          "ca_bank_transfer",
+          "capchase_pay",
+          "card",
+          "card_present",
+          "card_installments_three",
+          "card_installments_six",
+          "card_installments_twelve",
+          "cashapp",
+          "claritypay",
+          "coinbase",
+          "crypto",
+          "crypto_subscription",
+          "custom",
+          "customer_balance",
+          "demo_pay",
+          "duitnow_qr",
+          "efecty",
+          "eps",
+          "eu_bank_transfer",
+          "fpx",
+          "flex_pay",
+          "gb_bank_transfer",
+          "gcash",
+          "giropay",
+          "google_pay",
+          "gopay",
+          "grabpay",
+          "id_bank_transfer",
+          "ideal",
+          "interac",
+          "international_bank_wire",
+          "kakao_pay",
+          "klarna",
+          "klarna_pay_now",
+          "konbini",
+          "kr_card",
+          "kr_market",
+          "kriya",
+          "kueski",
+          "link",
+          "mb_way",
+          "m_pesa",
+          "mercado_pago",
+          "mercado_pago_ar",
+          "mercado_pago_mx",
+          "mobilepay",
+          "modo",
+          "mondu",
+          "multibanco",
+          "naver_pay",
+          "nequi",
+          "netbanking",
+          "ng_bank",
+          "ng_bank_transfer",
+          "ng_card",
+          "ng_market",
+          "ng_ussd",
+          "ng_wallet",
+          "nupay",
+          "nz_bank_account",
+          "oney",
+          "oney_3x",
+          "oney_4x",
+          "opay",
+          "oxxo",
+          "p24",
+          "pago_efectivo",
+          "pse",
+          "pay_by_bank",
+          "payco",
+          "paynow",
+          "paypal",
+          "paypal_express",
+          "paypay",
+          "payto",
+          "payto_email",
+          "payto_phone",
+          "payto_bank_account",
+          "pix",
+          "pix_automatico",
+          "platform_balance",
+          "promptpay",
+          "qris",
+          "rapipago",
+          "rechnung",
+          "revolut_pay",
+          "samsung_pay",
+          "satispay",
+          "scalapay",
+          "sencillito",
+          "sepa_debit",
+          "sequra",
+          "servipag",
+          "sezzle",
+          "shop_pay",
+          "shopeepay",
+          "sofort",
+          "south_korea_market",
+          "spei",
+          "splitit",
+          "sunbit",
+          "swish",
+          "tabby",
+          "tamara",
+          "touch_n_go",
+          "twint",
+          "upi",
+          "us_bank_account",
+          "us_bank_transfer",
+          "venmo",
+          "verve",
+          "vipps",
+          "webpay",
+          "wechat_pay",
+          "whop_pay",
+          "yape",
+          "zip",
+          "coinflow",
+          "unknown"
+        ],
+        "example": "acss_debit",
+        "type": "string"
+      },
+      "V1ErrorResponse": {
+        "properties": {
+          "error": {
+            "properties": {
+              "code": {
+                "description": "Machine-readable reason for this specific refusal, such as `bank_warning_not_acknowledged`. Only present when the error carries one.",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable error message.",
+                "example": "account_id is required",
+                "type": "string"
+              },
+              "type": {
+                "description": "Machine-readable error code.",
+                "example": "bad_request",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Payment": {
+        "properties": {
+          "account_id": {
+            "description": "The account that received the payment, prefixed `biz_`.",
+            "example": "biz_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "amount_after_fees": {
+            "description": "What the account keeps: the total less Whop's fees. Null when you read the payment as its buyer.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "amount_charged": {
+            "$ref": "#/components/schemas/Money",
+            "description": "What the buyer is charged for this payment: the total plus any buyer fees, in the currency the buyer pays in. Refunds do not reduce it; `presentment_refunded_amount` states them in the same currency."
+          },
+          "auto_capture_at": {
+            "description": "When Whop will capture this authorized card payment automatically unless it is voided first, as an ISO 8601 timestamp. Null when no automatic capture was requested.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_refunded": {
+            "description": "True when Whop refunded the payment automatically, for example on a dispute alert.",
+            "example": false,
+            "type": "boolean"
+          },
+          "billing_address": {
+            "description": "The billing address the buyer entered, or null.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentAddress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "billing_reason": {
+            "description": "Why the charge was created: a first purchase, a renewal, a one-time payment, or a manual charge.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BillingReasons"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "capture_expires_at": {
+            "description": "When the hold on this authorized card payment expires if it is not captured first, as an ISO 8601 timestamp. Null when the payment was not created for later capture.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkout_configuration_id": {
+            "description": "The checkout configuration the buyer paid through, prefixed `ch_`, or null.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkout_origin": {
+            "description": "The scheme and host of the website where the buyer opened the checkout, such as `https://store.example.com`. Use it to tell apart payments from different websites on one account. Null when the website was not recorded, including for payments made without the buyer present.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkout_surface": {
+            "description": "The checkout experience that produced this payment, such as `embedded_checkout` for a checkout on the account's own website or `off_session` for a subscription renewal. Null when the checkout was not recorded.",
+            "enum": [
+              "hosted_checkout",
+              "embedded_checkout",
+              "custom_checkout",
+              "modal_checkout",
+              "in_app_checkout",
+              "mobile_checkout",
+              "off_session",
+              "card_present",
+              null
+            ],
+            "example": "custom_checkout",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_secret": {
+            "description": "The credential a buyer's surface presents to poll this payment, set its return URL and resume it when the bank asked the customer to authenticate. Only on payments created from a confirmation token or waiting on that authentication, null when you read the payment as its buyer, and always null in list responses — retrieve the payment for it.",
+            "example": "pay_xxxxxxxxxxxxxx_secret_vdefault_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "description": "When the payment was created, as an ISO 8601 timestamp.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": "string"
+          },
+          "currency": {
+            "$ref": "#/components/schemas/Currencies",
+            "description": "The currency the payment settles in, lowercase ISO 4217. Every money field below is stated in it unless it says otherwise."
+          },
+          "customer_email": {
+            "description": "The buyer's email address. Null without `member:email:read` on the account or when the buyer has no assigned email.",
+            "example": "marcus@shinetime.example",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "customer_phone": {
+            "description": "The phone number the buyer gave at checkout, when one was collected.",
+            "example": "+xxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decline_code": {
+            "description": "The normalized decline reason of the most recent failed attempt, or null.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentDeclineCodes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dispute_alerted_at": {
+            "description": "When an issuer warned that this payment will be disputed, or null.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dispute_created_at": {
+            "description": "When the most recent dispute on this payment was opened, as an ISO 8601 timestamp. Null when the payment was never disputed, or without the payment:dispute:read permission.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure_message": {
+            "description": "Why the most recent attempt failed, in plain words, or null.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "financing_installments_count": {
+            "description": "For installment methods, how many payments the charge splits into.",
+            "example": null,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "holds": {
+            "items": {
+              "$ref": "#/components/schemas/PaymentHold",
+              "description": "The active holds on this payment. Each hold has its own release date, independent of `settlement_time_at`. Empty when nothing is held or you read the payment as its buyer; released holds are omitted."
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Payment ID, prefixed `pay_`.",
+            "example": "pay_xxxxxxxxxxxxxx",
+            "type": "string"
+          },
+          "ip_address": {
+            "description": "IP address that Whop captured from the buyer's browser at checkout. Null when the buyer was not present at checkout, for example a subscription renewal or a charge made without the buyer. Also null when you read the payment as its buyer.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_payment_attempt_at": {
+            "description": "When the most recent charge attempt ran, or null.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line_items": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptLineItem",
+              "description": "Everything this payment charged for, in purchase order, with quantities and subtotals in the purchase currency. Payments made before item snapshots were recorded return the single item implied by their variant. Empty when no items or variant can be resolved."
+            },
+            "type": "array"
+          },
+          "member_id": {
+            "description": "The buyer's member record on the account, prefixed `mber_`. Null without the member:basic:read permission, unless you are the buyer.",
+            "example": "mber_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "membership_id": {
+            "description": "The membership this payment is billed against, prefixed `mem_`. Null for one-off purchases, or without the member:basic:read permission unless you are the buyer.",
+            "example": "mem_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "description": "Your own key-value data attached when the payment was created. Null when you read the payment as its buyer.",
+            "example": {
+              "order_ref": "SHINE-4417"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "missing_tracking": {
+            "description": "True for a paid payment with a shipping address, no shipment, and no full refund. Null without the shipment:basic:read permission.",
+            "example": false,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "needs_tracking": {
+            "description": "True when funds are held until the order ships and no tracking number has been added yet. Null without the shipment:basic:read permission.",
+            "example": false,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "next_payment_attempt_at": {
+            "description": "When the next automatic retry is scheduled, or null.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paid_at": {
+            "description": "When the money was collected, or null while it has not been.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payment_instrument": {
+            "description": "The instrument shaped for display: a buyer-facing name, the standard icon set, and when it was a card, the card's brand, last four, issuer identification number, and the network transaction id the account uses for the card. The network transaction id is null when you read the payment as its buyer.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentInstrument"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "payment_method_id": {
+            "description": "The stored payment method that was charged, prefixed `payt_`. Null when the method was not saved.",
+            "example": "payt_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payment_method_type": {
+            "description": "The kind of instrument used, for example `card`, `apple_pay`, `klarna`, or `us_bank_account`.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentMethodTypes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "payment_rule_matches": {
+            "items": {
+              "$ref": "#/components/schemas/PaymentRuleMatch",
+              "description": "The account's own payment rules that decided this payment, recorded when they ran. Only one action is taken per payment, so a rule that matched but was skipped or outranked is not listed. Empty when none decided it, when the account had no rules, when Whop blocked the payment before they ran, or when you read the payment as its buyer."
+            },
+            "type": "array"
+          },
+          "payments_failed": {
+            "description": "How many charge attempts have failed on this payment.",
+            "example": 0,
+            "type": "number"
+          },
+          "presentment_refunded_amount": {
+            "description": "How much has been refunded so far, in the currency presented to the buyer. Zero when nothing has been refunded.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "presentment_tax_amount": {
+            "description": "The sales tax or VAT collected, in the currency presented to the buyer. Null when no tax applied.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "presentment_total": {
+            "description": "The account-facing total in the currency presented to the buyer, before conversion into the settlement currency. Excludes buyer fees.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "product_id": {
+            "description": "The product the variant belongs to, prefixed `prod_`. Null for a variant with no product.",
+            "example": "prod_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "promo_code_id": {
+            "description": "The promo code applied at checkout, prefixed `promo_`, or null.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quote_id": {
+            "description": "The payment quote this payment charged, prefixed `pq_`: its purchase, promo code and `tax_amount` are the quote's. Null when the payment named no quote and tax was calculated at charge time.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recovery_url": {
+            "description": "Whop-hosted URL where the buyer can sign in and complete 3D Secure for an off-session charge the bank challenged — a subscription renewal or a saved-card payment. Null when recovery is unavailable, you lack `member:basic:read`, or in list responses. Retrieve the payment for it.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refundable": {
+            "description": "True when the payment is `paid`, not yet fully refunded, and its processor supports refunds.",
+            "example": false,
+            "type": "boolean"
+          },
+          "refunded_amount": {
+            "description": "How much has been refunded so far, as it settled — refunds convert at the rate in force when each one was issued, not the payment's original rate.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "refunded_at": {
+            "description": "When the payment was refunded, or null.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolution_center_ineligible_reason": {
+            "description": "Why the buyer cannot open a Resolution Center case on this payment with `POST /resolution_center_cases`, or null when they can. `already_opened`: a case is already open or was decided (a withdrawn case does not count). `unsupported_payment_processor`: the payment method does not support cases. `out_of_date`: the window to open a case has passed. `not_paid`: the payment is not `paid`. `free`: nothing was charged. `already_refunded`: some of it has been refunded.",
+            "enum": [
+              "already_opened",
+              "unsupported_payment_processor",
+              "out_of_date",
+              "not_paid",
+              "free",
+              "already_refunded",
+              null
+            ],
+            "example": "not_paid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_due_at": {
+            "description": "When the earliest response is due on a dispute or Resolution Center case awaiting the account's response, as an ISO 8601 timestamp. Null when nothing awaits a response, or without the permission to read that dispute or case.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryable": {
+            "description": "True when the payment can be retried by hand with `POST /payments/{id}/retry`. The payment must be `open` and not paid through an invoice payment link. Its membership must be `active`, `trialing`, or `past_due`, or the payment must be a failed first payment on a `drafted` membership. Its one manual retry must not be used up. A retry can still be refused when the account cannot currently accept payments.",
+            "example": true,
+            "type": "boolean"
+          },
+          "risk_score": {
+            "description": "Whop's published risk index from 0 (lowest) to 100 (highest), including enforced decision floors. This is not a fraud probability. Null when no score is available or you read the payment as its buyer.",
+            "example": null,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "risk_signals": {
+            "deprecated": true,
+            "description": "Deprecated. Risk score explanations are no longer provided; always null.\nDEPRECATED: Risk score explanations are no longer provided. Always null.",
+            "example": null,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "settlement_time_at": {
+            "description": "When the portion not listed in `holds` posts to the account's available balance, at midnight UTC. The `financial_activity.funds_available` webhook's `posted_at` carries the same value when the settlement that clears it posts. Null until the payment is paid or when you read the payment as its buyer, and always null in list responses — retrieve the payment for it.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shipment_id": {
+            "description": "The shipment fulfilling this payment, prefixed `ship_`. Null when nothing ships or without the shipment:basic:read permission.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shipping_address": {
+            "description": "The shipping address for physical goods, or null.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentAddress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "statement_descriptor": {
+            "description": "The text the buyer's bank or card statement shows for this payment. Null when the processor did not report one.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReceiptStatus",
+            "description": "The lifecycle state of the charge: `open` while collection is outstanding, `paid` once the money moved, `pending` while a settlement rail clears, `void`/`uncollectible` when it ended without collecting."
+          },
+          "substatus": {
+            "$ref": "#/components/schemas/FriendlyReceiptStatus",
+            "description": "The dashboard's finer-grained reading of the payment, folding in refunds, disputes and Resolution Center cases."
+          },
+          "subtotal": {
+            "description": "The price before discounts, tax and fees.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "surcharge": {
+            "description": "The card surcharge the buyer pays for paying by credit card. It is included in `total` and `amount_charged`, and appears in `line_items` as a line of its own. Null when the payment has no surcharge.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tax_amount": {
+            "description": "The sales tax or VAT collected. Null when no tax applied.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tax_behavior": {
+            "description": "Whether `tax_amount` was added on top of the price (`exclusive`) or was already inside it (`inclusive`).",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReceiptTaxBehaviors"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tax_refunded_amount": {
+            "$ref": "#/components/schemas/Money",
+            "description": "How much of the collected tax has been returned to the buyer so far. Zero when the payment carried no tax, or when nothing has been refunded."
+          },
+          "three_ds_verified": {
+            "description": "True when the buyer completed 3D Secure for this payment.",
+            "example": false,
+            "type": "boolean"
+          },
+          "total": {
+            "description": "The account-facing total: the price after discounts, plus any tax added on top. Excludes buyer fees, which the buyer pays above this amount — so this is not necessarily what the buyer's statement shows; `amount_charged` is what the buyer is charged.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "description": "When the payment last changed, as an ISO 8601 timestamp.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": "string"
+          },
+          "usd_total": {
+            "description": "The total converted to USD at the time of the charge, for reporting across currencies. Excludes the adaptive pricing FX markup, which the account does not keep. Null when you read the payment as its buyer.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "user": {
+            "description": "The buyer. Null when the buyer is an account rather than a user.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "user_agent": {
+            "description": "The buyer's browser user agent at checkout. Null when the buyer was not present at checkout, such as a subscription renewal, or without the member:basic:read permission.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "variant_id": {
+            "description": "The variant that was charged, prefixed `plan_`.",
+            "example": "plan_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verification_checks": {
+            "description": "The Address Verification Service (AVS), cardholder name, and Card Verification Value (CVV/CVC) results, or null when the processor returned none or you read the payment as its buyer.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentVerificationChecks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "voidable": {
+            "description": "True when the payment can be voided or canceled. The request is rejected if the payment is no longer eligible — see `POST /payments/{id}/void`.",
+            "example": false,
+            "type": "boolean"
+          },
+          "wuid": {
+            "description": "The Whop pixel's visitor ID for the buyer's browser at checkout, prefixed `wuid_`. Null when the checkout page had no Whop pixel, when the buyer was not present at checkout, or without the member:basic:read permission.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "substatus",
+          "billing_reason",
+          "refundable",
+          "retryable",
+          "voidable",
+          "resolution_center_ineligible_reason",
+          "account_id",
+          "user",
+          "member_id",
+          "membership_id",
+          "variant_id",
+          "product_id",
+          "line_items",
+          "promo_code_id",
+          "checkout_configuration_id",
+          "shipment_id",
+          "currency",
+          "total",
+          "subtotal",
+          "tax_amount",
+          "tax_behavior",
+          "quote_id",
+          "refunded_amount",
+          "tax_refunded_amount",
+          "auto_refunded",
+          "amount_charged",
+          "surcharge",
+          "amount_after_fees",
+          "usd_total",
+          "payment_method_type",
+          "payment_method_id",
+          "payment_instrument",
+          "statement_descriptor",
+          "customer_email",
+          "presentment_total",
+          "presentment_tax_amount",
+          "presentment_refunded_amount",
+          "customer_phone",
+          "billing_address",
+          "shipping_address",
+          "needs_tracking",
+          "missing_tracking",
+          "payments_failed",
+          "failure_message",
+          "decline_code",
+          "recovery_url",
+          "three_ds_verified",
+          "verification_checks",
+          "risk_score",
+          "ip_address",
+          "user_agent",
+          "wuid",
+          "checkout_surface",
+          "checkout_origin",
+          "payment_rule_matches",
+          "risk_signals",
+          "financing_installments_count",
+          "metadata",
+          "created_at",
+          "updated_at",
+          "paid_at",
+          "last_payment_attempt_at",
+          "next_payment_attempt_at",
+          "refunded_at",
+          "dispute_alerted_at",
+          "dispute_created_at",
+          "auto_capture_at",
+          "capture_expires_at",
+          "response_due_at",
+          "settlement_time_at",
+          "holds",
+          "client_secret"
+        ],
+        "type": "object"
+      },
+      "Money": {
+        "properties": {
+          "amount": {
+            "description": "The amount in major units, as an exact decimal string. For example, `\"10.00\"` is ten dollars. It is a string so that no float rounds it in transit.",
+            "example": "-1234.56",
+            "type": "string"
+          },
+          "currency": {
+            "description": "Three-letter ISO 4217 currency code, lowercase.",
+            "example": "usd",
+            "type": "string"
+          },
+          "decimals": {
+            "description": "How many decimal places the amount carries. This is the precision the charge itself runs at.",
+            "example": 2,
+            "type": "integer"
+          },
+          "display_decimals": {
+            "description": "How many decimal places to SHOW. Usually equal to `decimals`, and deliberately not always: COP is charged in centavos but written in whole pesos, so it is `2` and `0`. Format the number in your own locale using this.",
+            "example": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "currency",
+          "amount",
+          "decimals",
+          "display_decimals"
+        ],
+        "type": "object"
+      },
+      "PaymentAddress": {
+        "properties": {
+          "city": {
+            "description": "The city.",
+            "example": "Austin",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "country": {
+            "description": "The ISO 3166-1 alpha-2 country code.",
+            "example": "US",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line1": {
+            "description": "The first street address line.",
+            "example": "1114 Bouldin Ave",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line2": {
+            "description": "The second street address line.",
+            "example": "Unit B",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The name on the address.",
+            "example": "Dana Whitfield",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "postal_code": {
+            "description": "The postal or ZIP code.",
+            "example": "78704",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "The state, province or region.",
+            "example": "TX",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "line1",
+          "line2",
+          "city",
+          "state",
+          "postal_code",
+          "country"
+        ],
+        "type": "object"
+      },
+      "BillingReasons": {
+        "description": "The reason why a specific payment was billed",
+        "enum": [
+          "subscription_create",
+          "subscription_cycle",
+          "subscription_update",
+          "one_time",
+          "manual",
+          "subscription"
+        ],
+        "example": "subscription_create",
+        "type": "string"
+      },
+      "Currencies": {
+        "description": "The available currencies on the platform",
+        "enum": [
+          "usd",
+          "sgd",
+          "inr",
+          "aud",
+          "brl",
+          "cad",
+          "dkk",
+          "eur",
+          "nok",
+          "gbp",
+          "sek",
+          "chf",
+          "hkd",
+          "huf",
+          "jpy",
+          "mxn",
+          "myr",
+          "pln",
+          "czk",
+          "nzd",
+          "aed",
+          "eth",
+          "ape",
+          "cop",
+          "ron",
+          "thb",
+          "bgn",
+          "idr",
+          "dop",
+          "php",
+          "try",
+          "krw",
+          "twd",
+          "vnd",
+          "pkr",
+          "clp",
+          "uyu",
+          "ars",
+          "zar",
+          "dzd",
+          "tnd",
+          "mad",
+          "kes",
+          "kwd",
+          "jod",
+          "all",
+          "xcd",
+          "amd",
+          "bsd",
+          "bhd",
+          "bob",
+          "bam",
+          "khr",
+          "crc",
+          "xof",
+          "egp",
+          "etb",
+          "gmd",
+          "ghs",
+          "gtq",
+          "gyd",
+          "ils",
+          "jmd",
+          "mop",
+          "mga",
+          "mur",
+          "mdl",
+          "mnt",
+          "nad",
+          "ngn",
+          "mkd",
+          "omr",
+          "pyg",
+          "pen",
+          "qar",
+          "rwf",
+          "sar",
+          "rsd",
+          "lkr",
+          "tzs",
+          "ttd",
+          "uzs",
+          "rub",
+          "btc",
+          "cny",
+          "usdt",
+          "kzt",
+          "awg",
+          "whop_usd",
+          "xau",
+          "hnl"
+        ],
+        "example": "usd",
+        "type": "string"
+      },
+      "PaymentDeclineCodes": {
+        "description": "The reason a payment was declined.",
+        "enum": [
+          "insufficient_funds",
+          "lost_card",
+          "stolen_card",
+          "expired_card",
+          "suspected_fraud",
+          "invalid_card_number",
+          "invalid_cvc",
+          "invalid_cvc_or_expiration",
+          "incorrect_pin",
+          "authentication_required",
+          "card_not_supported",
+          "currency_not_supported",
+          "duplicate_transaction",
+          "generic_decline",
+          "invalid_account",
+          "invalid_amount",
+          "processing_error",
+          "restricted_card",
+          "card_velocity_exceeded",
+          "contact_issuer",
+          "card_declined_by_issuer",
+          "bank_declined",
+          "regulatory_blocked",
+          "transaction_not_permitted",
+          "transaction_stopped",
+          "card_type_not_supported",
+          "issuer_not_found",
+          "closed_account",
+          "issuer_unavailable",
+          "invalid_zip",
+          "invalid_billing_address",
+          "invalid_expiry_month",
+          "invalid_expiry_year",
+          "invalid_expiry",
+          "invalid_transaction",
+          "cannot_authorize",
+          "pin_required",
+          "pin_try_exceeded",
+          "provider_declined",
+          "high_risk",
+          "test_mode_decline",
+          "merchant_blacklist",
+          "reenter_transaction",
+          "invalid_pin",
+          "pin_required_as",
+          "withdrawal_count_limit_exceeded",
+          "invalid_country",
+          "issuer_error",
+          "invalid_card_holder_name",
+          "no_accounts",
+          "transaction_cancelled",
+          "three_d_secure_success",
+          "three_d_secure_canceled",
+          "three_d_secure_invalid_card_number",
+          "three_d_secure_generic_error",
+          "three_d_secure_timeout",
+          "three_d_secure_failed",
+          "three_d_secure_card_not_enrolled",
+          "three_d_secure_fraud",
+          "three_d_secure_too_many_attempts",
+          "three_d_secure_rejected_by_bank",
+          "three_d_secure_reported_lost_or_stolen",
+          "blocked_by_cardholder",
+          "test_mode_test_card",
+          "try_again_later",
+          "transaction_not_allowed",
+          "bank_insufficient_funds",
+          "bank_account_not_found",
+          "bank_account_closed",
+          "bank_account_frozen",
+          "bank_invalid_routing_number",
+          "bank_non_transaction_account",
+          "bank_authorization_revoked",
+          "bank_payment_stopped",
+          "bank_not_authorized",
+          "bank_account_holder_deceased",
+          "bank_duplicate",
+          "bank_amount_error",
+          "bank_regulatory_blocked",
+          "bank_details_invalid",
+          "bank_processing_error",
+          "bank_generic_decline",
+          "sepa_invalid_iban",
+          "sepa_no_mandate",
+          "sepa_mandate_data_invalid",
+          "sepa_disputed",
+          "sepa_refused_by_customer",
+          "sepa_generic_decline"
+        ],
+        "example": "insufficient_funds",
+        "type": "string"
+      },
+      "PaymentHold": {
+        "properties": {
+          "amount": {
+            "$ref": "#/components/schemas/Money",
+            "description": "The amount currently held, in the hold's currency."
+          },
+          "percentage": {
+            "description": "The reserve percentage recorded when the hold was created, for example 3.5 for 3.5%. Null for other hold types or when no percentage was recorded.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "release_at": {
+            "description": "When the held funds are scheduled to become available, as an ISO 8601 timestamp. Never earlier than the payment's settlement date. Null when release depends on an event, such as shipment resolution, rather than a date.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "description": "The reason funds are held: `reserve`, `bnpl`, `sequra`, `fraud_hold`, or `preshipment_hold`.",
+            "enum": [
+              "reserve",
+              "bnpl",
+              "sequra",
+              "fraud_hold",
+              "preshipment_hold"
+            ],
+            "example": "reserve",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "amount",
+          "percentage",
+          "release_at"
+        ],
+        "type": "object"
+      },
+      "ReceiptLineItem": {
+        "properties": {
+          "discount_amount": {
+            "description": "The amount taken off this item's `subtotal` by discounts and the promo code, before tax. Returns `null` when no discount was recorded for the item.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "description": "Line item ID, prefixed `li_`. Null when the payment predates item snapshots and the item is read from the payment's variant.",
+            "example": "li_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "description": "The item's name as shown at checkout (the product title, else the variant title).",
+            "example": "Credit card surcharge",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "product_id": {
+            "description": "The product the variant belongs to, prefixed `prod_`. On a payment that predates item snapshots this falls back to the variant's product, so it can be set where the parent's own `product_id` is null. Null for a variant with no product.",
+            "example": "prod_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "product_title": {
+            "description": "The product's current title, or `null` when the item has no product.",
+            "example": "Credit card surcharge",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quantity": {
+            "description": "How many units were bought.",
+            "example": 1,
+            "type": "number"
+          },
+          "sku": {
+            "description": "The variant's stock keeping unit, free text set by the seller (e.g. `TSHIRT-LARGE-BLUE`). Accounts with billing-reason SKU suffixes enabled receive it stamped with why the charge happened: `-S` for a first subscription charge, `-R` for a renewal, `-C` for a one-time purchase, `-U` when the payment's own metadata carries `upsell: true`, `-F` when nothing was charged. Other billing reasons carry the bare SKU. `null` when the variant has no SKU or has been deleted.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subtotal": {
+            "description": "The recorded amount for this item's full quantity, before discounts, tax, and fees, in its purchase currency. Returns `null` when no item amount was recorded.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "variant_id": {
+            "description": "The variant bought, prefixed `plan_`. Null when the variant has since been deleted.",
+            "example": "plan_xxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "variant_title": {
+            "description": "The variant's current title, or `null` when the variant has been deleted or has no title.",
+            "example": "Credit card surcharge",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "variant_id",
+          "variant_title",
+          "product_id",
+          "product_title",
+          "label",
+          "quantity",
+          "subtotal",
+          "discount_amount",
+          "sku"
+        ],
+        "type": "object"
+      },
+      "PaymentInstrument": {
+        "properties": {
+          "card": {
+            "description": "Card, Apple Pay, and Google Pay payments only: the card's network, last four, issuer identification number, expiry, and network transaction id.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentInstrumentCard"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "crypto": {
+            "description": "Crypto payments only: the on-chain transaction that the buyer sent.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PaymentInstrumentCrypto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "display_name": {
+            "description": "Buyer-facing instrument name — \"Visa •••• 4242\" when the card surfaced, else the method's own name (\"Klarna\").",
+            "example": "Visa •••• 4242",
+            "type": "string"
+          },
+          "icons": {
+            "$ref": "#/components/schemas/PaymentMethodIcons",
+            "description": "The standard icon set: square and card shapes, each in light and dark colorways."
+          },
+          "installment_count": {
+            "description": "Installment methods only: how many payments the charge splits into. Data, not copy — compose and translate the label client-side.",
+            "example": null,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "payment_method_type": {
+            "description": "The payment method type identifier, e.g. `card`, `klarna`, `apple_pay`.",
+            "example": "card",
+            "type": "string"
+          }
+        },
+        "required": [
+          "payment_method_type",
+          "display_name",
+          "icons",
+          "card",
+          "crypto",
+          "installment_count"
+        ],
+        "type": "object"
+      },
+      "PaymentInstrumentCard": {
+        "properties": {
+          "brand": {
+            "description": "The network identifier (`visa`, `amex`, …), matching `card.networks` entries and saved card payment methods. Null when the vault did not record the network.",
+            "example": "visa",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exp_month": {
+            "description": "The card's expiry month, 1 to 12. Null when the vault did not record it.",
+            "example": 10,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "exp_year": {
+            "description": "The card's four-digit expiry year. Null when the vault did not record it.",
+            "example": 2031,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "issuer_identification_number": {
+            "description": "The issuer identification number, also called the BIN: the card's leading six or eight digits, which identify the issuing bank. Null when the processor did not report it.",
+            "example": "41111111",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last4": {
+            "description": "The card's last four digits, when captured.",
+            "example": "4242",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network_transaction_id": {
+            "description": "The network transaction id this account uses for the card. It's this account's own id, from its first customer-present charge or verification on the card, when Whop has one. Otherwise it's an earlier network transaction id for this card, which can come from another account's transaction or be one brought with the card. Cite it as the prior transaction on a later merchant-initiated charge of this card at this account. Null until there is one. A webhook sent as a payment is first recorded can carry `null`, so retrieve the payment to read it.",
+            "example": "016153570198200",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "brand",
+          "last4",
+          "issuer_identification_number",
+          "exp_month",
+          "exp_year",
+          "network_transaction_id"
+        ],
+        "type": "object"
+      },
+      "PaymentInstrumentCrypto": {
+        "properties": {
+          "transaction_hash": {
+            "description": "The hash of the on-chain transaction that the buyer sent to pay. Use it to find the payment from a hash that the buyer gives you. Null until the payment provider reports the transaction.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "transaction_hash"
+        ],
+        "type": "object"
+      },
+      "PaymentMethodIcons": {
+        "properties": {
+          "card": {
+            "$ref": "#/components/schemas/PaymentMethodIconVariants",
+            "description": "The credit-card-proportioned tile (48x30)."
+          },
+          "square": {
+            "$ref": "#/components/schemas/PaymentMethodIconVariants",
+            "description": "The square tile (32x32)."
+          }
+        },
+        "required": [
+          "square",
+          "card"
+        ],
+        "type": "object"
+      },
+      "PaymentMethodIconVariants": {
+        "properties": {
+          "dark": {
+            "$ref": "#/components/schemas/PaymentMethodIconFiles",
+            "description": "The colorway for dark surfaces."
+          },
+          "light": {
+            "$ref": "#/components/schemas/PaymentMethodIconFiles",
+            "description": "The colorway for light surfaces."
+          }
+        },
+        "required": [
+          "light",
+          "dark"
+        ],
+        "type": "object"
+      },
+      "PaymentMethodIconFiles": {
+        "properties": {
+          "png_1x": {
+            "description": "Raster fallback at the shape's native size.",
+            "example": "https://content.whop.com/payment_methods/card/icons/card_dark_30.png",
+            "type": "string"
+          },
+          "png_2x": {
+            "description": "Raster fallback at double density.",
+            "example": "https://content.whop.com/payment_methods/card/icons/card_dark_60.png",
+            "type": "string"
+          },
+          "png_4x": {
+            "description": "Raster fallback at quadruple density.",
+            "example": "https://content.whop.com/payment_methods/card/icons/card_dark_120.png",
+            "type": "string"
+          },
+          "svg": {
+            "description": "The vector file. Prefer this everywhere SVG renders.",
+            "example": "https://content.whop.com/payment_methods/card/icons/card_dark.svg",
+            "type": "string"
+          }
+        },
+        "required": [
+          "svg",
+          "png_1x",
+          "png_2x",
+          "png_4x"
+        ],
+        "type": "object"
+      },
+      "PaymentRuleMatch": {
+        "properties": {
+          "action": {
+            "description": "What the rule asked for.",
+            "enum": [
+              "allow",
+              "block",
+              "review",
+              "enforce_3ds"
+            ],
+            "example": "allow",
+            "type": "string"
+          },
+          "id": {
+            "description": "Payment rule ID, prefixed `prule_`.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The rule's name when it matched. Renaming the rule afterwards does not rewrite this.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "action"
+        ],
+        "type": "object"
+      },
+      "ReceiptStatus": {
+        "description": "The status of a receipt",
+        "enum": [
+          "draft",
+          "open",
+          "authorized",
+          "paid",
+          "pending",
+          "uncollectible",
+          "unresolved",
+          "void"
+        ],
+        "example": "draft",
+        "type": "string"
+      },
+      "FriendlyReceiptStatus": {
+        "description": "The friendly status of a payment. This is a derived status that provides a human-readable summary of the payment state, combining the underlying status and substatus fields.",
+        "enum": [
+          "succeeded",
+          "requires_capture",
+          "pending",
+          "failed",
+          "blocked",
+          "past_due",
+          "canceled",
+          "price_too_low",
+          "uncollectible",
+          "refunded",
+          "auto_refunded",
+          "partially_refunded",
+          "dispute_warning",
+          "dispute_needs_response",
+          "dispute_warning_needs_response",
+          "resolution_needs_response",
+          "dispute_under_review",
+          "dispute_warning_under_review",
+          "resolution_under_review",
+          "dispute_won",
+          "dispute_warning_closed",
+          "resolution_won",
+          "dispute_lost",
+          "dispute_closed",
+          "resolution_lost",
+          "drafted",
+          "incomplete",
+          "unresolved",
+          "open_dispute",
+          "open_resolution"
+        ],
+        "example": "succeeded",
+        "type": "string"
+      },
+      "ReceiptTaxBehaviors": {
+        "description": "The type of tax inclusivity applied to the receipt, for determining whether the tax is included in the final price, or paid on top.",
+        "enum": [
+          "exclusive",
+          "inclusive",
+          "unspecified",
+          "unable_to_collect"
+        ],
+        "example": "exclusive",
+        "type": "string"
+      },
+      "UserSummary": {
+        "properties": {
+          "badges": {
+            "items": {
+              "$ref": "#/components/schemas/UserBadge",
+              "description": "Public badges for the user, in display order. Empty when the user has no badges or is suspended."
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "User ID, prefixed `user_`.",
+            "example": "user_xxxxxxxxxxxxxx",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name.",
+            "example": "Dana Whitfield",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile_picture": {
+            "$ref": "#/components/schemas/UserProfilePicture",
+            "description": "Avatar wrapper. Its `url` is always present, and is a generated placeholder when the user set no picture."
+          },
+          "username": {
+            "description": "Public username.",
+            "example": "danawhitfield",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username",
+          "name",
+          "profile_picture",
+          "badges"
+        ],
+        "type": "object"
+      },
+      "UserBadge": {
+        "properties": {
+          "type": {
+            "description": "Badge category. `whop_team` identifies a Whop team member. `verified_partner` identifies a verified member of the Whop Partners program.",
+            "enum": [
+              "whop_team",
+              "verified_partner"
+            ],
+            "example": "verified_partner",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "UserProfilePicture": {
+        "properties": {
+          "url": {
+            "description": "Avatar image URL. Always present. It is a generated placeholder when the user set no picture.",
+            "example": "https://ui-avatars.com/api/",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "PaymentVerificationChecks": {
+        "properties": {
+          "address_line1": {
+            "description": "The Address Verification Service (AVS) result for the billing street address.",
+            "example": "PASS",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "arn": {
+            "description": "The Acquirer Reference Number (ARN) that traces this charge through the card network, or null when the processor did not return one.",
+            "example": "74123456789",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authorization_code": {
+            "description": "The card issuer's authorization code for this charge, or null when the processor did not return one.",
+            "example": "A1B2C3",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "card_holder_name": {
+            "description": "Whether the cardholder name matched the issuer's records.",
+            "example": "PASS",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "card_security_code": {
+            "description": "The Card Verification Value (CVV/CVC) result.",
+            "example": "PASS",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "zip_code": {
+            "description": "The Address Verification Service (AVS) result for the billing postal code.",
+            "example": "PASS",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "address_line1",
+          "zip_code",
+          "card_holder_name",
+          "card_security_code",
+          "authorization_code",
+          "arn"
+        ],
+        "type": "object"
+      },
+      "Webhook": {
+        "properties": {
+          "api_version": {
+            "description": "The API version used to format payloads sent to this webhook endpoint.",
+            "enum": [
+              "v1",
+              "v2",
+              "v5"
+            ],
+            "example": "v1",
+            "type": "string"
+          },
+          "api_version_date": {
+            "description": "The dated API version (Api-Version-Date) that v1 payloads for this endpoint are pinned to: events serialize exactly like a REST read at this version (the native serializer where the resource has one). Null when unpinned — legacy (v2/v5) webhooks, and v1 webhooks on the legacy payload shape.",
+            "example": "2026-01-01",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "child_resource_events": {
+            "description": "Whether events are sent for child resources. For example, if the webhook is on an account, enabling this sends events only from its subaccounts.",
+            "example": false,
+            "type": "boolean"
+          },
+          "consecutive_failures": {
+            "description": "Number of consecutive deliveries whose first attempt to this endpoint failed since it last accepted one. Later retries of the same delivery do not increment it. Resets to `0` when a delivery succeeds or the webhook is re-enabled.",
+            "example": 9,
+            "type": "integer"
+          },
+          "created_at": {
+            "description": "When the webhook was created, as an ISO 8601 timestamp.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": "string"
+          },
+          "disabled_at": {
+            "description": "When Whop automatically disabled this webhook, as an ISO 8601 timestamp. `null` unless the webhook was disabled by Whop; a webhook you disabled yourself has `enabled: false` and a `null` `disabled_at`.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disabled_reason": {
+            "description": "Why Whop disabled this webhook. `delivery_failures` means every delivery failed for 3 days straight. `null` when `disabled_at` is `null`.",
+            "enum": [
+              "delivery_failures",
+              null
+            ],
+            "example": "delivery_failures",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Whether this webhook endpoint is currently active and receiving events.",
+            "example": false,
+            "type": "boolean"
+          },
+          "events": {
+            "items": {
+              "description": "Event types this webhook is subscribed to, in dot form (for example `payment.succeeded`).",
+              "enum": [
+                "account.updated",
+                "account.financing_approved",
+                "account.financing_denied",
+                "account.financing_disabled",
+                "invoice.created",
+                "invoice.marked_uncollectible",
+                "invoice.paid",
+                "invoice.past_due",
+                "invoice.voided",
+                "membership.activated",
+                "membership.deactivated",
+                "membership.trial_ending_soon",
+                "membership.updated",
+                "entry.created",
+                "entry.approved",
+                "entry.denied",
+                "entry.deleted",
+                "export.completed",
+                "export.failed",
+                "setup_intent.requires_action",
+                "setup_intent.succeeded",
+                "setup_intent.canceled",
+                "ledger_account.funds_available",
+                "swap.completed",
+                "deposit.succeeded",
+                "financial_activity.funds_available",
+                "transfer.created",
+                "transfer.completed",
+                "transfer.failed",
+                "withdrawal.created",
+                "withdrawal.updated",
+                "withdrawal.reversed",
+                "payout.created",
+                "payout.updated",
+                "payout.reversed",
+                "card_transaction.created",
+                "card_transaction.updated",
+                "card_transaction.completed",
+                "card_transaction.declined",
+                "card_transaction.reversed",
+                "card.created",
+                "card.updated",
+                "card.frozen",
+                "card.canceled",
+                "card_application.created",
+                "card_application.updated",
+                "card_application.approved",
+                "card_application.denied",
+                "course_lesson_interaction.completed",
+                "domain.created",
+                "domain.updated",
+                "domain.deleted",
+                "capital.created",
+                "capital.updated",
+                "payout_method.created",
+                "verification.succeeded",
+                "identity_profile.approved",
+                "identity_profile.rejected",
+                "identity_profile.needs_action",
+                "identity_profile.updated",
+                "payout_account.status_updated",
+                "payment.authorized",
+                "payment.canceled",
+                "resolution_center_case.created",
+                "resolution_center_case.updated",
+                "resolution_center_case.decided",
+                "product.created",
+                "product.updated",
+                "product.deleted",
+                "product.published",
+                "product.unpublished",
+                "plan.created",
+                "plan.updated",
+                "plan.deleted",
+                "shipment.created",
+                "shipment.updated",
+                "member.created",
+                "member.updated",
+                "ad_campaign.created",
+                "ad_campaign.payment_failed",
+                "ad_campaign.updated",
+                "ad_campaign.events",
+                "ad_campaign.deleted",
+                "ad_campaign.claim_ended",
+                "ad_group.created",
+                "ad_group.updated",
+                "ad_group.deleted",
+                "ad.created",
+                "ad.updated",
+                "ad.deleted",
+                "app_installation.created",
+                "app_installation.deleted",
+                "events.created",
+                "chat.message.created",
+                "chat.reaction.created",
+                "payment.created",
+                "payment.succeeded",
+                "payment.failed",
+                "payment.pending",
+                "payment.requires_action",
+                "dispute.created",
+                "dispute.updated",
+                "refund.created",
+                "refund.updated",
+                "dispute_alert.created",
+                "membership.cancel_at_period_end_changed",
+                "membership.went_valid",
+                "membership.went_invalid",
+                "membership.metadata_updated",
+                "resolution.created",
+                "resolution.updated",
+                "resolution.decided",
+                "payment.affiliate_reward_created",
+                "membership.experience_claimed",
+                "app_membership.went_valid",
+                "app_membership.went_invalid",
+                "app_payment.created",
+                "app_payment.succeeded",
+                "app_payment.failed",
+                "app_payment.pending",
+                "app_payment.requires_action",
+                "app_membership.cancel_at_period_end_changed",
+                "shipping_address.changed"
+              ],
+              "example": "payment.succeeded",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failing_since": {
+            "description": "When the current failure streak began, as an ISO 8601 timestamp. Unlike `last_failure_at`, this is set on the streak's first failed attempt, so it shows an endpoint that is failing right now. `null` when the endpoint is healthy.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Webhook ID, prefixed `hook_`.",
+            "example": "hook_xxxxxxxxxxxxxx",
+            "type": "string"
+          },
+          "last_failure_at": {
+            "description": "When a delivery to this endpoint most recently failed after exhausting retries, as an ISO 8601 timestamp. `null` if no delivery has ever failed.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_id": {
+            "description": "ID of the resource (account or app) this webhook is attached to.",
+            "example": "biz_xxxxxxxxxxxxxx",
+            "type": "string"
+          },
+          "testable_events": {
+            "items": {
+              "description": "The subset of subscribed event types that support sending test payloads, in dot form.",
+              "enum": [
+                "account.updated",
+                "account.financing_approved",
+                "account.financing_denied",
+                "account.financing_disabled",
+                "invoice.created",
+                "invoice.marked_uncollectible",
+                "invoice.paid",
+                "invoice.past_due",
+                "invoice.voided",
+                "membership.activated",
+                "membership.deactivated",
+                "membership.trial_ending_soon",
+                "membership.updated",
+                "entry.created",
+                "entry.approved",
+                "entry.denied",
+                "entry.deleted",
+                "export.completed",
+                "export.failed",
+                "setup_intent.requires_action",
+                "setup_intent.succeeded",
+                "setup_intent.canceled",
+                "ledger_account.funds_available",
+                "swap.completed",
+                "deposit.succeeded",
+                "financial_activity.funds_available",
+                "transfer.created",
+                "transfer.completed",
+                "transfer.failed",
+                "withdrawal.created",
+                "withdrawal.updated",
+                "withdrawal.reversed",
+                "payout.created",
+                "payout.updated",
+                "payout.reversed",
+                "card_transaction.created",
+                "card_transaction.updated",
+                "card_transaction.completed",
+                "card_transaction.declined",
+                "card_transaction.reversed",
+                "card.created",
+                "card.updated",
+                "card.frozen",
+                "card.canceled",
+                "card_application.created",
+                "card_application.updated",
+                "card_application.approved",
+                "card_application.denied",
+                "course_lesson_interaction.completed",
+                "domain.created",
+                "domain.updated",
+                "domain.deleted",
+                "capital.created",
+                "capital.updated",
+                "payout_method.created",
+                "verification.succeeded",
+                "identity_profile.approved",
+                "identity_profile.rejected",
+                "identity_profile.needs_action",
+                "identity_profile.updated",
+                "payout_account.status_updated",
+                "payment.authorized",
+                "payment.canceled",
+                "resolution_center_case.created",
+                "resolution_center_case.updated",
+                "resolution_center_case.decided",
+                "product.created",
+                "product.updated",
+                "product.deleted",
+                "product.published",
+                "product.unpublished",
+                "plan.created",
+                "plan.updated",
+                "plan.deleted",
+                "shipment.created",
+                "shipment.updated",
+                "member.created",
+                "member.updated",
+                "ad_campaign.created",
+                "ad_campaign.payment_failed",
+                "ad_campaign.updated",
+                "ad_campaign.events",
+                "ad_campaign.deleted",
+                "ad_campaign.claim_ended",
+                "ad_group.created",
+                "ad_group.updated",
+                "ad_group.deleted",
+                "ad.created",
+                "ad.updated",
+                "ad.deleted",
+                "app_installation.created",
+                "app_installation.deleted",
+                "events.created",
+                "chat.message.created",
+                "chat.reaction.created",
+                "payment.created",
+                "payment.succeeded",
+                "payment.failed",
+                "payment.pending",
+                "payment.requires_action",
+                "dispute.created",
+                "dispute.updated",
+                "refund.created",
+                "refund.updated",
+                "dispute_alert.created",
+                "membership.cancel_at_period_end_changed",
+                "membership.went_valid",
+                "membership.went_invalid",
+                "membership.metadata_updated",
+                "resolution.created",
+                "resolution.updated",
+                "resolution.decided",
+                "payment.affiliate_reward_created",
+                "membership.experience_claimed",
+                "app_membership.went_valid",
+                "app_membership.went_invalid",
+                "app_payment.created",
+                "app_payment.succeeded",
+                "app_payment.failed",
+                "app_payment.pending",
+                "app_payment.requires_action",
+                "app_membership.cancel_at_period_end_changed",
+                "shipping_address.changed"
+              ],
+              "example": "account.updated",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "description": "A label for this webhook endpoint, such as `Production`, shown in the dashboard. `null` if no title was set.",
+            "example": "Production",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "Destination URL where webhook payloads are delivered via HTTP POST.",
+            "example": "https://example.com/hooks",
+            "type": "string"
+          },
+          "webhook_secret": {
+            "description": "Secret key used to sign webhook payloads. Use it to verify the HMAC signature of each delivery. Returned in the create response. `null` on later reads by API keys and OAuth apps.",
+            "example": "ws_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "url",
+          "enabled",
+          "events",
+          "api_version",
+          "api_version_date",
+          "created_at",
+          "child_resource_events",
+          "webhook_secret",
+          "resource_id",
+          "consecutive_failures",
+          "failing_since",
+          "last_failure_at",
+          "disabled_at",
+          "disabled_reason",
+          "testable_events"
+        ],
+        "type": "object"
+      },
+      "WebhookListItem": {
+        "properties": {
+          "api_version": {
+            "description": "The API version used to format payloads sent to this webhook endpoint.",
+            "enum": [
+              "v1",
+              "v2",
+              "v5"
+            ],
+            "example": "v1",
+            "type": "string"
+          },
+          "api_version_date": {
+            "description": "The dated API version (Api-Version-Date) that v1 payloads for this endpoint are pinned to: events serialize exactly like a REST read at this version (the native serializer where the resource has one). Null when unpinned — legacy (v2/v5) webhooks, and v1 webhooks on the legacy payload shape.",
+            "example": "2026-01-01",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "child_resource_events": {
+            "description": "Whether events are sent for child resources. For example, if the webhook is on an account, enabling this sends events only from its subaccounts.",
+            "example": false,
+            "type": "boolean"
+          },
+          "consecutive_failures": {
+            "description": "Number of consecutive deliveries whose first attempt to this endpoint failed since it last accepted one. Later retries of the same delivery do not increment it. Resets to `0` when a delivery succeeds or the webhook is re-enabled.",
+            "example": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "description": "When the webhook was created, as an ISO 8601 timestamp.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": "string"
+          },
+          "disabled_at": {
+            "description": "When Whop automatically disabled this webhook, as an ISO 8601 timestamp. `null` unless the webhook was disabled by Whop; a webhook you disabled yourself has `enabled: false` and a `null` `disabled_at`.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disabled_reason": {
+            "description": "Why Whop disabled this webhook. `delivery_failures` means every delivery failed for 3 days straight. `null` when `disabled_at` is `null`.",
+            "enum": [
+              "delivery_failures",
+              null
+            ],
+            "example": "delivery_failures",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Whether this webhook endpoint is currently active and receiving events.",
+            "example": false,
+            "type": "boolean"
+          },
+          "events": {
+            "items": {
+              "description": "Event types this webhook is subscribed to, in dot form (for example `payment.succeeded`).",
+              "enum": [
+                "account.updated",
+                "account.financing_approved",
+                "account.financing_denied",
+                "account.financing_disabled",
+                "invoice.created",
+                "invoice.marked_uncollectible",
+                "invoice.paid",
+                "invoice.past_due",
+                "invoice.voided",
+                "membership.activated",
+                "membership.deactivated",
+                "membership.trial_ending_soon",
+                "membership.updated",
+                "entry.created",
+                "entry.approved",
+                "entry.denied",
+                "entry.deleted",
+                "export.completed",
+                "export.failed",
+                "setup_intent.requires_action",
+                "setup_intent.succeeded",
+                "setup_intent.canceled",
+                "ledger_account.funds_available",
+                "swap.completed",
+                "deposit.succeeded",
+                "financial_activity.funds_available",
+                "transfer.created",
+                "transfer.completed",
+                "transfer.failed",
+                "withdrawal.created",
+                "withdrawal.updated",
+                "withdrawal.reversed",
+                "payout.created",
+                "payout.updated",
+                "payout.reversed",
+                "card_transaction.created",
+                "card_transaction.updated",
+                "card_transaction.completed",
+                "card_transaction.declined",
+                "card_transaction.reversed",
+                "card.created",
+                "card.updated",
+                "card.frozen",
+                "card.canceled",
+                "card_application.created",
+                "card_application.updated",
+                "card_application.approved",
+                "card_application.denied",
+                "course_lesson_interaction.completed",
+                "domain.created",
+                "domain.updated",
+                "domain.deleted",
+                "capital.created",
+                "capital.updated",
+                "payout_method.created",
+                "verification.succeeded",
+                "identity_profile.approved",
+                "identity_profile.rejected",
+                "identity_profile.needs_action",
+                "identity_profile.updated",
+                "payout_account.status_updated",
+                "payment.authorized",
+                "payment.canceled",
+                "resolution_center_case.created",
+                "resolution_center_case.updated",
+                "resolution_center_case.decided",
+                "product.created",
+                "product.updated",
+                "product.deleted",
+                "product.published",
+                "product.unpublished",
+                "plan.created",
+                "plan.updated",
+                "plan.deleted",
+                "shipment.created",
+                "shipment.updated",
+                "member.created",
+                "member.updated",
+                "ad_campaign.created",
+                "ad_campaign.payment_failed",
+                "ad_campaign.updated",
+                "ad_campaign.events",
+                "ad_campaign.deleted",
+                "ad_campaign.claim_ended",
+                "ad_group.created",
+                "ad_group.updated",
+                "ad_group.deleted",
+                "ad.created",
+                "ad.updated",
+                "ad.deleted",
+                "app_installation.created",
+                "app_installation.deleted",
+                "events.created",
+                "chat.message.created",
+                "chat.reaction.created",
+                "payment.created",
+                "payment.succeeded",
+                "payment.failed",
+                "payment.pending",
+                "payment.requires_action",
+                "dispute.created",
+                "dispute.updated",
+                "refund.created",
+                "refund.updated",
+                "dispute_alert.created",
+                "membership.cancel_at_period_end_changed",
+                "membership.went_valid",
+                "membership.went_invalid",
+                "membership.metadata_updated",
+                "resolution.created",
+                "resolution.updated",
+                "resolution.decided",
+                "payment.affiliate_reward_created",
+                "membership.experience_claimed",
+                "app_membership.went_valid",
+                "app_membership.went_invalid",
+                "app_payment.created",
+                "app_payment.succeeded",
+                "app_payment.failed",
+                "app_payment.pending",
+                "app_payment.requires_action",
+                "app_membership.cancel_at_period_end_changed",
+                "shipping_address.changed"
+              ],
+              "example": "payment.succeeded",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failing_since": {
+            "description": "When the current failure streak began, as an ISO 8601 timestamp. Unlike `last_failure_at`, this is set on the streak's first failed attempt, so it shows an endpoint that is failing right now. `null` when the endpoint is healthy.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Webhook ID, prefixed `hook_`.",
+            "example": "hook_xxxxxxxxxxxxxx",
+            "type": "string"
+          },
+          "last_failure_at": {
+            "description": "When a delivery to this endpoint most recently failed after exhausting retries, as an ISO 8601 timestamp. `null` if no delivery has ever failed.",
+            "example": "2026-01-01T12:00:00.000Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_id": {
+            "description": "ID of the resource (account or app) this webhook is attached to.",
+            "example": "biz_xxxxxxxxxxxxxx",
+            "type": "string"
+          },
+          "title": {
+            "description": "A label for this webhook endpoint, such as `Production`, shown in the dashboard. `null` if no title was set.",
+            "example": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "Destination URL where webhook payloads are delivered via HTTP POST.",
+            "example": "https://shinetime.example/whop",
+            "type": "string"
+          },
+          "webhook_secret": {
+            "description": "Secret key used to sign webhook payloads. Use it to verify the HMAC signature of each delivery. Returned in the create response. `null` on later reads by API keys and OAuth apps.",
+            "example": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "url",
+          "enabled",
+          "events",
+          "api_version",
+          "api_version_date",
+          "created_at",
+          "child_resource_events",
+          "webhook_secret",
+          "resource_id",
+          "consecutive_failures",
+          "failing_since",
+          "last_failure_at",
+          "disabled_at",
+          "disabled_reason"
+        ],
+        "type": "object"
+      },
+      "PermissionAction": {
+        "description": "A permission action identifier, such as `company:basic:read`.",
+        "enum": [
+          "access_pass:basic:export",
+          "access_pass:basic:read",
+          "access_pass:control_center",
+          "access_pass:create",
+          "access_pass:delete",
+          "access_pass:stats:export",
+          "access_pass:stats:read",
+          "access_pass:update",
+          "ad_campaign:basic:export",
+          "ad_campaign:basic:read",
+          "ad_campaign:conversion:create",
+          "ad_campaign:create",
+          "ad_campaign:credit:create",
+          "ad_campaign:delete",
+          "ad_campaign:read",
+          "ad_campaign:stats:read",
+          "ad_campaign:update",
+          "ad_pixel:manage",
+          "ad_publisher:read",
+          "affiliate:basic:read",
+          "affiliate:create",
+          "affiliate:update",
+          "ai_chat:create",
+          "ai_chat:delete",
+          "ai_chat:read",
+          "ai_chat:update",
+          "ai_prompt:create",
+          "airdrop_link:basic:read",
+          "airdrop_link:manage",
+          "app_authorization:create",
+          "app_authorization:delete",
+          "app_authorization:read",
+          "app_authorization:update",
+          "audience:basic:read",
+          "audience:update",
+          "authorized_role:attach",
+          "authorized_role:create",
+          "authorized_role:delete",
+          "authorized_role:detach",
+          "authorized_role:update",
+          "authorized_user:create",
+          "authorized_user:delete",
+          "authorized_user:update",
+          "automation:manage",
+          "automation:read",
+          "automation:write",
+          "bounty:basic:read",
+          "bounty:capture_clip:complete",
+          "bounty:capture_clip:create",
+          "bounty:capture_clip:discard",
+          "bounty:create",
+          "bounty:submission:create",
+          "bounty:submission:delete",
+          "bounty:submission:vote",
+          "bounty:update",
+          "chat:manage_webhook",
+          "chat:message:create",
+          "chat:moderate",
+          "chat:read",
+          "checkout_configuration:basic:read",
+          "checkout_configuration:create",
+          "checkout_configuration:delete",
+          "checkout_request:basic:read",
+          "checkout_request:create",
+          "child_company:basic:export",
+          "company:authorized_user:email:read",
+          "company:authorized_user:read",
+          "company:balance:export",
+          "company:balance:read",
+          "company:basic:read",
+          "company:create",
+          "company:create_child",
+          "company:delete",
+          "company:delete_child",
+          "company:log:read",
+          "company:manage_checkout",
+          "company:manage_legal",
+          "company:suspend_child",
+          "company:transfer_ownership",
+          "company:update",
+          "company:update_child_fees",
+          "company_token_transaction:create",
+          "company_token_transaction:read",
+          "content_rewards:basic:export",
+          "content_rewards:basic:read",
+          "content_rewards:create",
+          "content_rewards:delete",
+          "content_rewards:moderate_submission",
+          "content_rewards:update",
+          "course_analytics:read",
+          "course_lesson_interaction:read",
+          "courses:read",
+          "courses:update",
+          "crypto_wallet:manage",
+          "crypto_wallet:swap",
+          "crypto_wallet:trade",
+          "crypto_wallet:trade:read",
+          "custom_emoji:update",
+          "developer:app_installation:read",
+          "developer:app_installation:update",
+          "developer:basic:read",
+          "developer:create_app",
+          "developer:logs:read",
+          "developer:manage_api_key",
+          "developer:manage_builds",
+          "developer:manage_oauth",
+          "developer:manage_oidc_trust",
+          "developer:manage_webhook",
+          "developer:update_app",
+          "developer:update_app_authorization",
+          "dms:channel:manage",
+          "dms:message:manage",
+          "dms:read",
+          "domain:manage",
+          "domain:read",
+          "email",
+          "email:manage",
+          "email:read",
+          "email:send",
+          "event:create",
+          "experience:attach",
+          "experience:create",
+          "experience:delete",
+          "experience:detach",
+          "experience:hidden_experience:read",
+          "experience:update",
+          "experiment:manage",
+          "experiment:read",
+          "forum:moderate",
+          "forum:post:create",
+          "forum:read",
+          "iap:read",
+          "identity:read",
+          "identity:write",
+          "incorporation:read",
+          "incorporation:write",
+          "invoice:basic:export",
+          "invoice:basic:read",
+          "invoice:create",
+          "invoice:update",
+          "lead:basic:export",
+          "lead:basic:read",
+          "lead:manage",
+          "livestream:chat:read",
+          "livestream:chat:write",
+          "livestream:create",
+          "livestream:delete",
+          "livestream:manage_recording",
+          "livestream:moderate",
+          "media:generate",
+          "media:read",
+          "member:basic:export",
+          "member:basic:read",
+          "member:email:read",
+          "member:journey:read",
+          "member:manage",
+          "member:moderate",
+          "member:payment_methods:manage",
+          "member:payment_methods:read",
+          "member:payment_methods:use",
+          "member:phone:read",
+          "member:stats:export",
+          "member:stats:read",
+          "membership:cancel",
+          "membership:create",
+          "membership:resync_access",
+          "membership:transfer",
+          "membership:update",
+          "notification:create",
+          "oauth:token_exchange",
+          "openid",
+          "partner:basic:read",
+          "partner:commission_advance:accept",
+          "partner:commission_advance:update",
+          "partner:create",
+          "partner:email:read",
+          "partner:fees:update",
+          "partner:handoff",
+          "partner:invite:create",
+          "partner:referral_request:accept",
+          "partner:referral_request:cancel",
+          "partner:referral_request:create",
+          "partner:referral_request:decline",
+          "partner:referral_request:read",
+          "payment:basic:export",
+          "payment:basic:read",
+          "payment:charge",
+          "payment:dispute",
+          "payment:dispute:export",
+          "payment:dispute:read",
+          "payment:dispute_alert:read",
+          "payment:manage",
+          "payment:resolution_center",
+          "payment:resolution_center_case:export",
+          "payment:resolution_center_case:manage",
+          "payment:resolution_center_case:read",
+          "payment:setup_intent:manage",
+          "payment:setup_intent:read",
+          "payout:account:read",
+          "payout:account:update",
+          "payout:create_destination",
+          "payout:delete_destination",
+          "payout:destination:read",
+          "payout:transfer:export",
+          "payout:transfer:read",
+          "payout:transfer_funds",
+          "payout:update_destination",
+          "payout:withdraw_funds",
+          "payout:withdrawal:export",
+          "payout:withdrawal:read",
+          "plan:basic:export",
+          "plan:basic:read",
+          "plan:create",
+          "plan:delete",
+          "plan:stats:export",
+          "plan:stats:read",
+          "plan:update",
+          "plan:waitlist:export",
+          "plan:waitlist:manage",
+          "plan:waitlist:read",
+          "profile",
+          "promo_code:basic:export",
+          "promo_code:basic:read",
+          "promo_code:create",
+          "promo_code:delete",
+          "promo_code:update",
+          "referral:basic:read",
+          "referral:partner:create",
+          "review:delete",
+          "shipment:basic:read",
+          "shipment:create",
+          "social_account:create",
+          "social_account:delete",
+          "social_account:read",
+          "social_link:update",
+          "stats:read",
+          "support_chat:create",
+          "support_chat:message:create",
+          "support_chat:read",
+          "tracking_link:basic:export",
+          "tracking_link:basic:read",
+          "tracking_link:create",
+          "tracking_link:delete",
+          "tracking_link:stats:export",
+          "tracking_link:stats:read",
+          "tracking_link:update",
+          "user:abuse_report:create",
+          "user:abuse_report:read",
+          "user:balance:read",
+          "user:email:read",
+          "user:notifications:read",
+          "user:notifications:update",
+          "user:payment:charge",
+          "user:profile:update",
+          "user:staff:read",
+          "waitlist_entry:cancel",
+          "waitlist_entry:create",
+          "waitlist_entry:read",
+          "webhook_receive:accounts",
+          "webhook_receive:ad_campaigns",
+          "webhook_receive:ad_groups",
+          "webhook_receive:ads",
+          "webhook_receive:app_installations",
+          "webhook_receive:app_memberships",
+          "webhook_receive:app_payments",
+          "webhook_receive:card_applications",
+          "webhook_receive:card_transactions",
+          "webhook_receive:cards",
+          "webhook_receive:chat",
+          "webhook_receive:courses",
+          "webhook_receive:deposits",
+          "webhook_receive:disputes",
+          "webhook_receive:domains",
+          "webhook_receive:entries",
+          "webhook_receive:events",
+          "webhook_receive:exports",
+          "webhook_receive:financial_activity",
+          "webhook_receive:identity_profiles",
+          "webhook_receive:invoices",
+          "webhook_receive:ledger_accounts",
+          "webhook_receive:members",
+          "webhook_receive:memberships",
+          "webhook_receive:payments",
+          "webhook_receive:payout_accounts",
+          "webhook_receive:payout_methods",
+          "webhook_receive:plans",
+          "webhook_receive:products",
+          "webhook_receive:refunds",
+          "webhook_receive:resolutions",
+          "webhook_receive:setup_intents",
+          "webhook_receive:shipments",
+          "webhook_receive:swaps",
+          "webhook_receive:transfers",
+          "webhook_receive:verifications",
+          "webhook_receive:withdrawals"
+        ],
+        "example": "access_pass:basic:export",
+        "type": "string",
+        "x-enumNames": [
+          "AccessPassBasicExport",
+          "AccessPassBasicRead",
+          "AccessPassControlCenter",
+          "AccessPassCreate",
+          "AccessPassDelete",
+          "AccessPassStatsExport",
+          "AccessPassStatsRead",
+          "AccessPassUpdate",
+          "AdCampaignBasicExport",
+          "AdCampaignBasicRead",
+          "AdCampaignConversionCreate",
+          "AdCampaignCreate",
+          "AdCampaignCreditCreate",
+          "AdCampaignDelete",
+          "AdCampaignRead",
+          "AdCampaignStatsRead",
+          "AdCampaignUpdate",
+          "AdPixelManage",
+          "AdPublisherRead",
+          "AffiliateBasicRead",
+          "AffiliateCreate",
+          "AffiliateUpdate",
+          "AiChatCreate",
+          "AiChatDelete",
+          "AiChatRead",
+          "AiChatUpdate",
+          "AiPromptCreate",
+          "AirdropLinkBasicRead",
+          "AirdropLinkManage",
+          "AppAuthorizationCreate",
+          "AppAuthorizationDelete",
+          "AppAuthorizationRead",
+          "AppAuthorizationUpdate",
+          "AudienceBasicRead",
+          "AudienceUpdate",
+          "AuthorizedRoleAttach",
+          "AuthorizedRoleCreate",
+          "AuthorizedRoleDelete",
+          "AuthorizedRoleDetach",
+          "AuthorizedRoleUpdate",
+          "AuthorizedUserCreate",
+          "AuthorizedUserDelete",
+          "AuthorizedUserUpdate",
+          "AutomationManage",
+          "AutomationRead",
+          "AutomationWrite",
+          "BountyBasicRead",
+          "BountyCaptureClipComplete",
+          "BountyCaptureClipCreate",
+          "BountyCaptureClipDiscard",
+          "BountyCreate",
+          "BountySubmissionCreate",
+          "BountySubmissionDelete",
+          "BountySubmissionVote",
+          "BountyUpdate",
+          "ChatManageWebhook",
+          "ChatMessageCreate",
+          "ChatModerate",
+          "ChatRead",
+          "CheckoutConfigurationBasicRead",
+          "CheckoutConfigurationCreate",
+          "CheckoutConfigurationDelete",
+          "CheckoutRequestBasicRead",
+          "CheckoutRequestCreate",
+          "ChildCompanyBasicExport",
+          "CompanyAuthorizedUserEmailRead",
+          "CompanyAuthorizedUserRead",
+          "CompanyBalanceExport",
+          "CompanyBalanceRead",
+          "CompanyBasicRead",
+          "CompanyCreate",
+          "CompanyCreateChild",
+          "CompanyDelete",
+          "CompanyDeleteChild",
+          "CompanyLogRead",
+          "CompanyManageCheckout",
+          "CompanyManageLegal",
+          "CompanySuspendChild",
+          "CompanyTransferOwnership",
+          "CompanyUpdate",
+          "CompanyUpdateChildFees",
+          "CompanyTokenTransactionCreate",
+          "CompanyTokenTransactionRead",
+          "ContentRewardsBasicExport",
+          "ContentRewardsBasicRead",
+          "ContentRewardsCreate",
+          "ContentRewardsDelete",
+          "ContentRewardsModerateSubmission",
+          "ContentRewardsUpdate",
+          "CourseAnalyticsRead",
+          "CourseLessonInteractionRead",
+          "CoursesRead",
+          "CoursesUpdate",
+          "CryptoWalletManage",
+          "CryptoWalletSwap",
+          "CryptoWalletTrade",
+          "CryptoWalletTradeRead",
+          "CustomEmojiUpdate",
+          "DeveloperAppInstallationRead",
+          "DeveloperAppInstallationUpdate",
+          "DeveloperBasicRead",
+          "DeveloperCreateApp",
+          "DeveloperLogsRead",
+          "DeveloperManageApiKey",
+          "DeveloperManageBuilds",
+          "DeveloperManageOauth",
+          "DeveloperManageOidcTrust",
+          "DeveloperManageWebhook",
+          "DeveloperUpdateApp",
+          "DeveloperUpdateAppAuthorization",
+          "DmsChannelManage",
+          "DmsMessageManage",
+          "DmsRead",
+          "DomainManage",
+          "DomainRead",
+          "Email",
+          "EmailManage",
+          "EmailRead",
+          "EmailSend",
+          "EventCreate",
+          "ExperienceAttach",
+          "ExperienceCreate",
+          "ExperienceDelete",
+          "ExperienceDetach",
+          "ExperienceHiddenExperienceRead",
+          "ExperienceUpdate",
+          "ExperimentManage",
+          "ExperimentRead",
+          "ForumModerate",
+          "ForumPostCreate",
+          "ForumRead",
+          "IapRead",
+          "IdentityRead",
+          "IdentityWrite",
+          "IncorporationRead",
+          "IncorporationWrite",
+          "InvoiceBasicExport",
+          "InvoiceBasicRead",
+          "InvoiceCreate",
+          "InvoiceUpdate",
+          "LeadBasicExport",
+          "LeadBasicRead",
+          "LeadManage",
+          "LivestreamChatRead",
+          "LivestreamChatWrite",
+          "LivestreamCreate",
+          "LivestreamDelete",
+          "LivestreamManageRecording",
+          "LivestreamModerate",
+          "MediaGenerate",
+          "MediaRead",
+          "MemberBasicExport",
+          "MemberBasicRead",
+          "MemberEmailRead",
+          "MemberJourneyRead",
+          "MemberManage",
+          "MemberModerate",
+          "MemberPaymentMethodsManage",
+          "MemberPaymentMethodsRead",
+          "MemberPaymentMethodsUse",
+          "MemberPhoneRead",
+          "MemberStatsExport",
+          "MemberStatsRead",
+          "MembershipCancel",
+          "MembershipCreate",
+          "MembershipResyncAccess",
+          "MembershipTransfer",
+          "MembershipUpdate",
+          "NotificationCreate",
+          "OauthTokenExchange",
+          "Openid",
+          "PartnerBasicRead",
+          "PartnerCommissionAdvanceAccept",
+          "PartnerCommissionAdvanceUpdate",
+          "PartnerCreate",
+          "PartnerEmailRead",
+          "PartnerFeesUpdate",
+          "PartnerHandoff",
+          "PartnerInviteCreate",
+          "PartnerReferralRequestAccept",
+          "PartnerReferralRequestCancel",
+          "PartnerReferralRequestCreate",
+          "PartnerReferralRequestDecline",
+          "PartnerReferralRequestRead",
+          "PaymentBasicExport",
+          "PaymentBasicRead",
+          "PaymentCharge",
+          "PaymentDispute",
+          "PaymentDisputeExport",
+          "PaymentDisputeRead",
+          "PaymentDisputeAlertRead",
+          "PaymentManage",
+          "PaymentResolutionCenter",
+          "PaymentResolutionCenterCaseExport",
+          "PaymentResolutionCenterCaseManage",
+          "PaymentResolutionCenterCaseRead",
+          "PaymentSetupIntentManage",
+          "PaymentSetupIntentRead",
+          "PayoutAccountRead",
+          "PayoutAccountUpdate",
+          "PayoutCreateDestination",
+          "PayoutDeleteDestination",
+          "PayoutDestinationRead",
+          "PayoutTransferExport",
+          "PayoutTransferRead",
+          "PayoutTransferFunds",
+          "PayoutUpdateDestination",
+          "PayoutWithdrawFunds",
+          "PayoutWithdrawalExport",
+          "PayoutWithdrawalRead",
+          "PlanBasicExport",
+          "PlanBasicRead",
+          "PlanCreate",
+          "PlanDelete",
+          "PlanStatsExport",
+          "PlanStatsRead",
+          "PlanUpdate",
+          "PlanWaitlistExport",
+          "PlanWaitlistManage",
+          "PlanWaitlistRead",
+          "Profile",
+          "PromoCodeBasicExport",
+          "PromoCodeBasicRead",
+          "PromoCodeCreate",
+          "PromoCodeDelete",
+          "PromoCodeUpdate",
+          "ReferralBasicRead",
+          "ReferralPartnerCreate",
+          "ReviewDelete",
+          "ShipmentBasicRead",
+          "ShipmentCreate",
+          "SocialAccountCreate",
+          "SocialAccountDelete",
+          "SocialAccountRead",
+          "SocialLinkUpdate",
+          "StatsRead",
+          "SupportChatCreate",
+          "SupportChatMessageCreate",
+          "SupportChatRead",
+          "TrackingLinkBasicExport",
+          "TrackingLinkBasicRead",
+          "TrackingLinkCreate",
+          "TrackingLinkDelete",
+          "TrackingLinkStatsExport",
+          "TrackingLinkStatsRead",
+          "TrackingLinkUpdate",
+          "UserAbuseReportCreate",
+          "UserAbuseReportRead",
+          "UserBalanceRead",
+          "UserEmailRead",
+          "UserNotificationsRead",
+          "UserNotificationsUpdate",
+          "UserPaymentCharge",
+          "UserProfileUpdate",
+          "UserStaffRead",
+          "WaitlistEntryCancel",
+          "WaitlistEntryCreate",
+          "WaitlistEntryRead",
+          "WebhookReceiveAccounts",
+          "WebhookReceiveAdCampaigns",
+          "WebhookReceiveAdGroups",
+          "WebhookReceiveAds",
+          "WebhookReceiveAppInstallations",
+          "WebhookReceiveAppMemberships",
+          "WebhookReceiveAppPayments",
+          "WebhookReceiveCardApplications",
+          "WebhookReceiveCardTransactions",
+          "WebhookReceiveCards",
+          "WebhookReceiveChat",
+          "WebhookReceiveCourses",
+          "WebhookReceiveDeposits",
+          "WebhookReceiveDisputes",
+          "WebhookReceiveDomains",
+          "WebhookReceiveEntries",
+          "WebhookReceiveEvents",
+          "WebhookReceiveExports",
+          "WebhookReceiveFinancialActivity",
+          "WebhookReceiveIdentityProfiles",
+          "WebhookReceiveInvoices",
+          "WebhookReceiveLedgerAccounts",
+          "WebhookReceiveMembers",
+          "WebhookReceiveMemberships",
+          "WebhookReceivePayments",
+          "WebhookReceivePayoutAccounts",
+          "WebhookReceivePayoutMethods",
+          "WebhookReceivePlans",
+          "WebhookReceiveProducts",
+          "WebhookReceiveRefunds",
+          "WebhookReceiveResolutions",
+          "WebhookReceiveSetupIntents",
+          "WebhookReceiveShipments",
+          "WebhookReceiveSwaps",
+          "WebhookReceiveTransfers",
+          "WebhookReceiveVerifications",
+          "WebhookReceiveWithdrawals"
+        ]
+      }
+    },
+    "parameters": {
+      "ApiVersionDate": {
+        "description": "Pins the request to a dated API version.",
+        "in": "header",
+        "name": "Api-Version-Date",
+        "required": false,
+        "schema": {
+          "example": "2026-11-25",
+          "type": "string"
+        }
+      },
+      "IdempotencyKey": {
+        "description": "A unique key that makes this request safe to retry. See [Idempotent requests](https://docs.whop.com/developer/api/idempotency).",
+        "in": "header",
+        "name": "Idempotency-Key",
+        "required": false,
+        "schema": {
+          "example": "d9105228-4a08-46b1-8b91-42fed586d383",
+          "maxLength": 255,
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/V1ErrorResponse"
+            }
+          }
+        },
+        "description": "Unauthorized"
+      },
+      "Conflict": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/V1ErrorResponse"
+            }
+          }
+        },
+        "description": "Conflict"
+      },
+      "Forbidden": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/V1ErrorResponse"
+            }
+          }
+        },
+        "description": "Forbidden"
+      },
+      "NotFound": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/V1ErrorResponse"
+            }
+          }
+        },
+        "description": "Resource not found"
+      },
+      "InvalidParameters": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/V1ErrorResponse"
+            }
+          }
+        },
+        "description": "Invalid Parameters"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "auth-scheme",
+        "description": "An Account API key, an App API key, an account access token, an account-scoped user token, or a user OAuth token. Prepend the key or token with `Bearer`, for example `Bearer ***************************`. See [Auth & API keys](/developer/guides/auth-scoping) for how to get each one.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "accountApiKeyOrAppApiKeyOrAccountTokenOrAccountUserTokenAuth": {
+        "bearerFormat": "auth-scheme",
+        "description": "An Account API key, an App API key, an account access token, or an account-scoped user token. Prepend the key or token with `Bearer`, for example `Bearer ***************************`. See [Auth & API keys](/developer/guides/auth-scoping) for how to get each one.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  }
+}

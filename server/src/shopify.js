@@ -18,6 +18,9 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
   if (!pool?.query || !pool?.connect || !models?.storeRow) throw new TypeError('A PostgreSQL pool and paid-owned store models are required.');
   const config = shopifyConfiguration(env);
   const provider = createProvider(config, transport);
+  const allowedScopes = config.sandboxOrderWrites ? [...SCOPES, 'write_orders'] : [...SCOPES];
+  const identityOf = (data, shop) => shopIdentity(data, shop, config.sandboxOrderWrites);
+  const pairOf = raw => tokenPair(raw, config.sandboxOrderWrites);
 
   function binding(session) {
     if (!session?.user?.id || !validOpaque(session.csrfToken)) fail('unauthenticated', 'Sign in to the initiating verified Mulch session.', 401);
@@ -85,7 +88,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
     const message = stale ? 'A previous sync was interrupted. Run another bounded sync.' : safeMessages.has(current?.sync_message) ? current.sync_message : undefined;
     return { configured: config.configured, connected, status, shopDomain: row.shop_domain,
       ...(current?.shop_id ? { shopId: current.shop_id } : {}), apiVersion: API_VERSION,
-      scopes: current?.scopes?.length ? current.scopes.filter(scope => SCOPES.includes(scope)) : [...SCOPES], orderWindowDays: 60,
+      scopes: current?.scopes?.length ? current.scopes.filter(scope => allowedScopes.includes(scope)) : [...SCOPES], orderWindowDays: 60,
       sync: { state: stale ? 'error' : current?.sync_state || 'never', lastSyncedAt: iso(current?.last_synced_at), products: current?.product_count || 0, orders: current?.order_count || 0,
         truncated: current?.truncated === true, ...(message ? { message } : {}) } };
   }
@@ -115,7 +118,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       await client.query("DELETE FROM mulch_shopify_oauth_states WHERE store_id=$1 AND expires_at<clock_timestamp()-interval '1 day'", [row.id]);
     }));
     const url = new URL(`https://${shop}/admin/oauth/authorize`);
-    url.search = new URLSearchParams({ client_id: config.clientId, scope: SCOPES.join(','), redirect_uri: config.callback, state }).toString();
+    url.search = new URLSearchParams({ client_id: config.clientId, scope: allowedScopes.join(','), redirect_uri: config.callback, state }).toString();
     return { url: url.href, state: 'authorization_pending' };
   }
   function validateCallback(url) { return validateOAuth(url, config); }
@@ -157,8 +160,8 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       try {
         const raw = await provider.oauth(fields.shop, { code: fields.code, expiring: '1' }, deadline);
         exchanged = true;
-        const pair = tokenPair(raw);
-        const identity = shopIdentity(await provider.read(fields.shop, pair.access, SHOP_QUERY, {}, deadline), fields.shop);
+        const pair = pairOf(raw);
+        const identity = identityOf(await provider.read(fields.shop, pair.access, SHOP_QUERY, {}, deadline), fields.shop);
         if (current.shop_id && current.shop_id !== identity.id) providerFail('shopify_identity_invalid');
         await tx(client, async () => {
           await check(true); remaining(deadline);
@@ -181,16 +184,34 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
     if (new Date(current.refresh_expires_at).getTime() <= Date.now()) providerFail('shopify_reauthorization_required');
     if (new Date(current.access_expires_at).getTime() > Date.now() + 45000) return decryptToken(config.key, current.access_ciphertext, current.shop_domain, current.store_id, 'access');
     const refresh = decryptToken(config.key, current.refresh_ciphertext, current.shop_domain, current.store_id, 'refresh');
-    const pair = tokenPair(await provider.oauth(current.shop_domain, { grant_type: 'refresh_token', refresh_token: refresh }, deadline));
-    const identity = shopIdentity(await provider.read(current.shop_domain, pair.access, SHOP_QUERY, {}, deadline), current.shop_domain);
+    const pair = pairOf(await provider.oauth(current.shop_domain, { grant_type: 'refresh_token', refresh_token: refresh }, deadline));
+    const identity = identityOf(await provider.read(current.shop_domain, pair.access, SHOP_QUERY, {}, deadline), current.shop_domain);
     if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
     await tx(client, async () => {
-      await authorized(client, session, current.store_id, current.shop_domain, true);
+      if (session) await authorized(client, session, current.store_id, current.shop_domain, true);
+      else await models.storeRow(current.owner_id, current.store_id, client, true);
       const latest = await connection(client, current.store_id);
       if (latest.status !== 'connected' || latest.generation !== current.generation) providerFail('shopify_reauthorization_required');
       remaining(deadline); await savePair(client, current, pair);
     });
     return pair.access;
+  }
+  async function withSandboxOrderAccess(row, work) {
+    requireConfigured(config);
+    if (!config.sandboxOrderWrites || row.shop_domain !== 'mulch-integration-test.myshopify.com') fail('sandbox_order_write_disabled', 'Shopify test-order writes are disabled.', 409);
+    return locked(row.shop_domain, async client => {
+      await tx(client, () => models.storeRow(row.owner_id, row.id, client, true));
+      const current = await connection(client, row.id);
+      if (!current || current.owner_id !== row.owner_id || current.shop_id !== 'gid://shopify/Shop/84411351291' || current.shop_domain !== row.shop_domain) fail('sandbox_shop_invalid', 'The exact development-store identity is required.', 409);
+      const deadline = Date.now() + 23000;
+      const token = await accessToken(client, null, current, deadline);
+      const identity = identityOf(await provider.read(row.shop_domain, token, SHOP_QUERY, {}, deadline), row.shop_domain);
+      if (identity.id !== current.shop_id || !identity.scopes.includes('write_orders')) fail('sandbox_write_scope_required', 'Approve write_orders on the Shopify test store, then reconnect Shopify.', 409);
+      // No token leaves the server or this finite locked callback. Re-check the
+      // purchased binding immediately before allowing any provider operation.
+      await models.storeRow(row.owner_id, row.id, client);
+      return work({ shop: row.shop_domain, shopId: current.shop_id, token, deadline });
+    });
   }
   async function sync(session, row) {
     requireConfigured(config); const shop = exactShop(row.shop_domain); const startedAt = Date.now();
@@ -202,7 +223,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       await client.query("UPDATE mulch_shopify_connections SET sync_state='running',sync_started_at=clock_timestamp(),sync_message=NULL,updated_at=now() WHERE store_id=$1", [row.id]);
       try {
         const token = await accessToken(client, session, current, deadline);
-        const identity = shopIdentity(await provider.read(shop, token, SHOP_QUERY, {}, deadline), shop);
+        const identity = identityOf(await provider.read(shop, token, SHOP_QUERY, {}, deadline), shop);
         if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
         const products = await snapshot(provider, current, token, 'products', deadline, startedAt);
         const orders = await snapshot(provider, current, token, 'orders', deadline, startedAt);
@@ -290,5 +311,5 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       } : {}) };
     }));
   }
-  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, products: row => list(row, 'products'), orders: row => list(row, 'orders'), webhook });
+  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, products: row => list(row, 'products'), orders: row => list(row, 'orders'), webhook, withSandboxOrderAccess });
 }

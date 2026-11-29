@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { Pool } from 'pg';
 import { createApp } from '../server/src/app.js';
 import { createAuth } from '../server/src/auth.js';
@@ -93,6 +94,14 @@ try {
   if (!complete) {
     if (process.env.APPLY_MULCH_SCHEMA !== 'yes') throw new Error('Sandbox schema is incomplete; set APPLY_MULCH_SCHEMA=yes for the explicit one-time bootstrap.');
     await import('./migrate.mjs');
+  }
+  if (process.env.MULCH_SANDBOX_CUSTOMER_CHECKOUT_ENABLED === 'yes') {
+    const schema = await pool.query('SELECT 1 FROM mulch_schema_migrations WHERE version=4');
+    if (!schema.rows.length) {
+      if (process.env.APPLY_MULCH_SCHEMA !== 'yes') throw new Error('Sandbox customer checkout schema requires explicit APPLY_MULCH_SCHEMA=yes.');
+      await pool.query(await readFile(new URL('../server/migrations/004_sandbox_customer_checkout.sql', import.meta.url), 'utf8'));
+      console.log('Installed isolated sandbox customer checkout schema; no payment or order operation performed.');
+    }
   }
   const auth = sandboxAuth(createAuth({ pool, env: process.env }), pool);
   const entitlements = createEntitlements({ pool, env: process.env });

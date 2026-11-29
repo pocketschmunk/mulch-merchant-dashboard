@@ -5,6 +5,7 @@ import { describeError } from '../lib/api';
 import { canSyncShopify, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, shopifyAmount, startShopifyAuthorization, syncShopifyView } from '../lib/shopify';
 import type { ShopifyView } from '../lib/shopify';
 import { Badge, Empty, Loading, Metric, Notice, Panel } from '../components/UI';
+import { SandboxCheckout } from './SandboxCheckout';
 
 type Operation = 'loading' | 'syncing' | 'connecting' | null;
 
@@ -141,6 +142,8 @@ export function ShopifyIntegration({ store, csrf, api }: { store: Store; csrf: s
     finally { if (version === generation.current) { pending.current = false; setOperation(null); } }
   }
 
-  return <ShopifyPanel shopDomain={store.shopDomain} view={view} operation={operation} error={error} message={message}
-    onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />;
+  return <div className="stack"><ShopifyPanel shopDomain={store.shopDomain} view={view} operation={operation} error={error} message={message}
+    onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />
+    <SandboxCheckout store={store} csrf={csrf} api={api} />
+  </div>;
 }

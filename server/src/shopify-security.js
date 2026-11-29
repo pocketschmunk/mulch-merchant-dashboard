@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual, createCipheriv, createDecipheriv } from 'node:crypto';
 import { fail } from './security.js';
+import { sandboxCustomerEnabled } from './sandbox-whop.js';
 
 export const API_VERSION = '2026-10';
 export const SCOPES = Object.freeze(['read_products', 'read_orders']);
@@ -26,7 +27,8 @@ export function shopifyConfiguration(env = {}) {
     if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return { configured: false };
     const key = Buffer.from(encoded, 'base64');
     if (key.length !== 32 || key.toString('base64') !== encoded || key.equals(Buffer.alloc(32)) || encoded === secret) return { configured: false };
-    return { configured: true, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks`, clientId, secret, key };
+    return { configured: true, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks`, clientId, secret, key,
+      sandboxOrderWrites: sandboxCustomerEnabled(env) };
   } catch { return { configured: false }; }
 }
 export function requireConfigured(config) {

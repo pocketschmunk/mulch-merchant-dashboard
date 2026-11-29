@@ -132,22 +132,24 @@ export function createProvider(config, transport) {
   }
   return { oauth, read };
 }
-export function grantedScopes(value) {
+export function grantedScopes(value, sandboxOrderWrites = false) {
   const list = typeof value === 'string' ? value.split(',').map(scope => scope.trim()) : value;
-  if (!Array.isArray(list) || list.length !== SCOPES.length || new Set(list).size !== SCOPES.length || SCOPES.some(scope => !list.includes(scope))) providerFail('shopify_scope_invalid');
-  return [...SCOPES];
+  const allowed = sandboxOrderWrites ? [...SCOPES, 'write_orders'] : [...SCOPES];
+  if (!Array.isArray(list) || new Set(list).size !== list.length || list.some(scope => !allowed.includes(scope))
+    || !list.includes('read_products') || (!list.includes('read_orders') && !(sandboxOrderWrites && list.includes('write_orders')))) providerFail('shopify_scope_invalid');
+  return allowed.filter(scope => list.includes(scope));
 }
-export function tokenPair(value) {
+export function tokenPair(value, sandboxOrderWrites = false) {
   const token = item => typeof item === 'string' && /^[\x21-\x7e]{1,4096}$/.test(item);
   const duration = item => Number.isSafeInteger(item) && item >= 60 && item <= 366 * 86400;
   if (!value || !token(value.access_token) || !token(value.refresh_token) || !duration(value.expires_in) || !duration(value.refresh_token_expires_in) || value.associated_user || value.associated_user_scope) providerFail('shopify_reauthorization_required');
-  const scopes = grantedScopes(value.scope);
+  const scopes = grantedScopes(value.scope, sandboxOrderWrites);
   const issued = Date.now();
   return { access: value.access_token, refresh: value.refresh_token, accessExpires: new Date(issued + value.expires_in * 1000), refreshExpires: new Date(issued + value.refresh_token_expires_in * 1000), scopes };
 }
-export function shopIdentity(data, expected) {
+export function shopIdentity(data, expected, sandboxOrderWrites = false) {
   if (!data?.shop || typeof data.shop.id !== 'string' || !/^gid:\/\/shopify\/Shop\/[0-9]{1,32}$/.test(data.shop.id) || data.shop.myshopifyDomain !== expected) providerFail('shopify_identity_invalid');
-  const scopes = grantedScopes(data.currentAppInstallation?.accessScopes?.map(scope => scope.handle));
+  const scopes = grantedScopes(data.currentAppInstallation?.accessScopes?.map(scope => scope.handle), sandboxOrderWrites);
   return { id: data.shop.id, scopes };
 }
 function string(value, maximum = 300) {

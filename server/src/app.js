@@ -6,6 +6,8 @@ import { PLANS, TIERS } from './fees.js';
 import { capabilities, setupChecks } from './readiness.js';
 import { securityHeaders, serveStatic } from './static.js';
 import { createShopify } from './shopify.js';
+import { createSandboxCustomerCheckout } from './sandbox-customer-checkout.js';
+import { sandboxCustomerEnabled } from './sandbox-whop.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -31,6 +33,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
   models.shopify = shopify;
+  const sandboxCheckout = sandboxCustomerEnabled(env) ? createSandboxCustomerCheckout({ pool, env, models, shopify, entitlements }) : null;
   const server = createServer(async (req, res) => {
     securityHeaders(res, env);
     try {
@@ -53,6 +56,11 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (req.method !== 'POST') fail('not_found', 'API route not found.', 404);
         await shopify.webhook(req);
         return send(res, 200, { ok: true });
+      }
+      if (pathname === '/api/sandbox-customer/webhooks' && sandboxCheckout) {
+        if (req.method !== 'POST') fail('not_found', 'API route not found.', 404);
+        await sandboxCheckout.receive(req);
+        return send(res, 202, { accepted: true });
       }
       if (req.method === 'GET' && pathname === '/healthz') return send(res, 200, { ok: true, sourceOnly: true });
       if (req.method === 'GET' && pathname === '/api/public-config') return send(res, 200, {
@@ -90,6 +98,18 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'sandbox-checkout' && sandboxCheckout) {
+        if (req.method === 'GET' && part === 'status' && !resourceId && !action) return send(res, 200, await sandboxCheckout.status(row));
+        if (req.method === 'POST' && part === 'create' && !resourceId && !action) {
+          const body = object(await readBody(req), ['requestId'], ['requestId']);
+          return send(res, 201, await sandboxCheckout.create(row, body.requestId));
+        }
+        if (req.method === 'POST' && part && resourceId === 'process' && !action) {
+          object(await readBody(req), []);
+          return send(res, 200, await sandboxCheckout.process(row, part));
+        }
+        fail('not_found', 'API route not found.', 404);
+      }
       if (section === 'shopify' && part && !resourceId && !action) {
         if (req.method === 'GET' && part === 'status') return send(res, 200, await shopify.status(row));
         if (req.method === 'GET' && part === 'products') return send(res, 200, await shopify.products(row));

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AppError } from './security.js';
 import { exactShop } from './shopify-security.js';
-import { nativeShopifyDiagnostic, safeShopifyDiagnostic } from './sandbox-shopify-diagnostics.js';
+import { nativeShopifyDiagnostic, safeShopifyDiagnostic, safeOrderValidationMessage } from './sandbox-shopify-diagnostics.js';
 
 // Wired only through the strictly guarded sandbox customer checkout service. No production configuration,
 // credential lookup, payment call, fulfillment mutation or generic order input.
@@ -265,8 +265,10 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
       || !(item.field === null || (Array.isArray(item.field) && item.field.every(part => typeof part === 'string'))))) uncertain();
     if (payload.userErrors.length) {
       if (payload.order !== null) uncertain();
-      const diagnostic = nativeShopifyDiagnostic({ errors: payload.userErrors.map(item => ({ path: item.field, code: item.code })) }, 'create');
-      fail('sandbox_shopify_rejected', { reference: context.reference, userErrorCount: payload.userErrors.length, noCreation: true, ...diagnostic, reason: 'user_errors' });
+      const diagnostic = nativeShopifyDiagnostic({ errors: payload.userErrors.map(item => ({ path: item.field, code: item.code, message: item.message })) }, 'create');
+      const validationMessage = payload.userErrors.slice(0, 4).map(item => safeOrderValidationMessage(item.message, context.token)).filter(Boolean).join(' | ');
+      fail('sandbox_shopify_rejected', { reference: context.reference, userErrorCount: payload.userErrors.length, noCreation: true,
+        ...safeShopifyDiagnostic({ ...diagnostic, reason: 'user_errors', validationMessage }) });
     }
     let order;
     try { order = normalize(payload.order, context.reference); } catch { uncertain(); }

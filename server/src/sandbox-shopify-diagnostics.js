@@ -29,6 +29,27 @@ const ERROR_CODES = new Set(['sandbox_order_uncertain', 'sandbox_shopify_input_i
   'shopify_provider_unavailable', 'shopify_reauthorization_required', 'shopify_scope_invalid', 'shopify_sync_deadline',
   'shopify_binding_invalid', 'shopify_busy', 'shopify_not_configured', 'shopify_shop_invalid']);
 
+// Only for native userErrors from the fixed no-customer order input. Scrub the
+// actual access token BEFORE bounding text, never headers or a raw response.
+export function safeOrderValidationMessage(value, token = '') {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  if (value.length > 8192) return 'Validation message exceeded the safe size bound.';
+  let text = value;
+  if (typeof token === 'string' && token) {
+    for (const secret of new Set([token, encodeURIComponent(token), JSON.stringify(token).slice(1, -1)])) {
+      text = text.split(secret).join('[redacted credential]');
+    }
+  }
+  text = text.replace(/https?:\/\/[^\s<>]+/gi, '[redacted URL]')
+    .replace(/\b(?:shp[a-z]*_|(?:sk|rk|ws)_)[A-Za-z0-9_-]+/gi, '[redacted credential]')
+    .replace(/\b(?:authorization|access[_ -]?token|client[_ -]?secret|api[_ -]?key|password)\s*[:=]\s*[^\s,;]+/gi, '[redacted credential]')
+    .replace(/[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[redacted email]')
+    .replace(/\b[A-Za-z0-9_-]{24,}\b/g, value => FIELDS.has(value) || CODES.has(value) || SCOPES.includes(value) ? value : '[redacted identifier]')
+    .replace(/\+?\d[\d .()-]{6,}\d/g, '[redacted number]')
+    .replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+  return text.slice(0, 1024);
+}
+
 export function safeShopifyDiagnostic(value = {}) {
   if (!value || typeof value !== 'object') return {};
   const out = {};
@@ -40,6 +61,10 @@ export function safeShopifyDiagnostic(value = {}) {
   if (Array.isArray(value.requiredScopes)) {
     const scopes = SCOPES.filter(scope => value.requiredScopes.includes(scope));
     if (scopes.length) out.requiredScopes = scopes;
+  }
+  if (out.stage === 'create' && out.reason === 'user_errors') {
+    const text = safeOrderValidationMessage(value.validationMessage);
+    if (text) out.validationMessage = text;
   }
   return out;
 }
@@ -69,5 +94,6 @@ export function sandboxShopifyDiagnosticMessage(error) {
   if (d.providerCode) parts.push(d.providerCode);
   if (d.field) parts.push(`field ${d.field}`);
   if (d.requiredScopes) parts.push(`required scope ${d.requiredScopes.join(', ')}`);
+  if (d.validationMessage) parts.push(`validation: ${d.validationMessage}`);
   return `Shopify diagnostic: ${parts.join('; ')}.`;
 }

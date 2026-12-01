@@ -1,13 +1,15 @@
 import type { ShopifyOrder, ShopifyProduct, ShopifySnapshots, ShopifyStatus, Store } from '../types';
 import type { Requester } from './api';
 import { describeError, storePath } from './api';
+import { sandboxBilling } from './billing-links';
+import { sandboxShopifyOrderWrites, SANDBOX_SHOPIFY_CLIENT_ID } from './sandbox-environment';
 
 export const SHOPIFY_DISPLAY_LIMIT = 50;
 type ShopifyStore = Pick<Store, 'id' | 'shopDomain'>;
 
 // This is deliberately stricter than the generic payment-provider URL helper.
 // Supply the browser's current origin, or an explicit trusted origin in SSR tests.
-export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expectedOrigin: string): string | null {
+export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expectedOrigin: string, sandboxEnabled = sandboxBilling): string | null {
   if (typeof value !== 'string' || /[\s\\\u0000-\u001f\u007f]/.test(value) ||
       !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.myshopify\.com$/.test(shopDomain)) return null;
   try {
@@ -27,9 +29,18 @@ export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expected
     if (expected.protocol !== 'https:' || expected.origin !== expectedOrigin || expected.username || expected.password ||
         callback.protocol !== 'https:' || callback.origin !== expected.origin || callback.username || callback.password ||
         callback.pathname !== '/api/shopify/callback' || callback.search || callback.hash) return null;
-    // If a scope list is supplied, it must remain within this read-only integration's permissions.
+    // Production stays read-only. The guarded test build may request exactly
+    // both existing reads plus write_orders, for this public app identity only.
     const scope = url.searchParams.get('scope');
-    if (scope !== null && (!scope || scope.split(',').some(item => !['read_products', 'read_orders'].includes(item)))) return null;
+    if (scope !== null) {
+      const scopes = scope.split(',');
+      const allowed = sandboxShopifyOrderWrites(shopDomain, expectedOrigin, sandboxEnabled)
+        ? ['read_products', 'read_orders', 'write_orders'] : ['read_products', 'read_orders'];
+      if (!scope || scopes.some(item => !allowed.includes(item))) return null;
+      if (scopes.includes('write_orders') && (scopes.length !== 3 || new Set(scopes).size !== 3
+          || !scopes.includes('read_products') || !scopes.includes('read_orders')
+          || url.searchParams.get('client_id') !== SANDBOX_SHOPIFY_CLIENT_ID)) return null;
+    }
     return value; // Continue to the exact trusted server URL; never construct a checkout fallback.
   } catch { return null; }
 }
@@ -39,11 +50,11 @@ export function canSyncShopify(status: ShopifyStatus | null, busy = false): bool
     !['running', 'syncing', 'in_progress', 'pending', 'queued'].includes(status.sync.state);
 }
 
-export async function startShopifyAuthorization(api: Requester, store: ShopifyStore, csrf: string, expectedOrigin: string): Promise<string> {
+export async function startShopifyAuthorization(api: Requester, store: ShopifyStore, csrf: string, expectedOrigin: string, sandboxEnabled = sandboxBilling): Promise<string> {
   const response = await api<{ url?: unknown; state?: string }>(storePath(store.id, 'connections/shopify'), {
     method: 'POST', csrf, body: { shopDomain: store.shopDomain },
   });
-  const safe = safeShopifyOAuthUrl(response.url, store.shopDomain, expectedOrigin);
+  const safe = safeShopifyOAuthUrl(response.url, store.shopDomain, expectedOrigin, sandboxEnabled);
   if (response.state !== 'authorization_pending' || !safe) {
     throw new Error('The server did not return a valid Shopify authorization URL for this store. No redirect was opened.');
   }

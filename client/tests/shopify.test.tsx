@@ -95,6 +95,44 @@ test('OAuth callback must be HTTPS, same trusted origin and exactly the callback
   assert.equal(safeShopifyOAuthUrl(authorizationUrl(), store.shopDomain, ''), null);
 });
 
+test('sandbox reconnect accepts only the exact approved app/shop/origin and complete read-plus-write request', () => {
+  const sandboxOrigin = 'https://mulch-merchant-dashboard-sandbox.onrender.com';
+  const sandboxShop = 'mulch-integration-test.myshopify.com';
+  const make = (fields: Record<string, string> = {}) => authorizationUrl({
+    client_id: '5698be458c8eb8f8e30fe2b4cb493fdb', redirect_uri: `${sandboxOrigin}/api/shopify/callback`,
+    scope: 'read_products,read_orders,write_orders', ...fields,
+  }).replace(store.shopDomain, sandboxShop);
+  const url = make();
+  assert.equal(safeShopifyOAuthUrl(url, sandboxShop, sandboxOrigin, true), url);
+  assert.equal(safeShopifyOAuthUrl(make({ scope: 'write_orders,read_orders,read_products' }), sandboxShop, sandboxOrigin, true), make({ scope: 'write_orders,read_orders,read_products' }));
+  assert.equal(safeShopifyOAuthUrl(url, sandboxShop, sandboxOrigin, false), null);
+  assert.equal(safeShopifyOAuthUrl(url, sandboxShop, sandboxOrigin), null, 'Unflagged SSR/default build stays read-only');
+  assert.equal(safeShopifyOAuthUrl(make({ client_id: 'foreign-app' }), sandboxShop, sandboxOrigin, true), null);
+  for (const scope of ['write_orders', 'read_orders,write_orders', 'read_products,write_orders',
+    'read_orders,read_orders,write_orders', 'read_products,read_orders,write_orders,read_all_orders',
+    'read_products,read_orders,write_products', 'read_products,read_orders,write_orders,write_orders']) {
+    assert.equal(safeShopifyOAuthUrl(make({ scope }), sandboxShop, sandboxOrigin, true), null, scope);
+  }
+  const production = 'https://mulch-merchant-dashboard.onrender.com';
+  assert.equal(safeShopifyOAuthUrl(make({ redirect_uri: `${production}/api/shopify/callback` }), sandboxShop, production, true), null);
+  assert.equal(safeShopifyOAuthUrl(url.replace(sandboxShop, store.shopDomain), store.shopDomain, sandboxOrigin, true), null);
+  assert.equal(safeShopifyOAuthUrl(`${url}&scope=write_orders`, sandboxShop, sandboxOrigin, true), null);
+  assert.equal(safeShopifyOAuthUrl(url.replace('/admin/oauth/authorize?', '/checkout?'), sandboxShop, sandboxOrigin, true), null);
+});
+
+test('sandbox authorization adapter passes the precise approved pending URL without fabricating connection or dropping CSRF', async () => {
+  const sandboxOrigin = 'https://mulch-merchant-dashboard-sandbox.onrender.com';
+  const sandboxStore = { ...store, shopDomain: 'mulch-integration-test.myshopify.com' };
+  const url = authorizationUrl({ client_id: '5698be458c8eb8f8e30fe2b4cb493fdb',
+    redirect_uri: `${sandboxOrigin}/api/shopify/callback`, scope: 'read_products,read_orders,write_orders',
+  }).replace(store.shopDomain, sandboxStore.shopDomain);
+  const calls: { path: string; options: unknown }[] = [];
+  const path = storePath(store.id, 'connections/shopify');
+  assert.equal(await startShopifyAuthorization(fixtureApi({ [path]: { url, state: 'authorization_pending' } }, calls), sandboxStore, 'internal-csrf', sandboxOrigin, true), url);
+  assert.deepEqual(calls, [{ path, options: { method: 'POST', csrf: 'internal-csrf', body: { shopDomain: sandboxStore.shopDomain } } }]);
+  await assert.rejects(startShopifyAuthorization(fixtureApi({ [path]: { url, state: 'authorization_pending' } }), sandboxStore, 'internal-csrf', sandboxOrigin, false), /No redirect was opened/);
+});
+
 test('authorization POST sends only shopDomain with CSRF and pending response is not connection proof', async () => {
   const calls: { path: string; options: unknown }[] = [];
   const url = authorizationUrl();

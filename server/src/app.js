@@ -108,6 +108,10 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
           object(await readBody(req), []);
           return send(res, 200, await sandboxCheckout.process(row, part));
         }
+        if (req.method === 'POST' && part && resourceId === 'recover-once' && !action) {
+          object(await readBody(req), []);
+          return send(res, 200, await sandboxCheckout.recoverOnce(row, part));
+        }
         fail('not_found', 'API route not found.', 404);
       }
       if (section === 'shopify' && part && !resourceId && !action) {

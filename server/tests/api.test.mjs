@@ -56,6 +56,23 @@ test('access and refresh are auth-only, refresh requires exact origin and sessio
 test('private mutations enforce CSRF even when account is paid', async () => withServer(async request => {
   for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) assert.equal((await request('/api/stores', { method, body: {}, csrf: null })).status, 403);
 }, { pool: forbiddenPool }));
+test('one-use recovery remains behind session, exact origin, CSRF and paid-access gates', async () => {
+  const endpoint = '/api/stores/4d34a430-95c6-4ca2-9612-bbc841597cb4/sandbox-checkout/21e35542-3137-4b1f-87f5-3ad1240f06d8/recover-once';
+  const sandboxOrigin = 'https://mulch-merchant-dashboard-sandbox.onrender.com';
+  const env = { APP_ORIGIN: sandboxOrigin, PUBLIC_APP_ORIGIN: sandboxOrigin, MULCH_SANDBOX: 'yes',
+    MULCH_SANDBOX_CUSTOMER_CHECKOUT_ENABLED: 'yes', RENDER_SERVICE_NAME: 'mulch-merchant-dashboard-sandbox',
+    RENDER_SERVICE_ID: 'srv-dc5ook17lnhs73cpc5t0', MULCH_BILLING_ENVIRONMENT: 'sandbox',
+    LIVE_PAYMENT_ACTIVATION_APPROVED: 'false', TAX_INCLUSIVE_SANDBOX_VERIFIED: 'false',
+    ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: 'false', BUYER_FEES_DISABLED_VERIFIED: 'false' };
+  await withServer(async request => {
+    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin, authenticated: false })).status, 401);
+    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin, csrf: null })).status, 403);
+    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: 'https://foreign.example.test' })).status, 403);
+  }, { pool: forbiddenPool, env });
+  await withServer(async request => {
+    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin })).status, 402);
+  }, { pool: forbiddenPool, env, entitlements: fakeEntitlements(false) });
+});
 test('paid store list is empty without store facts, not seeded or synthetic', async () => withServer(async request => {
   const result = await request('/api/stores'); assert.equal(result.status, 200); assert.deepEqual(result.data, { stores: [] });
 }));

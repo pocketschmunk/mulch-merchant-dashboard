@@ -107,7 +107,7 @@ const ORDER_SELECTION = `
 export const SANDBOX_ORDER_CREATE_MUTATION = `mutation MulchSandboxOrderCreate($order: OrderCreateOrderInput!, $options: OrderCreateOptionsInput!) {
   orderCreate(order: $order, options: $options) {
     order { ${ORDER_SELECTION} }
-    userErrors { field message }
+    userErrors { code field message }
   }
 }`;
 export const SANDBOX_ORDER_RECONCILE_QUERY = `query MulchSandboxOrderReconcile($query: String!) {
@@ -253,7 +253,9 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
     // An empty search after an ambiguous attempt does not prove non-creation.
     // The parent must call reconcile, not create, after a previous write began.
     // Only a brand-new persisted intent (or known noCreation rejection) may
-    // reach this mutation, serialized by the parent's per-shop advisory lock.
+    // normally reach this mutation. The separately owner-approved exact one-use
+    // recovery also may do so, accepting residual duplicate risk; it never resets
+    // the original marker. All calls are serialized by the per-shop advisory lock.
     const result = await request(context, SANDBOX_ORDER_CREATE_MUTATION, variables(context.reference), true);
     const uncertain = () => fail('sandbox_shopify_uncertain', { reference: context.reference, uncertain: true, stage: 'proof', reason: 'invalid_response' });
     if (hasErrors(result)) uncertain();
@@ -263,7 +265,7 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
       || !(item.field === null || (Array.isArray(item.field) && item.field.every(part => typeof part === 'string'))))) uncertain();
     if (payload.userErrors.length) {
       if (payload.order !== null) uncertain();
-      const diagnostic = nativeShopifyDiagnostic({ errors: payload.userErrors.map(item => ({ path: item.field })) }, 'create');
+      const diagnostic = nativeShopifyDiagnostic({ errors: payload.userErrors.map(item => ({ path: item.field, code: item.code })) }, 'create');
       fail('sandbox_shopify_rejected', { reference: context.reference, userErrorCount: payload.userErrors.length, noCreation: true, ...diagnostic, reason: 'user_errors' });
     }
     let order;

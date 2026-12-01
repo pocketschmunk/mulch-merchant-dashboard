@@ -19,7 +19,7 @@ const status: SandboxCheckoutStatus = {
 };
 const noop = () => {};
 function markup(data: SandboxCheckoutStatus | null = status, props: Partial<React.ComponentProps<typeof SandboxCheckoutPanel>> = {}) {
-  return renderToStaticMarkup(<SandboxCheckoutPanel status={data} onCreate={noop} onRefresh={noop} onProcess={noop} {...props} />);
+  return renderToStaticMarkup(<SandboxCheckoutPanel status={data} onCreate={noop} onRefresh={noop} onProcess={noop} onRecover={noop} {...props} />);
 }
 function button(html: string, label: string): string {
   const found = html.match(new RegExp(`<button[^>]*>${label}</button>`));
@@ -143,4 +143,28 @@ test('busy operations and absent CSRF token disable all mutation controls', () =
   assert.match(button(html, 'Verify payment / reconcile'), /disabled/);
   assert.match(html, /session has no CSRF token/);
   assert.doesNotMatch(button(html, 'Refresh status'), /disabled/);
+});
+
+test('approved recovery is available only for a paid order_uncertain attempt', () => {
+  const html = markup({ ...status, attempts: [{ id: 'fixture-uncertain', state: 'order_uncertain', paymentId: 'fixture-payment',
+    recovery: { available: true, used: false } }] });
+  assert.doesNotMatch(button(html, 'Run approved recovery once'), /disabled/);
+  assert.match(html, /One approved USD10 test-order recovery using this existing paid attempt/);
+  assert.match(html, /checks Shopify first\/reuses the existing match/);
+  assert.match(html, /no new charge/);
+  assert.match(html, /duplicate test order remains possible/);
+});
+
+test('recovery is disabled while busy, without CSRF, or without Shopify writes', () => {
+  const uncertain = { ...status, attempts: [{ id: 'fixture-uncertain', state: 'order_uncertain', paymentId: 'fixture-payment',
+    recovery: { available: true, used: false } }] };
+  assert.match(button(markup(uncertain, { operation: 'recovering' }), 'Run approved recovery once'), /disabled/);
+  assert.match(button(markup(uncertain, { canMutate: false }), 'Run approved recovery once'), /disabled/);
+  assert.match(button(markup({ ...uncertain, shopifyWriteReady: false }), 'Run approved recovery once'), /disabled/);
+});
+
+test('used recovery is not offered even when the server reports it was once available', () => {
+  const html = markup({ ...status, attempts: [{ id: 'fixture-used', state: 'order_uncertain', paymentId: 'fixture-payment',
+    recovery: { available: true, used: true, outcome: 'already_consumed' } }] });
+  assert.doesNotMatch(html, /Run approved recovery once/);
 });

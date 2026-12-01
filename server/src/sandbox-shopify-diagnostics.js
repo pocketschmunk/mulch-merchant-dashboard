@@ -11,7 +11,9 @@ const REASONS = Object.freeze({
   user_errors: 'order-create validation rejected', no_match: 'no matching order currently returned',
 });
 const CODES = new Set(['ACCESS_DENIED', 'THROTTLED', 'MAX_COST_EXCEEDED', 'INTERNAL_SERVER_ERROR', 'SHOP_INACTIVE',
-  'GRAPHQL_VALIDATION_FAILED', 'undefinedField', 'argumentNotAccepted', 'variableRequiresValidType', 'variableMismatch', 'missingRequiredArguments']);
+  'GRAPHQL_VALIDATION_FAILED', 'undefinedField', 'argumentNotAccepted', 'variableRequiresValidType', 'variableMismatch', 'missingRequiredArguments',
+  'FULFILLMENT_SERVICE_INVALID', 'INVALID', 'INVENTORY_CLAIM_FAILED', 'PROCESSED_AT_INVALID',
+  'REDUNDANT_CUSTOMER_FIELDS', 'SHOP_DORMANT', 'TAX_LINE_RATE_MISSING']);
 const FIELDS = new Set(['shop', 'currentAppInstallation', 'accessScopes', 'orders', 'orderCreate', 'order',
   'id', 'test', 'currencyCode', 'presentmentCurrencyCode', 'sourceIdentifier', 'tags', 'displayFinancialStatus',
   'displayFulfillmentStatus', 'taxesIncluded', 'requiresShipping', 'cancelledAt', 'totalPriceSet', 'subtotalPriceSet',
@@ -52,7 +54,7 @@ export function nativeShopifyDiagnostic(result, stage, observed = {}) {
       || (raw?.networkStatusCode >= 400 || observed.httpStatus >= 400 ? 'http_rejected' : 'invalid_response');
   return safeShopifyDiagnostic({ ...observed, stage, reason,
     httpStatus: observed.httpStatus ?? raw?.networkStatusCode,
-    providerCode: first?.extensions?.code,
+    providerCode: first?.extensions?.code ?? first?.code,
     field: FIELDS.has(first?.extensions?.fieldName) ? first.extensions.fieldName : path.find(part => FIELDS.has(part)),
     requiredScopes: SCOPES.filter(scope => new RegExp(`\\b${scope}\\b`).test(message)),
   });

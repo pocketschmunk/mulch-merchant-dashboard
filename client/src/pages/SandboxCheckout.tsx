@@ -9,6 +9,7 @@ export interface SandboxCheckoutAttempt {
   state: string;
   purchaseUrl?: string;
   paymentId?: string;
+  recovery?: { available: boolean; used: boolean; outcome?: string };
   order?: { id: string; name: string; test: boolean; total: string; currencyCode: string };
   message?: string;
 }
@@ -19,7 +20,7 @@ export interface SandboxCheckoutStatus {
   attempts: SandboxCheckoutAttempt[];
   message?: string;
 }
-type Operation = 'refreshing' | 'creating' | 'processing' | null;
+type Operation = 'refreshing' | 'creating' | 'processing' | 'recovering' | null;
 type Props = { store: Store; csrf: string; api: Requester };
 
 // Check the original authority too: URL.port normalizes an explicit :443 away.
@@ -36,7 +37,7 @@ export function safeSandboxCheckoutUrl(value: unknown): string | null {
 
 // Fixtures can render this surface without enabling the runtime component or making requests.
 export function SandboxCheckoutPanel({ status, operation = null, error = '', retryCreate = false,
-  canMutate = true, onCreate, onRefresh, onProcess }: {
+  canMutate = true, onCreate, onRefresh, onProcess, onRecover }: {
   status: SandboxCheckoutStatus | null;
   operation?: Operation;
   error?: string;
@@ -45,6 +46,7 @@ export function SandboxCheckoutPanel({ status, operation = null, error = '', ret
   onCreate?: () => void;
   onRefresh?: () => void;
   onProcess?: (attemptId: string) => void;
+  onRecover?: (attemptId: string) => void;
 }) {
   const busy = operation !== null;
   const checkoutReady = !!status?.enabled && !!status.configured;
@@ -69,7 +71,7 @@ export function SandboxCheckoutPanel({ status, operation = null, error = '', ret
     {!canMutate && <Notice>Your session has no CSRF token. Sign in again before creating or reconciling a test.</Notice>}
     <div className="row wrap">
       <button type="button" className="button" disabled={busy || !checkoutReady || !canMutate || !onCreate} onClick={onCreate}>Create sandbox checkout</button>
-      {busy && <span role="status">{operation === 'creating' ? 'Creating sandbox checkout…' : operation === 'processing' ? 'Asking the server to verify payment / reconcile…' : 'Refreshing status…'}</span>}
+      {busy && <span role="status">{operation === 'creating' ? 'Creating sandbox checkout…' : operation === 'processing' ? 'Asking the server to verify payment / reconcile…' : operation === 'recovering' ? 'Running approved recovery once…' : 'Refreshing status…'}</span>}
     </div>
     <p className="fine-print">After a successful create, the next explicit Create click starts a new test. There is no polling or automatic replacement. For ambiguous, unknown or failed outcomes, refresh status and verify / reconcile the existing attempt before deciding to start another test.</p>
     <p className="muted">Opening a fake checkout or returning from it is not proof of payment. Verify payment / reconcile asks the backend to reverify the provider payment and reconcile a Shopify test order; the client never asserts that payment was made.</p>
@@ -93,6 +95,11 @@ export function SandboxCheckoutPanel({ status, operation = null, error = '', ret
               : <span className="muted">No safe sandbox checkout link</span>}
             <button type="button" className="button small" disabled={busy || orderCreated || !checkoutReady || !status.shopifyWriteReady || !canMutate || !onProcess}
               onClick={() => onProcess?.(attempt.id)}>Verify payment / reconcile</button>
+            {attempt.state === 'order_uncertain' && attempt.paymentId && attempt.recovery?.available && !attempt.recovery.used && <>
+              <button type="button" className="button small" disabled={busy || !checkoutReady || !status.shopifyWriteReady || !canMutate || !onRecover}
+                onClick={() => onRecover?.(attempt.id)}>Run approved recovery once</button>
+              <span className="muted">One approved USD10 test-order recovery using this existing paid attempt; checks Shopify first/reuses the existing match; no new charge. A duplicate test order remains possible if the original later appears.</span>
+            </>}
           </div></td>
         </tr>;
       })}</tbody>
@@ -132,16 +139,20 @@ function SandboxCheckoutController({ store, csrf, api }: Props) {
     return () => { generation.current++; pending.current = false; };
   }, [refresh]);
 
-  async function mutate(attemptId?: string) {
+  async function mutate(attemptId?: string, recover = false) {
     if (pending.current || !csrf || !status?.enabled || !status.configured) return;
-    if (attemptId !== undefined && (!status.shopifyWriteReady
-      || !status.attempts.some(attempt => attempt.id === attemptId && attempt.state !== 'order_created'))) return;
+    const selected = attemptId === undefined ? undefined : status.attempts.find(attempt => attempt.id === attemptId);
+    if (attemptId !== undefined && (!status.shopifyWriteReady || !selected
+      || (recover ? (selected.state !== 'order_uncertain' || !selected.paymentId || !selected.recovery?.available || selected.recovery.used)
+        : selected.state === 'order_created'))) return;
     pending.current = true;
     const version = ++generation.current;
-    setOperation(attemptId === undefined ? 'creating' : 'processing'); setError('');
+    setOperation(attemptId === undefined ? 'creating' : recover ? 'recovering' : 'processing'); setError('');
     try {
       if (attemptId === undefined && requestId.current === null) requestId.current = crypto.randomUUID();
-      const attempt = await api<SandboxCheckoutAttempt>(attemptId === undefined ? `${base}/create` : `${base}/${encodeURIComponent(attemptId)}/process`, {
+      const endpoint = attemptId === undefined ? `${base}/create` : recover
+        ? `${base}/${encodeURIComponent(attemptId)}/recover-once` : `${base}/${encodeURIComponent(attemptId)}/process`;
+      const attempt = await api<SandboxCheckoutAttempt>(endpoint, {
         method: 'POST', csrf, body: attemptId === undefined ? { requestId: requestId.current } : {},
       });
       if (version !== generation.current) return;
@@ -161,7 +172,7 @@ function SandboxCheckoutController({ store, csrf, api }: Props) {
   }
 
   return <SandboxCheckoutPanel status={status} operation={operation} error={error} retryCreate={retryCreate} canMutate={!!csrf}
-    onRefresh={() => void refresh()} onCreate={() => void mutate()} onProcess={id => void mutate(id)} />;
+    onRefresh={() => void refresh()} onCreate={() => void mutate()} onProcess={id => void mutate(id)} onRecover={id => void mutate(id, true)} />;
 }
 
 export function SandboxCheckout(props: Props) {

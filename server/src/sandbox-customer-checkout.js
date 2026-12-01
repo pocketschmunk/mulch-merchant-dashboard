@@ -10,10 +10,29 @@ const messages = Object.freeze({
   uncertain: 'Shopify may have created the test order. Reconcile this attempt; do not start a replacement purchase.',
   unknown: 'The sandbox operation could not be verified. Retry this same attempt; no live fallback or real charge was used.',
 });
+// Explicit owner approval received December 1, 2026. This is not a generic retry permission.
+export const APPROVED_ORDER_RECOVERY = Object.freeze({
+  attemptId: '21e35542-3137-4b1f-87f5-3ad1240f06d8',
+  storeId: '4d34a430-95c6-4ca2-9612-bbc841597cb4',
+  paymentId: 'pay_AY5Ux7Vs3ZCXNx', accountId: 'biz_ErfFBxmtTYn871',
+  approval: 'owner-2026-12-01T21:39:24Z',
+});
+function approvedRecoveryTarget(row) {
+  return row.id === APPROVED_ORDER_RECOVERY.attemptId && row.store_id === APPROVED_ORDER_RECOVERY.storeId
+    && row.payment_id === APPROVED_ORDER_RECOVERY.paymentId && row.account_id === APPROVED_ORDER_RECOVERY.accountId;
+}
+function recoveryAvailable(row) {
+  return approvedRecoveryTarget(row) && row.state === 'order_uncertain' && Boolean(row.order_write_started_at)
+    && Boolean(row.payment_verified_at) && !row.order_id && row.order_data == null;
+}
 const digest = value => createHash('sha256').update(value).digest('hex');
 export function customerAttemptView(row) {
+  const recovery = row.order_data?.operatorRecovery;
   return { id: row.id, state: row.state, ...(row.purchase_url ? { purchaseUrl: row.purchase_url } : {}),
-    ...(row.payment_id ? { paymentId: row.payment_id } : {}), ...(row.order_data ? { order: row.order_data } : {}),
+    ...(row.payment_id ? { paymentId: row.payment_id } : {}),
+    ...(row.state === 'order_created' && row.order_id && row.order_data?.id === row.order_id ? { order: row.order_data } : {}),
+    ...(approvedRecoveryTarget(row) ? { recovery: { available: recoveryAvailable(row), used: Boolean(recovery),
+      ...(['started', 'order_verified', 'known_rejection', 'stopped_before_write', 'uncertain'].includes(recovery?.outcome) ? { outcome: recovery.outcome } : {}) } } : {}),
     ...(row.safe_message ? { message: row.safe_message } : {}) };
 }
 export async function verifyCustomerWebhook(req, config, now = Date.now()) {
@@ -132,7 +151,8 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
           await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_creating',order_write_started_at=clock_timestamp(),safe_message=$2,updated_at=clock_timestamp() WHERE id=$1", [id,messages.uncertain]);
           return orders.create(options);
         });
-        const saved = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_created',order_id=$2,order_data=$3::jsonb,safe_message=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *", [id,result.id,JSON.stringify(result)])).rows[0];
+        const proof = attempt.order_data?.operatorRecovery ? { ...result, operatorRecovery: attempt.order_data.operatorRecovery } : result;
+        const saved = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_created',order_id=$2,order_data=$3::jsonb,safe_message=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *", [id,result.id,JSON.stringify(proof)])).rows[0];
         return customerAttemptView(saved);
       } catch (error) {
         const latest = (await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [id])).rows[0];
@@ -142,6 +162,53 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
           ? [messages.uncertain, diagnostic, attempt.order_write_started_at ? 'This reconciliation was read-only; no order was resubmitted.' : ''].filter(Boolean).join(' ')
           : error instanceof AppError ? error.message : messages.unknown;
         await client.query('UPDATE mulch_sandbox_customer_checkouts SET state=$2,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1', [id,uncertain ? 'order_uncertain' : 'blocked',safeMessage]);
+        return customerAttemptView((await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [id])).rows[0]);
+      }
+    });
+  }
+  async function recoverOnce(row, id) {
+    requireReady(); uuid(id); await owned(row);
+    if (id !== APPROVED_ORDER_RECOVERY.attemptId || row.id !== APPROVED_ORDER_RECOVERY.storeId
+      || config.accountId !== APPROVED_ORDER_RECOVERY.accountId) fail('sandbox_recovery_not_approved', 'Recovery is approved only for the exact existing paid sandbox attempt.', 409);
+    return locked(id, async client => {
+      await owned(row, client);
+      const attempt = (await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1 AND store_id=$2', [id,row.id])).rows[0];
+      if (!attempt || !approvedRecoveryTarget(attempt)) fail('sandbox_recovery_not_approved', 'This attempt does not match the approved recovery.', 409);
+      // A duplicate/lost response/restart cannot repeat the approval. Normal process() still only reconciles.
+      if (attempt.order_data?.operatorRecovery || attempt.state === 'order_created') return customerAttemptView(attempt);
+      if (!recoveryAvailable(attempt)) fail('sandbox_recovery_not_ready', 'Keep this attempt read-only. The exact paid uncertain attempt is required.', 409);
+      const marker = { test: true, operatorRecovery: { version: 1, approval: APPROVED_ORDER_RECOVERY.approval,
+        startedAt: new Date().toISOString(), outcome: 'started', originalWriteStartedAt: attempt.order_write_started_at } };
+      const pendingMessage = 'The one approved recovery has been reserved and cannot be repeated. Its outcome is unconfirmed; use read-only reconciliation if interrupted.';
+      const reserved = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET order_data=$2::jsonb,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1 AND store_id=$4 AND payment_id=$5 AND account_id=$6 AND state='order_uncertain' AND order_data IS NULL AND order_id IS NULL AND order_write_started_at IS NOT NULL RETURNING *", [id,JSON.stringify(marker),pendingMessage,row.id,APPROVED_ORDER_RECOVERY.paymentId,APPROVED_ORDER_RECOVERY.accountId])).rows[0];
+      if (!reserved) fail('sandbox_checkout_busy', 'Recovery was already consumed or the attempt changed. Refresh status; do not resubmit an order.', 409);
+      let writerInvoked = false;
+      try {
+        const payment = await whop.payment(reserved, Date.now() + 12000);
+        if (payment.id !== APPROVED_ORDER_RECOVERY.paymentId) fail('sandbox_recovery_payment_invalid', 'Current native payment did not match the approved recovery.', 409);
+        const result = await shopify.withSandboxOrderAccess(row, async access => {
+          await owned(row, client);
+          writerInvoked = true;
+          // The fixed writer itself rechecks native identity + exact reference BEFORE any mutation,
+          // reuses a matching verified order and stops on read failure/ambiguity. No duplicate preflight.
+          return orders.create({ ...access, checkoutId: id, paymentId: payment.id });
+        });
+        const proof = { ...result, operatorRecovery: { ...marker.operatorRecovery, outcome: 'order_verified', finishedAt: new Date().toISOString() } };
+        const saved = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_created',order_id=$2,order_data=$3::jsonb,safe_message=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *", [id,result.id,JSON.stringify(proof)])).rows[0];
+        return customerAttemptView(saved);
+      } catch (caught) {
+        const latest = (await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [id])).rows[0];
+        if (latest?.state === 'order_created') return customerAttemptView(latest);
+        const knownRejection = caught instanceof AppError && caught.details?.noCreation === true;
+        const beforeWrite = !writerInvoked || (caught instanceof AppError && ['identity','lookup'].includes(caught.details?.stage));
+        const outcome = knownRejection ? 'known_rejection' : beforeWrite ? 'stopped_before_write' : 'uncertain';
+        const diagnostic = sandboxShopifyDiagnosticMessage(caught);
+        const detail = knownRejection ? 'Shopify rejected this recovery before order creation.' : beforeWrite
+          ? 'Recovery stopped during payment/access/preflight checks; this recovery did not submit an order.'
+          : 'The recovery outcome remains unconfirmed.';
+        const message = [messages.uncertain, 'The one approved recovery has been consumed and will not be repeated.', detail, diagnostic].filter(Boolean).join(' ');
+        const data = { test: true, operatorRecovery: { ...marker.operatorRecovery, outcome, finishedAt: new Date().toISOString(), ...(diagnostic ? { diagnostic } : {}) } };
+        await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_uncertain',order_data=$2::jsonb,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1 AND order_id IS NULL", [id,JSON.stringify(data),message]);
         return customerAttemptView((await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [id])).rows[0]);
       }
     });
@@ -180,5 +247,5 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
       await process(await models.storeRow(user.id,attempt.store_id),id);
     } finally { inFlight.delete(id); }
   }
-  return Object.freeze({ enabled, configured: config.configured, status, create, process, receive });
+  return Object.freeze({ enabled, configured: config.configured, status, create, process, recoverOnce, receive });
 }

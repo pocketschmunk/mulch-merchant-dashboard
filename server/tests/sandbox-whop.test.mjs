@@ -40,3 +40,30 @@ test('Whop adapter pins sandbox base/version and stable idempotency; no payment 
  assert.equal(body.variant.initial_price,10);assert.equal(body.variant.billing_type,'one_time');
  assert.deepEqual(body.payment_method_configuration,{enabled:['card'],disabled:['shop_pay'],include_platform_defaults:false});
 });
+
+test('provider400 exposes bounded safe reason without blaming permissions or leaking credentials',async()=>{
+ const apiKey='sandbox-sensitive-key-never-display';const webhookSecret='ws_sensitive-signature-never-display';const calls=[];
+ const whop=createSandboxWhop({configured:true,apiKey,webhookSecret},async(url,options)=>{
+  calls.push({url,options});
+  return new Response(JSON.stringify({error:{type:'bad_request',message:`Invalid variant: ${apiKey} ${webhookSecret} owner@example.test https://private.example.test/path\n${'x'.repeat(300)}`}}),{status:400});
+ });
+ for(let i=0;i<2;i++) await assert.rejects(whop.create(attempt),error=>{
+  assert.equal(error.code,'sandbox_provider_rejected');assert.match(error.message,/HTTP 400.*Invalid variant/);
+  for(const secret of [apiKey,webhookSecret,'owner@example.test','private.example.test']) assert.equal(error.message.includes(secret),false);
+  assert.equal(error.message.includes('Check sandbox authentication'),false);assert.ok(error.message.length<400);
+  return true;
+ });
+ assert.equal(calls.length,2,'Each explicit call sends once, without automatic retries');
+ assert.equal(calls[0].options.headers['Idempotency-Key'],calls[1].options.headers['Idempotency-Key']);
+ assert.equal(calls[0].options.body,calls[1].options.body);
+});
+
+test('permission hints are limited to native401/403 and arbitrary error bodies are not displayed',async()=>{
+ for(const status of [401,403,429,500]){
+  const whop=createSandboxWhop({configured:true,apiKey:'fixture-only-key'},async()=>new Response('not JSON <secret>',{status}));
+  await assert.rejects(whop.create(attempt),error=>{
+   assert.match(error.message,new RegExp(`HTTP ${status}`));assert.equal(error.message.includes('Check sandbox authentication/permissions'),[401,403].includes(status));
+   assert.equal(error.message.includes('not JSON'),false);return true;
+  });
+ }
+});

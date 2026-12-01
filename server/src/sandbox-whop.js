@@ -79,10 +79,19 @@ export function createSandboxWhop(config, fetcher = fetch) {
         Authorization: `Bearer ${config.apiKey}`, Accept: 'application/json', 'Api-Version-Date': SANDBOX_WHOP_VERSION,
         ...(body ? { 'Content-Type': 'application/json' } : {}), ...(idempotency ? { 'Idempotency-Key': idempotency } : {}),
       }, ...(body ? { body: JSON.stringify(body) } : {}) });
-      if (!res.ok) { await res.body?.cancel(); fail('sandbox_provider_unavailable', 'Whop sandbox could not verify this request. Check sandbox key permissions; no live fallback was used.', 503); }
       let size = 0; const chunks = [];
-      for await (const chunk of res.body) { size += chunk.length; if (size > 262144) { await res.body.cancel(); throw new Error(); } chunks.push(chunk); }
-      return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (res.body) for await (const chunk of res.body) { size += chunk.length; if (size > 262144) { await res.body.cancel(); throw new Error(); } chunks.push(chunk); }
+      const text = Buffer.concat(chunks).toString('utf8');
+      if (!res.ok) {
+        let problem; try { problem = JSON.parse(text)?.error; } catch { /* Never display an arbitrary non-JSON response. */ }
+        let reason = typeof problem?.message === 'string' ? problem.message : '';
+        for (const secret of [config.apiKey, config.webhookSecret]) if (typeof secret === 'string' && secret) reason = reason.split(secret).join('[redacted]');
+        reason = reason.replace(/https?:\/\/\S+/gi, '[URL omitted]').replace(/[^\s@]+@[^\s@]+/g, '[email omitted]')
+          .replace(/[A-Za-z0-9_+\/=\-]{32,}/g, '[redacted]').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+        const hint = [401, 403].includes(res.status) ? ' Check sandbox authentication/permissions.' : '';
+        fail('sandbox_provider_rejected', `Whop rejected the sandbox request (HTTP ${res.status})${reason ? `: ${reason}` : '.'}${hint} The existing attempt is preserved; no live fallback was used.`, res.status === 429 || res.status >= 500 ? 503 : 502);
+      }
+      return JSON.parse(text);
     } catch (error) { if (error instanceof AppError) throw error; fail('sandbox_provider_unavailable', 'Whop sandbox is unavailable. Retry the same checkout request; no live fallback was used.', 503); }
   }
   async function create(attempt) {

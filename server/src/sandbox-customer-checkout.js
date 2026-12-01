@@ -100,6 +100,9 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
       const attempt = (await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1 AND store_id=$2', [id,row.id])).rows[0];
       if (!attempt) fail('not_found', 'Sandbox checkout attempt not found.', 404);
       if (attempt.state === 'order_created') return customerAttemptView(attempt);
+      // Recover only this durable creation request. create() acquires the same
+      // store-create lock and reuses its stored identity/body/provider key.
+      if (attempt.state === 'creating' && !attempt.payment_id) return create(row, attempt.request_id);
       if (!attempt.payment_id) return customerAttemptView(attempt);
       try {
         const payment = await whop.payment(attempt, Date.now() + 12000);

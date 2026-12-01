@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { AppError, fail, uuid } from './security.js';
 import { sandboxCustomerEnabled, sandboxWhopConfiguration, createSandboxWhop, matchingMetadata, SANDBOX_FLOW, SANDBOX_WHOP_VERSION, SANDBOX_TITLE_V2_CREATING } from './sandbox-whop.js';
-import { createSandboxShopifyOrders } from './sandbox-shopify-orders.js';
+import { createSandboxShopifyOrders, sandboxCheckoutOrderTag } from './sandbox-shopify-orders.js';
 import { sandboxShopifyDiagnosticMessage } from './sandbox-shopify-diagnostics.js';
 
 const OWNER_EMAIL = 'main@mulchcheckout.com';
@@ -20,6 +20,10 @@ export const APPROVED_ORDER_RECOVERY = Object.freeze({
 export const APPROVED_DIAGNOSTIC_RECOVERY = Object.freeze({
   ...APPROVED_ORDER_RECOVERY, approval: 'owner-2026-12-01T22:40:24Z',
 });
+export const APPROVED_TAG_CORRECTION = Object.freeze({
+  ...APPROVED_ORDER_RECOVERY, approval: 'owner-2026-12-01T23:11:28Z',
+  orderTag: 'mulch-sbx-81e180a1ba299614696e63a4',
+});
 function approvedRecoveryTarget(row) {
   return row.id === APPROVED_ORDER_RECOVERY.attemptId && row.store_id === APPROVED_ORDER_RECOVERY.storeId
     && row.payment_id === APPROVED_ORDER_RECOVERY.paymentId && row.account_id === APPROVED_ORDER_RECOVERY.accountId;
@@ -35,6 +39,16 @@ function diagnosticRecoveryAvailable(row) {
     && original?.version === 1 && original.approval === APPROVED_ORDER_RECOVERY.approval
     && original.outcome === 'known_rejection' && !Object.hasOwn(row.order_data, 'operatorDiagnosticRecovery');
 }
+function tagCorrectionAvailable(row) {
+  const original = row.order_data?.operatorRecovery;
+  const diagnostic = row.order_data?.operatorDiagnosticRecovery;
+  return approvedRecoveryTarget(row) && row.state === 'order_uncertain' && Boolean(row.order_write_started_at)
+    && Boolean(row.payment_verified_at) && !row.order_id && row.order_data?.test === true
+    && original?.version === 1 && original.approval === APPROVED_ORDER_RECOVERY.approval && original.outcome === 'known_rejection'
+    && diagnostic?.version === 1 && diagnostic.approval === APPROVED_DIAGNOSTIC_RECOVERY.approval && diagnostic.outcome === 'known_rejection'
+    && typeof diagnostic.diagnostic === 'string' && diagnostic.diagnostic.includes('Order Order tags is invalid.')
+    && !Object.hasOwn(row.order_data, 'operatorTagCorrection');
+}
 const digest = value => createHash('sha256').update(value).digest('hex');
 export function customerAttemptView(row) {
   const recovery = row.order_data?.operatorRecovery;
@@ -45,6 +59,8 @@ export function customerAttemptView(row) {
       ...(['started', 'order_verified', 'known_rejection', 'stopped_before_write', 'uncertain'].includes(recovery?.outcome) ? { outcome: recovery.outcome } : {}) } } : {}),
     ...(approvedRecoveryTarget(row) ? { diagnosticRecovery: { available: diagnosticRecoveryAvailable(row), used: Boolean(row.order_data?.operatorDiagnosticRecovery),
       ...(['started', 'order_verified', 'known_rejection', 'stopped_before_write', 'uncertain'].includes(row.order_data?.operatorDiagnosticRecovery?.outcome) ? { outcome: row.order_data.operatorDiagnosticRecovery.outcome } : {}) } } : {}),
+    ...(approvedRecoveryTarget(row) && Object.hasOwn(row.order_data || {}, 'operatorTagCorrection') ? { tagCorrection: { used: true,
+      ...(['started', 'order_verified', 'known_rejection', 'stopped_before_write', 'uncertain'].includes(row.order_data?.operatorTagCorrection?.outcome) ? { outcome: row.order_data.operatorTagCorrection.outcome } : {}) } } : {}),
     ...(row.safe_message ? { message: row.safe_message } : {}) };
 }
 export async function verifyCustomerWebhook(req, config, now = Date.now()) {
@@ -165,6 +181,7 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
         });
         const proof = attempt.order_data?.operatorRecovery ? { ...result, operatorRecovery: attempt.order_data.operatorRecovery } : result;
         if (attempt.order_data?.operatorDiagnosticRecovery) proof.operatorDiagnosticRecovery = attempt.order_data.operatorDiagnosticRecovery;
+        if (attempt.order_data?.operatorTagCorrection) proof.operatorTagCorrection = attempt.order_data.operatorTagCorrection;
         const saved = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_created',order_id=$2,order_data=$3::jsonb,safe_message=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *", [id,result.id,JSON.stringify(proof)])).rows[0];
         return customerAttemptView(saved);
       } catch (error) {
@@ -179,33 +196,47 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
       }
     });
   }
-  async function recoverOnce(row, id, diagnostic = false) {
-    requireReady(); uuid(id); await owned(row);
-    const approval = diagnostic ? APPROVED_DIAGNOSTIC_RECOVERY : APPROVED_ORDER_RECOVERY;
-    const key = diagnostic ? 'operatorDiagnosticRecovery' : 'operatorRecovery';
+  async function recoverOnce(row, id, diagnostic = false, corrected = false, serverOwner = null) {
+    requireReady(); uuid(id);
+    if (!corrected) await owned(row);
+    else if (serverOwner?.id !== row.owner_id || serverOwner?.email?.toLowerCase() !== OWNER_EMAIL
+      || row.shop_domain !== 'mulch-integration-test.myshopify.com') fail('sandbox_account_restricted', 'The exact approved owner and test store are required.', 403);
+    const approval = corrected ? APPROVED_TAG_CORRECTION : diagnostic ? APPROVED_DIAGNOSTIC_RECOVERY : APPROVED_ORDER_RECOVERY;
+    const key = corrected ? 'operatorTagCorrection' : diagnostic ? 'operatorDiagnosticRecovery' : 'operatorRecovery';
     if (id !== approval.attemptId || row.id !== approval.storeId
       || config.accountId !== approval.accountId) fail('sandbox_recovery_not_approved', 'Recovery is approved only for the exact existing paid sandbox attempt.', 409);
     return locked(id, async client => {
-      await owned(row, client);
+      if (!corrected) await owned(row, client);
       const attempt = (await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1 AND store_id=$2', [id,row.id])).rows[0];
-      if (!attempt || !approvedRecoveryTarget(attempt)) fail('sandbox_recovery_not_approved', 'This attempt does not match the approved recovery.', 409);
+      if (!attempt || !approvedRecoveryTarget(attempt) || (corrected && attempt.owner_id !== serverOwner.id)) fail('sandbox_recovery_not_approved', 'This attempt does not match the approved recovery.', 409);
       // A duplicate/lost response/restart cannot repeat the approval. Normal process() still only reconciles.
       if (Object.hasOwn(attempt.order_data || {}, key) || attempt.state === 'order_created') return customerAttemptView(attempt);
-      if (!(diagnostic ? diagnosticRecoveryAvailable(attempt) : recoveryAvailable(attempt))) fail('sandbox_recovery_not_ready', 'Keep this attempt read-only. The exact paid uncertain attempt is required.', 409);
-      const marker = { ...(diagnostic ? attempt.order_data : {}), test: true, [key]: { version: 1, approval: approval.approval,
+      if (!(corrected ? tagCorrectionAvailable(attempt) : diagnostic ? diagnosticRecoveryAvailable(attempt) : recoveryAvailable(attempt))) fail('sandbox_recovery_not_ready', 'Keep this attempt read-only. The exact paid uncertain attempt is required.', 409);
+      const marker = { ...(diagnostic || corrected ? attempt.order_data : {}), test: true, [key]: { version: 1, approval: approval.approval,
+        ...(corrected ? { orderTag: approval.orderTag } : {}),
         startedAt: new Date().toISOString(), outcome: 'started', originalWriteStartedAt: attempt.order_write_started_at } };
-      const pendingMessage = diagnostic
+      const pendingMessage = corrected ? 'The approved corrected-tag verification has been reserved and cannot be repeated. Both consumed recovery records are preserved.' : diagnostic
         ? 'The separately approved diagnostic recovery has been reserved and cannot be repeated. The original consumed recovery remains unchanged.'
         : 'The one approved recovery has been reserved and cannot be repeated. Its outcome is unconfirmed; use read-only reconciliation if interrupted.';
-      const reservation = diagnostic
+      const reservation = corrected
+        ? "UPDATE mulch_sandbox_customer_checkouts SET order_data=$2::jsonb,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1 AND store_id=$4 AND payment_id=$5 AND account_id=$6 AND state='order_uncertain' AND order_id IS NULL AND order_write_started_at IS NOT NULL AND payment_verified_at IS NOT NULL AND order_data->>'test'='true' AND order_data->'operatorRecovery'->>'approval'=$7 AND order_data->'operatorRecovery'->>'version'='1' AND order_data->'operatorRecovery'->>'outcome'='known_rejection' AND order_data->'operatorDiagnosticRecovery'->>'approval'=$8 AND order_data->'operatorDiagnosticRecovery'->>'version'='1' AND order_data->'operatorDiagnosticRecovery'->>'outcome'='known_rejection' AND order_data->'operatorDiagnosticRecovery'->>'diagnostic' LIKE $9 AND NOT (order_data ? 'operatorTagCorrection') RETURNING *"
+        : diagnostic
         ? "UPDATE mulch_sandbox_customer_checkouts SET order_data=$2::jsonb,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1 AND store_id=$4 AND payment_id=$5 AND account_id=$6 AND state='order_uncertain' AND order_id IS NULL AND order_write_started_at IS NOT NULL AND payment_verified_at IS NOT NULL AND order_data->>'test'='true' AND order_data->'operatorRecovery'->>'approval'=$7 AND order_data->'operatorRecovery'->>'version'='1' AND order_data->'operatorRecovery'->>'outcome'='known_rejection' AND NOT (order_data ? 'operatorDiagnosticRecovery') RETURNING *"
         : "UPDATE mulch_sandbox_customer_checkouts SET order_data=$2::jsonb,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1 AND store_id=$4 AND payment_id=$5 AND account_id=$6 AND state='order_uncertain' AND order_data IS NULL AND order_id IS NULL AND order_write_started_at IS NOT NULL RETURNING *";
       const values = [id,JSON.stringify(marker),pendingMessage,row.id,approval.paymentId,approval.accountId];
-      if (diagnostic) values.push(APPROVED_ORDER_RECOVERY.approval);
+      if (corrected) values.push(APPROVED_ORDER_RECOVERY.approval, APPROVED_DIAGNOSTIC_RECOVERY.approval, '%Order Order tags is invalid.%');
+      else if (diagnostic) values.push(APPROVED_ORDER_RECOVERY.approval);
       const reserved = (await client.query(reservation, values)).rows[0];
       if (!reserved) fail('sandbox_checkout_busy', 'Recovery was already consumed or the attempt changed. Refresh status; do not resubmit an order.', 409);
       let writerInvoked = false;
       try {
+        if (corrected) {
+          // Reserve before native billing reads, too: failed paid checks must not
+          // become a later automatic write after restart. All normal binding gates still apply.
+          const access = await entitlements.access(serverOwner);
+          if (access?.hasAccess !== true) fail('subscription_required', 'An active paid owner membership is required.', 402);
+          await owned(row, client);
+        }
         const payment = await whop.payment(reserved, Date.now() + 12000);
         if (payment.id !== approval.paymentId) fail('sandbox_recovery_payment_invalid', 'Current native payment did not match the approved recovery.', 409);
         const result = await shopify.withSandboxOrderAccess(row, async access => {
@@ -216,6 +247,7 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
           return orders.create({ ...access, checkoutId: id, paymentId: payment.id });
         });
         const proof = { ...result, ...(marker.operatorRecovery ? { operatorRecovery: marker.operatorRecovery } : {}),
+          ...(marker.operatorDiagnosticRecovery ? { operatorDiagnosticRecovery: marker.operatorDiagnosticRecovery } : {}),
           [key]: { ...marker[key], outcome: 'order_verified', finishedAt: new Date().toISOString() } };
         const saved = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_created',order_id=$2,order_data=$3::jsonb,safe_message=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *", [id,result.id,JSON.stringify(proof)])).rows[0];
         return customerAttemptView(saved);
@@ -229,13 +261,28 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
         const detail = knownRejection ? 'Shopify rejected this recovery before order creation.' : beforeWrite
           ? 'Recovery stopped during payment/access/preflight checks; this recovery did not submit an order.'
           : 'The recovery outcome remains unconfirmed.';
-        const consumed = key === 'operatorDiagnosticRecovery' ? 'The separately approved diagnostic recovery has been consumed and will not be repeated. The original recovery history is preserved.' : 'The one approved recovery has been consumed and will not be repeated.';
+        const consumed = key === 'operatorTagCorrection' ? 'The approved corrected-tag verification has been consumed and will not be repeated. Both recovery records are preserved.' : key === 'operatorDiagnosticRecovery' ? 'The separately approved diagnostic recovery has been consumed and will not be repeated. The original recovery history is preserved.' : 'The one approved recovery has been consumed and will not be repeated.';
         const message = [messages.uncertain, consumed, detail, diagnostic].filter(Boolean).join(' ');
         const data = { ...marker, [key]: { ...marker[key], outcome, finishedAt: new Date().toISOString(), ...(diagnostic ? { diagnostic } : {}) } };
         await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='order_uncertain',order_data=$2::jsonb,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1 AND order_id IS NULL", [id,JSON.stringify(data),message]);
         return customerAttemptView((await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [id])).rows[0]);
       }
     });
+  }
+  // Internal owner-approved maintenance action, never an unauthenticated HTTP route.
+  async function runCorrectedVerification() {
+    requireReady();
+    const a = APPROVED_TAG_CORRECTION;
+    if (config.accountId !== a.accountId || sandboxCheckoutOrderTag(a.attemptId) !== a.orderTag) fail('sandbox_recovery_not_approved', 'The approved sandbox account and corrected tag must match.', 409);
+    const attempt = (await pool.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1 AND store_id=$2', [a.attemptId,a.storeId])).rows[0];
+    if (!attempt || !approvedRecoveryTarget(attempt)) fail('sandbox_recovery_not_approved', 'The exact paid attempt is required.', 409);
+    const user = (await pool.query('SELECT id,email,name FROM mulch_users WHERE id=$1', [attempt.owner_id])).rows[0];
+    if (user?.email?.toLowerCase() !== OWNER_EMAIL) fail('sandbox_account_restricted', 'Only the approved sandbox owner may run this verification.', 403);
+    if (Object.hasOwn(attempt.order_data || {}, 'operatorTagCorrection') || attempt.state === 'order_created') return customerAttemptView(attempt);
+    if (!tagCorrectionAvailable(attempt)) fail('sandbox_recovery_not_ready', 'Both consumed recovery records and the exact tag rejection must match.', 409);
+    const row = (await pool.query('SELECT * FROM mulch_app_stores WHERE id=$1 AND owner_id=$2', [a.storeId,user.id])).rows[0];
+    if (!row) fail('sandbox_account_restricted', 'The approved owner must own the exact test store.', 403);
+    return recoverOnce(row,a.attemptId,false,true,user);
   }
   async function receive(req) {
     requireReady(); const event = await verifyCustomerWebhook(req, config);
@@ -271,6 +318,6 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
       await process(await models.storeRow(user.id,attempt.store_id),id);
     } finally { inFlight.delete(id); }
   }
-  return Object.freeze({ enabled, configured: config.configured, status, create, process, recoverOnce,
+  return Object.freeze({ enabled, configured: config.configured, status, create, process, recoverOnce, runCorrectedVerification,
     diagnoseOnce: (row, id) => recoverOnce(row, id, true), receive });
 }

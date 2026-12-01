@@ -28,12 +28,14 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, onSandboxReady }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
   models.shopify = shopify;
   const sandboxCheckout = sandboxCustomerEnabled(env) ? createSandboxCustomerCheckout({ pool, env, models, shopify, entitlements }) : null;
+  if (onSandboxReady !== undefined && typeof onSandboxReady !== 'function') throw new TypeError('The internal sandbox hook must be a function.');
+  if (sandboxCheckout) onSandboxReady?.(sandboxCheckout);
   const server = createServer(async (req, res) => {
     securityHeaders(res, env);
     try {

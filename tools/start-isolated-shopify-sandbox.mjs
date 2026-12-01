@@ -105,10 +105,24 @@ try {
   }
   const auth = sandboxAuth(createAuth({ pool, env: process.env }), pool);
   const entitlements = createEntitlements({ pool, env: process.env });
-  const server = createApp({ pool, env: process.env, auth, entitlements });
+  let approvedVerification;
+  const server = createApp({ pool, env: process.env, auth, entitlements,
+    onSandboxReady: checkout => { approvedVerification = () => checkout.runCorrectedVerification(); } });
   const port = Number(process.env.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid TCP port.');
-  server.listen(port, '0.0.0.0', () => console.log(`Mulch isolated Shopify sandbox ready on port ${port}. Account restricted to ${TARGET_EMAIL}; payment activation flags remain disabled.`));
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`Mulch isolated Shopify sandbox ready on port ${port}. Account restricted to ${TARGET_EMAIL}; payment activation flags remain disabled.`);
+    if (approvedVerification) setImmediate(() => {
+      void approvedVerification().then(view => console.log('MULCH_APPROVED_TAG_CORRECTION_OUTCOME ' + JSON.stringify({
+        approval: 'owner-2026-12-01T23:11:28Z', attemptId: view.id, state: view.state,
+        outcome: view.tagCorrection?.outcome || 'existing_order_verified',
+        ...(view.order ? { order: { id: view.order.id, test: view.order.test, total: view.order.total, currencyCode: view.order.currencyCode } } : {}),
+        ...(view.message ? { diagnostic: view.message } : {}), realChargePerformed: false, priorApprovalsReset: false,
+      }))).catch(() => console.log('MULCH_APPROVED_TAG_CORRECTION_OUTCOME ' + JSON.stringify({
+        approval: 'owner-2026-12-01T23:11:28Z', state: 'stopped_before_verified_outcome', realChargePerformed: false, priorApprovalsReset: false,
+      })));
+    });
+  });
   let closing = false;
   async function close() { if (closing) return; closing = true; const deadline = setTimeout(() => process.exit(1), 10000).unref(); server.closeIdleConnections(); await new Promise(resolve => server.close(resolve)); await pool.end(); clearTimeout(deadline); }
   process.on('SIGTERM', close); process.on('SIGINT', close);

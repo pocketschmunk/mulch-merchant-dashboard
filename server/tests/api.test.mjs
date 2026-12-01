@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createApp } from '../src/app.js';
 import { AppError } from '../src/security.js';
+import { APPROVED_ORDER_RECOVERY as A, APPROVED_DIAGNOSTIC_RECOVERY as D } from '../src/sandbox-customer-checkout.js';
 import { withServer, fakeEntitlements, fakeAuth, USER, ENV, CSRF } from './api-fixtures.mjs';
 
 const forbiddenPool = { query: async () => { throw new Error('No database lookup permitted'); }, connect: async () => { throw new Error('No database connection permitted'); } };
@@ -56,8 +57,8 @@ test('access and refresh are auth-only, refresh requires exact origin and sessio
 test('private mutations enforce CSRF even when account is paid', async () => withServer(async request => {
   for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) assert.equal((await request('/api/stores', { method, body: {}, csrf: null })).status, 403);
 }, { pool: forbiddenPool }));
-test('one-use recovery remains behind session, exact origin, CSRF and paid-access gates', async () => {
-  const endpoint = '/api/stores/4d34a430-95c6-4ca2-9612-bbc841597cb4/sandbox-checkout/21e35542-3137-4b1f-87f5-3ad1240f06d8/recover-once';
+test('one-use recovery and diagnose-once remain behind session, exact origin, CSRF and paid-access gates', async () => {
+  const endpoints = ['recover-once', 'diagnose-once'].map(action => `/api/stores/${A.storeId}/sandbox-checkout/${A.attemptId}/${action}`);
   const sandboxOrigin = 'https://mulch-merchant-dashboard-sandbox.onrender.com';
   const env = { APP_ORIGIN: sandboxOrigin, PUBLIC_APP_ORIGIN: sandboxOrigin, MULCH_SANDBOX: 'yes',
     MULCH_SANDBOX_CUSTOMER_CHECKOUT_ENABLED: 'yes', RENDER_SERVICE_NAME: 'mulch-merchant-dashboard-sandbox',
@@ -65,13 +66,94 @@ test('one-use recovery remains behind session, exact origin, CSRF and paid-acces
     LIVE_PAYMENT_ACTIVATION_APPROVED: 'false', TAX_INCLUSIVE_SANDBOX_VERIFIED: 'false',
     ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: 'false', BUYER_FEES_DISABLED_VERIFIED: 'false' };
   await withServer(async request => {
-    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin, authenticated: false })).status, 401);
-    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin, csrf: null })).status, 403);
-    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: 'https://foreign.example.test' })).status, 403);
+    for (const endpoint of endpoints) {
+      assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin, authenticated: false })).status, 401);
+      for (const options of [{ csrf: null }, { csrf: 'wrong' }, { origin: null }, { origin: 'https://foreign.example.test' }]) {
+        const result = await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin, ...options });
+        assert.equal(result.status, 403); assert.equal(result.data.error, 'csrf_invalid');
+      }
+    }
   }, { pool: forbiddenPool, env });
   await withServer(async request => {
-    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin })).status, 402);
+    for (const endpoint of endpoints) {
+      const result = await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin });
+      assert.equal(result.status, 402); assert.equal(result.data.error, 'subscription_required');
+    }
   }, { pool: forbiddenPool, env, entitlements: fakeEntitlements(false) });
+});
+test('diagnose-once dispatch accepts only an empty JSON body and respects owned paid-store lookup without provider work', async t => {
+  const localFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    assert.equal(url.hostname, '127.0.0.1', 'Only the local API fixture may perform HTTP requests');
+    return localFetch(input, options);
+  });
+  const sandboxOrigin = 'https://mulch-merchant-dashboard-sandbox.onrender.com';
+  const endpoint = `/api/stores/${D.storeId}/sandbox-checkout/${D.attemptId}/diagnose-once`;
+  const env = { APP_ORIGIN: sandboxOrigin, PUBLIC_APP_ORIGIN: sandboxOrigin, MULCH_SANDBOX: 'yes',
+    MULCH_SANDBOX_CUSTOMER_CHECKOUT_ENABLED: 'yes', RENDER_SERVICE_NAME: 'mulch-merchant-dashboard-sandbox',
+    RENDER_SERVICE_ID: 'srv-dc5ook17lnhs73cpc5t0', MULCH_BILLING_ENVIRONMENT: 'sandbox',
+    MULCH_BILLING_ACCOUNT_ID: D.accountId, MULCH_SANDBOX_CUSTOMER_ACCOUNT_ID: D.accountId,
+    MULCH_SANDBOX_CUSTOMER_API_KEY: 'fake-offline-api-key-0000',
+    MULCH_SANDBOX_CUSTOMER_WEBHOOK_SECRET: 'ws_fakeOfflineSigningSecret0000',
+    LIVE_PAYMENT_ACTIVATION_APPROVED: 'false', TAX_INCLUSIVE_SANDBOX_VERIFIED: 'false',
+    ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: 'false', BUYER_FEES_DISABLED_VERIFIED: 'false' };
+  const owner = { ...USER, email: 'main@mulchcheckout.com' };
+  const store = { id: D.storeId, owner_id: owner.id, shop_domain: 'mulch-integration-test.myshopify.com', plan: 'premium',
+    paid_until: new Date(Date.now() + 86400000), verification_expires_at: new Date(Date.now() + 86400000) };
+  const original = { version: 1, approval: A.approval, outcome: 'uncertain', originalWriteStartedAt: '2026-12-01T21:00:00.000Z' };
+  const attempt = { id: D.attemptId, store_id: D.storeId, owner_id: owner.id, account_id: D.accountId,
+    payment_id: D.paymentId, payment_verified_at: new Date(), state: 'order_uncertain', order_id: null,
+    order_write_started_at: new Date('2026-12-01T21:00:00.000Z'), order_data: { test: true, operatorRecovery: original } };
+  let connections = 0, storeAvailable = true;
+  const pool = { query: async (sql, values) => {
+    if (sql.includes('FROM mulch_app_stores s')) {
+      assert.equal(values[0], owner.id);
+      return { rows: storeAvailable && values[2] === D.storeId ? [store] : [] };
+    }
+    if (sql.startsWith('SELECT id,email FROM mulch_users')) {
+      assert.equal(values[0], owner.id); return { rows: [owner] };
+    }
+    if (sql.includes('pg_try_advisory_lock')) {
+      assert.equal(values[0], `mulch-sandbox-checkout:${D.attemptId}`); return { rows: [{ acquired: true }] };
+    }
+    if (sql.includes('pg_advisory_unlock')) return { rows: [{ pg_advisory_unlock: true }] };
+    if (sql.startsWith('SELECT * FROM mulch_sandbox_customer_checkouts')) {
+      assert.equal(values[0], D.attemptId); assert.equal(values[1], D.storeId); return { rows: [attempt] };
+    }
+    assert.fail(`No mutation, payment checkout or provider lookup expected: ${sql}`);
+  }, connect: async () => { connections++; return { query: pool.query, release() {} }; } };
+  const shopify = { withSandboxOrderAccess: async () => assert.fail('No Shopify provider work for ineligible or consumed diagnostic approval') };
+  await withServer(async request => {
+    // Old uncertain recovery is ineligible for diagnoseOnce, but recoverOnce
+    // would return its existing marker. This distinguishes the route dispatch.
+    const ineligible = await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin });
+    assert.equal(ineligible.status, 409);
+    original.outcome = 'known_rejection';
+    attempt.order_data.operatorDiagnosticRecovery = { version: 1, approval: D.approval,
+      startedAt: '2026-12-01T22:41:00.000Z', outcome: 'started' };
+    const before = JSON.stringify(attempt.order_data);
+    for (const options of [{ body: {} }, { headers: { 'Content-Type': 'application/json' } }]) {
+      const result = await request(endpoint, { method: 'POST', origin: sandboxOrigin, ...options });
+      assert.equal(result.status, 200);
+      assert.deepEqual(result.data.diagnosticRecovery, { available: false, used: true, outcome: 'started' });
+      assert.equal(result.data.recovery.outcome, 'known_rejection'); assert.equal(result.data.order, undefined);
+    }
+    const beforeInvalidBodies = connections;
+    for (const body of [{ approval: D.approval }, { paymentId: D.paymentId }, { order: {} }, { retry: true }, [], null]) {
+      const result = await request(endpoint, { method: 'POST', body, origin: sandboxOrigin });
+      assert.equal(result.status, 400);
+    }
+    assert.equal(connections, beforeInvalidBodies, 'Reject body fields before entering the diagnostic service lock');
+    assert.equal((await request(endpoint, { method: 'POST', origin: sandboxOrigin })).status, 415);
+    assert.equal((await request(endpoint, { origin: sandboxOrigin })).status, 404);
+    assert.equal((await request(`${endpoint}/extra`, { method: 'POST', body: {}, origin: sandboxOrigin })).status, 404);
+    const foreign = endpoint.replace(D.storeId, 'fce2454b-8ea6-46a1-aaf1-8ed6895d62be');
+    assert.equal((await request(foreign, { method: 'POST', body: {}, origin: sandboxOrigin })).status, 404);
+    storeAvailable = false;
+    assert.equal((await request(endpoint, { method: 'POST', body: {}, origin: sandboxOrigin })).status, 404);
+    assert.equal(JSON.stringify(attempt.order_data), before, 'API repeats and invalid requests leave both markers untouched');
+  }, { pool, env, auth: fakeAuth(owner), shopify });
 });
 test('paid store list is empty without store facts, not seeded or synthetic', async () => withServer(async request => {
   const result = await request('/api/stores'); assert.equal(result.status, 200); assert.deepEqual(result.data, { stores: [] });

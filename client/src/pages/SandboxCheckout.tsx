@@ -10,6 +10,7 @@ export interface SandboxCheckoutAttempt {
   purchaseUrl?: string;
   paymentId?: string;
   recovery?: { available: boolean; used: boolean; outcome?: string };
+  diagnosticRecovery?: { available: boolean; used: boolean; outcome?: string };
   order?: { id: string; name: string; test: boolean; total: string; currencyCode: string };
   message?: string;
 }
@@ -20,7 +21,7 @@ export interface SandboxCheckoutStatus {
   attempts: SandboxCheckoutAttempt[];
   message?: string;
 }
-type Operation = 'refreshing' | 'creating' | 'processing' | 'recovering' | null;
+type Operation = 'refreshing' | 'creating' | 'processing' | 'recovering' | 'diagnosing' | null;
 type Props = { store: Store; csrf: string; api: Requester };
 
 // Check the original authority too: URL.port normalizes an explicit :443 away.
@@ -37,7 +38,7 @@ export function safeSandboxCheckoutUrl(value: unknown): string | null {
 
 // Fixtures can render this surface without enabling the runtime component or making requests.
 export function SandboxCheckoutPanel({ status, operation = null, error = '', retryCreate = false,
-  canMutate = true, onCreate, onRefresh, onProcess, onRecover }: {
+  canMutate = true, onCreate, onRefresh, onProcess, onRecover, onDiagnose }: {
   status: SandboxCheckoutStatus | null;
   operation?: Operation;
   error?: string;
@@ -47,6 +48,7 @@ export function SandboxCheckoutPanel({ status, operation = null, error = '', ret
   onRefresh?: () => void;
   onProcess?: (attemptId: string) => void;
   onRecover?: (attemptId: string) => void;
+  onDiagnose?: (attemptId: string) => void;
 }) {
   const busy = operation !== null;
   const checkoutReady = !!status?.enabled && !!status.configured;
@@ -71,7 +73,7 @@ export function SandboxCheckoutPanel({ status, operation = null, error = '', ret
     {!canMutate && <Notice>Your session has no CSRF token. Sign in again before creating or reconciling a test.</Notice>}
     <div className="row wrap">
       <button type="button" className="button" disabled={busy || !checkoutReady || !canMutate || !onCreate} onClick={onCreate}>Create sandbox checkout</button>
-      {busy && <span role="status">{operation === 'creating' ? 'Creating sandbox checkout…' : operation === 'processing' ? 'Asking the server to verify payment / reconcile…' : operation === 'recovering' ? 'Running approved recovery once…' : 'Refreshing status…'}</span>}
+      {busy && <span role="status">{operation === 'creating' ? 'Creating sandbox checkout…' : operation === 'processing' ? 'Asking the server to verify payment / reconcile…' : operation === 'recovering' ? 'Running approved recovery once…' : operation === 'diagnosing' ? 'Running approved diagnostic once…' : 'Refreshing status…'}</span>}
     </div>
     <p className="fine-print">After a successful create, the next explicit Create click starts a new test. There is no polling or automatic replacement. For ambiguous, unknown or failed outcomes, refresh status and verify / reconcile the existing attempt before deciding to start another test.</p>
     <p className="muted">Opening a fake checkout or returning from it is not proof of payment. Verify payment / reconcile asks the backend to reverify the provider payment and reconcile a Shopify test order; the client never asserts that payment was made.</p>
@@ -99,6 +101,11 @@ export function SandboxCheckoutPanel({ status, operation = null, error = '', ret
               <button type="button" className="button small" disabled={busy || !checkoutReady || !status.shopifyWriteReady || !canMutate || !onRecover}
                 onClick={() => onRecover?.(attempt.id)}>Run approved recovery once</button>
               <span className="muted">One approved USD10 test-order recovery using this existing paid attempt; checks Shopify first/reuses the existing match; no new charge. A duplicate test order remains possible if the original later appears.</span>
+            </>}
+            {attempt.state === 'order_uncertain' && attempt.paymentId && attempt.diagnosticRecovery?.available && !attempt.diagnosticRecovery.used && <>
+              <button type="button" className="button small" disabled={busy || !checkoutReady || !status.shopifyWriteReady || !canMutate || !onDiagnose}
+                onClick={() => onDiagnose?.(attempt.id)}>Run approved diagnostic once</button>
+              <span className="muted">Separately approved diagnostic using the existing USD10 fake payment. Preserves the first recovery; checks/reuses any matching Shopify order before at most one test write. No new charge; duplicate-test-order risk remains.</span>
             </>}
           </div></td>
         </tr>;
@@ -139,18 +146,19 @@ function SandboxCheckoutController({ store, csrf, api }: Props) {
     return () => { generation.current++; pending.current = false; };
   }, [refresh]);
 
-  async function mutate(attemptId?: string, recover = false) {
+  async function mutate(attemptId?: string, recover = false, diagnostic = false) {
     if (pending.current || !csrf || !status?.enabled || !status.configured) return;
     const selected = attemptId === undefined ? undefined : status.attempts.find(attempt => attempt.id === attemptId);
+    const approval = diagnostic ? selected?.diagnosticRecovery : selected?.recovery;
     if (attemptId !== undefined && (!status.shopifyWriteReady || !selected
-      || (recover ? (selected.state !== 'order_uncertain' || !selected.paymentId || !selected.recovery?.available || selected.recovery.used)
+      || (recover || diagnostic ? (selected.state !== 'order_uncertain' || !selected.paymentId || !approval?.available || approval.used)
         : selected.state === 'order_created'))) return;
     pending.current = true;
     const version = ++generation.current;
-    setOperation(attemptId === undefined ? 'creating' : recover ? 'recovering' : 'processing'); setError('');
+    setOperation(attemptId === undefined ? 'creating' : diagnostic ? 'diagnosing' : recover ? 'recovering' : 'processing'); setError('');
     try {
       if (attemptId === undefined && requestId.current === null) requestId.current = crypto.randomUUID();
-      const endpoint = attemptId === undefined ? `${base}/create` : recover
+      const endpoint = attemptId === undefined ? `${base}/create` : diagnostic ? `${base}/${encodeURIComponent(attemptId)}/diagnose-once` : recover
         ? `${base}/${encodeURIComponent(attemptId)}/recover-once` : `${base}/${encodeURIComponent(attemptId)}/process`;
       const attempt = await api<SandboxCheckoutAttempt>(endpoint, {
         method: 'POST', csrf, body: attemptId === undefined ? { requestId: requestId.current } : {},
@@ -172,7 +180,8 @@ function SandboxCheckoutController({ store, csrf, api }: Props) {
   }
 
   return <SandboxCheckoutPanel status={status} operation={operation} error={error} retryCreate={retryCreate} canMutate={!!csrf}
-    onRefresh={() => void refresh()} onCreate={() => void mutate()} onProcess={id => void mutate(id)} onRecover={id => void mutate(id, true)} />;
+    onRefresh={() => void refresh()} onCreate={() => void mutate()} onProcess={id => void mutate(id)} onRecover={id => void mutate(id, true)}
+    onDiagnose={id => void mutate(id, false, true)} />;
 }
 
 export function SandboxCheckout(props: Props) {

@@ -168,3 +168,35 @@ test('used recovery is not offered even when the server reports it was once avai
     recovery: { available: true, used: true, outcome: 'already_consumed' } }] });
   assert.doesNotMatch(html, /Run approved recovery once/);
 });
+
+test('separately approved diagnostic is available without reopening the consumed recovery', () => {
+  const diagnostic = { ...status, attempts: [{ id: 'fixture-diagnostic', state: 'order_uncertain', paymentId: 'fixture-payment',
+    recovery: { available: false, used: true, outcome: 'known_rejection' }, diagnosticRecovery: { available: true, used: false } }] };
+  const html = markup(diagnostic, { onDiagnose: noop });
+  assert.doesNotMatch(button(html, 'Run approved diagnostic once'), /disabled/);
+  assert.doesNotMatch(html, /Run approved recovery once/);
+  assert.match(html, /Preserves the first recovery/);
+  assert.match(html, /No new charge; duplicate-test-order risk remains/);
+  for (const props of [{ operation: 'diagnosing' as const }, { canMutate: false }, { onDiagnose: undefined }]) {
+    assert.match(button(markup(diagnostic, { onDiagnose: noop, ...props }), 'Run approved diagnostic once'), /disabled/);
+  }
+  assert.match(button(markup({ ...diagnostic, shopifyWriteReady: false }, { onDiagnose: noop }), 'Run approved diagnostic once'), /disabled/);
+});
+
+test('used, unpaid, unavailable or completed diagnostic attempts cannot offer another diagnostic action', () => {
+  for (const attempt of [
+    { id: 'fixture-used', state: 'order_uncertain', paymentId: 'fixture-payment', diagnosticRecovery: { available: true, used: true } },
+    { id: 'fixture-unpaid', state: 'order_uncertain', diagnosticRecovery: { available: true, used: false } },
+    { id: 'fixture-unavailable', state: 'order_uncertain', paymentId: 'fixture-payment', diagnosticRecovery: { available: false, used: false } },
+    { id: 'fixture-done', state: 'order_created', paymentId: 'fixture-payment', diagnosticRecovery: { available: true, used: false } },
+  ]) assert.doesNotMatch(markup({ ...status, attempts: [attempt] }, { onDiagnose: noop }), /Run approved diagnostic once/);
+});
+
+test('native validation detail is displayed as escaped text, not markup or success proof', () => {
+  const html = markup({ ...status, attempts: [{ id: 'fixture-rejected', state: 'order_uncertain', paymentId: 'fixture-payment',
+    message: 'Shopify diagnostic: INVALID; field order; validation: <script>synthetic</script>',
+    diagnosticRecovery: { available: false, used: true, outcome: 'known_rejection' } }] });
+  assert.match(html, /validation: &lt;script&gt;synthetic&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script>|Run approved diagnostic once/);
+  assert.match(html, /No order reported/);
+});

@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { AppError, fail, uuid } from './security.js';
 import { sandboxCustomerEnabled, sandboxWhopConfiguration, createSandboxWhop, matchingMetadata, SANDBOX_FLOW, SANDBOX_WHOP_VERSION, SANDBOX_TITLE_V2_CREATING } from './sandbox-whop.js';
 import { createSandboxShopifyOrders } from './sandbox-shopify-orders.js';
+import { sandboxShopifyDiagnosticMessage } from './sandbox-shopify-diagnostics.js';
 
 const OWNER_EMAIL = 'main@mulchcheckout.com';
 const messages = Object.freeze({
@@ -124,7 +125,7 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
           // sent, absence in a subsequent index lookup NEVER permits replay.
           if (attempt.order_write_started_at) {
             const found = await orders.reconcile(options);
-            if (!found) fail('sandbox_order_uncertain', messages.uncertain, 409);
+            if (!found) fail('sandbox_order_uncertain', messages.uncertain, 409, { stage: 'lookup', reason: 'no_match' });
             return found;
           }
           await owned(row, client);
@@ -136,7 +137,11 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
       } catch (error) {
         const latest = (await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [id])).rows[0];
         const uncertain = Boolean(latest.order_write_started_at);
-        await client.query('UPDATE mulch_sandbox_customer_checkouts SET state=$2,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1', [id,uncertain ? 'order_uncertain' : 'blocked',uncertain ? messages.uncertain : error instanceof AppError ? error.message : messages.unknown]);
+        const diagnostic = sandboxShopifyDiagnosticMessage(error);
+        const safeMessage = uncertain
+          ? [messages.uncertain, diagnostic, attempt.order_write_started_at ? 'This reconciliation was read-only; no order was resubmitted.' : ''].filter(Boolean).join(' ')
+          : error instanceof AppError ? error.message : messages.unknown;
+        await client.query('UPDATE mulch_sandbox_customer_checkouts SET state=$2,safe_message=$3,updated_at=clock_timestamp() WHERE id=$1', [id,uncertain ? 'order_uncertain' : 'blocked',safeMessage]);
         return customerAttemptView((await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [id])).rows[0]);
       }
     });

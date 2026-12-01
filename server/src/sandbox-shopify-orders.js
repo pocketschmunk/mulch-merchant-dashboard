@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AppError } from './security.js';
 import { exactShop } from './shopify-security.js';
+import { nativeShopifyDiagnostic, safeShopifyDiagnostic } from './sandbox-shopify-diagnostics.js';
 
 // Wired only through the strictly guarded sandbox customer checkout service. No production configuration,
 // credential lookup, payment call, fulfillment mutation or generic order input.
@@ -120,19 +121,23 @@ function hasErrors(result) {
   return result?.errors !== undefined && result.errors !== null
     && (!Array.isArray(result.errors) || result.errors.length > 0);
 }
-function requireData(result) {
-  if (hasErrors(result) || !plain(result?.data)) fail('sandbox_shopify_unavailable');
+function requireData(result, stage) {
+  if (hasErrors(result)) fail('sandbox_shopify_unavailable', nativeShopifyDiagnostic(result, stage));
+  if (!plain(result?.data)) fail('sandbox_shopify_unavailable', { stage, reason: 'invalid_response' });
   return result.data;
 }
-async function boundedResponse(response, signal) {
+async function boundedResponse(response, signal, note) {
   if (!(response instanceof Response)) throw new Error('Invalid response');
   if (!response.ok) {
+    note('http_rejected');
     void response.body?.cancel().catch(() => {});
     return new Response(null, { status: response.status, headers: response.headers });
   }
   if (response.headers.get('x-shopify-api-version') !== CONTRACT.apiVersion
     || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')
     || Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) {
+    note(response.headers.get('x-shopify-api-version') !== CONTRACT.apiVersion ? 'api_version_unverified'
+      : Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES ? 'response_oversized' : 'content_type_unverified');
     void response.body?.cancel().catch(() => {});
     throw new Error('Unverified response');
   }
@@ -147,7 +152,7 @@ async function boundedResponse(response, signal) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > MAX_RESPONSE_BYTES) { cancel(); throw new Error('Oversized response'); }
+      if (size > MAX_RESPONSE_BYTES) { note('response_oversized'); cancel(); throw new Error('Oversized response'); }
       chunks.push(Buffer.from(value));
     }
     signal.throwIfAborted();
@@ -175,12 +180,14 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
     const controller = new AbortController();
     const signal = controller.signal;
     const code = mutation ? 'sandbox_shopify_uncertain' : 'sandbox_shopify_unavailable';
-    const details = mutation ? { reference: context.reference, uncertain: true } : undefined;
+    const stage = mutation ? 'create' : operation === SANDBOX_IDENTITY_QUERY ? 'identity' : 'lookup';
+    const details = mutation ? { reference: context.reference, uncertain: true } : {};
+    const observed = { stage };
     let timer; let networkCalls = 0;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(error(mutation ? code : 'sandbox_shopify_deadline', details));
+        reject(error(mutation ? code : 'sandbox_shopify_deadline', { ...details, stage, reason: 'deadline' }));
       }, ms);
     });
     try {
@@ -190,43 +197,48 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
           accessToken: context.token, retries: 0, logger: () => {},
           customFetchApi: async (url, init) => {
             // A second fetch is forbidden even if SDK retry behavior changes.
-            if (++networkCalls !== 1 || url !== `https://${CONTRACT.shop}/admin/api/${CONTRACT.apiVersion}/graphql.json` || init?.method !== 'POST') throw new Error('Invalid transport');
+            if (++networkCalls !== 1 || url !== `https://${CONTRACT.shop}/admin/api/${CONTRACT.apiVersion}/graphql.json` || init?.method !== 'POST') {
+              observed.reason = 'transport_guard'; throw new Error('Invalid transport');
+            }
             signal.throwIfAborted();
             const response = await fetch(url, { ...init, signal, redirect: 'error' });
-            return boundedResponse(response, signal);
+            observed.httpStatus = response.status;
+            return boundedResponse(response, signal, reason => { observed.reason = reason; });
           },
         }, { signal, deadline: context.deadline });
         signal.throwIfAborted();
         if (typeof client?.request !== 'function') throw new Error('Invalid transport');
         const result = await client.request(operation, { variables: operationVariables, retries: 0 });
         signal.throwIfAborted();
+        if (hasErrors(result)) fail(code, { ...details, ...nativeShopifyDiagnostic(result, stage, observed) });
         return result;
       })()]);
     } catch (caught) {
       // Never propagate provider text, headers, token, request, stack or cause.
       if (caught instanceof AppError && caught.code === 'sandbox_shopify_deadline') throw caught;
-      fail(code, details);
+      const diagnostic = safeShopifyDiagnostic(caught instanceof AppError ? caught.details : observed);
+      fail(code, { ...details, stage, reason: diagnostic.reason || 'transport_failed', ...diagnostic });
     } finally { clearTimeout(timer); controller.abort(); }
   }
   async function verifyIdentity(context, write) {
-    const data = requireData(await request(context, SANDBOX_IDENTITY_QUERY, {}));
-    if (data.shop?.id !== CONTRACT.shopId || data.shop.myshopifyDomain !== CONTRACT.shop || data.shop.currencyCode !== CONTRACT.currencyCode) fail('sandbox_shopify_identity_invalid');
+    const data = requireData(await request(context, SANDBOX_IDENTITY_QUERY, {}), 'identity');
+    if (data.shop?.id !== CONTRACT.shopId || data.shop.myshopifyDomain !== CONTRACT.shop || data.shop.currencyCode !== CONTRACT.currencyCode) fail('sandbox_shopify_identity_invalid', { stage: 'identity', reason: 'identity_mismatch' });
     const scopes = data.currentAppInstallation?.accessScopes;
-    if (!Array.isArray(scopes) || scopes.some(scope => typeof scope?.handle !== 'string')) fail('sandbox_shopify_scope_required');
+    if (!Array.isArray(scopes) || scopes.some(scope => typeof scope?.handle !== 'string')) fail('sandbox_shopify_scope_required', { stage: 'identity', reason: 'scope_missing' });
     const handles = scopes.map(scope => scope.handle);
-    if (write ? !handles.includes('write_orders') : !handles.some(handle => ['read_orders', 'write_orders'].includes(handle))) fail('sandbox_shopify_scope_required');
+    if (write ? !handles.includes('write_orders') : !handles.some(handle => ['read_orders', 'write_orders'].includes(handle))) fail('sandbox_shopify_scope_required', { stage: 'identity', reason: 'scope_missing' });
   }
   async function lookup(context) {
     // OR catches either marker surviving an edit; do not filter test/status/money
     // since doing so could hide a conflicting real or changed order.
     const query = `tag:${context.reference} OR source_identifier:${context.reference}`;
-    const data = requireData(await request(context, SANDBOX_ORDER_RECONCILE_QUERY, { query }));
+    const data = requireData(await request(context, SANDBOX_ORDER_RECONCILE_QUERY, { query }), 'lookup');
     const connection = data.orders;
-    if (!plain(connection) || !Array.isArray(connection.nodes) || connection.nodes.length > 2 || typeof connection.pageInfo?.hasNextPage !== 'boolean') fail('sandbox_shopify_unavailable');
-    if (connection.nodes.length > 1 || connection.pageInfo.hasNextPage) fail('sandbox_shopify_duplicate', { reference: context.reference });
+    if (!plain(connection) || !Array.isArray(connection.nodes) || connection.nodes.length > 2 || typeof connection.pageInfo?.hasNextPage !== 'boolean') fail('sandbox_shopify_unavailable', { stage: 'lookup', reason: 'invalid_response' });
+    if (connection.nodes.length > 1 || connection.pageInfo.hasNextPage) fail('sandbox_shopify_duplicate', { reference: context.reference, stage: 'lookup', reason: 'duplicate' });
     if (!connection.nodes.length) return null;
     try { return normalize(connection.nodes[0], context.reference); }
-    catch { fail('sandbox_shopify_conflict', { reference: context.reference }); }
+    catch { fail('sandbox_shopify_conflict', { reference: context.reference, stage: 'proof', reason: 'contract_mismatch' }); }
   }
   async function reconcile(value) {
     const context = input(value);
@@ -243,7 +255,7 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
     // Only a brand-new persisted intent (or known noCreation rejection) may
     // reach this mutation, serialized by the parent's per-shop advisory lock.
     const result = await request(context, SANDBOX_ORDER_CREATE_MUTATION, variables(context.reference), true);
-    const uncertain = () => fail('sandbox_shopify_uncertain', { reference: context.reference, uncertain: true });
+    const uncertain = () => fail('sandbox_shopify_uncertain', { reference: context.reference, uncertain: true, stage: 'proof', reason: 'invalid_response' });
     if (hasErrors(result)) uncertain();
     const payload = result?.data?.orderCreate;
     if (!plain(payload) || !Array.isArray(payload.userErrors) || payload.userErrors.length > 250) uncertain();
@@ -251,7 +263,8 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
       || !(item.field === null || (Array.isArray(item.field) && item.field.every(part => typeof part === 'string'))))) uncertain();
     if (payload.userErrors.length) {
       if (payload.order !== null) uncertain();
-      fail('sandbox_shopify_rejected', { reference: context.reference, userErrorCount: payload.userErrors.length, noCreation: true });
+      const diagnostic = nativeShopifyDiagnostic({ errors: payload.userErrors.map(item => ({ path: item.field })) }, 'create');
+      fail('sandbox_shopify_rejected', { reference: context.reference, userErrorCount: payload.userErrors.length, noCreation: true, ...diagnostic, reason: 'user_errors' });
     }
     let order;
     try { order = normalize(payload.order, context.reference); } catch { uncertain(); }

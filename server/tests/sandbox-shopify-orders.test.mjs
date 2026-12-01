@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createSandboxShopifyOrders, sandboxCheckoutReference, SANDBOX_ORDER_CONTRACT as C,
+  createSandboxShopifyOrders, sandboxCheckoutReference, sandboxCheckoutOrderTag, SANDBOX_ORDER_CONTRACT as C,
   SANDBOX_IDENTITY_QUERY, SANDBOX_ORDER_RECONCILE_QUERY, SANDBOX_ORDER_CREATE_MUTATION,
 } from '../src/sandbox-shopify-orders.js';
 
 const TOKEN = 'synthetic-sandbox-token-not-a-real-credential';
 const CHECKOUT_ID = '7b2eaf68-c485-4359-81f0-3b81e10e8e82';
 const REF = sandboxCheckoutReference(CHECKOUT_ID);
+const TAG = sandboxCheckoutOrderTag(CHECKOUT_ID);
+const OTHER_CHECKOUT_ID = '7b2eaf68-c485-4359-81f0-3b81e10e8e83';
 const intent = overrides => ({ shop: C.shop, shopId: C.shopId, token: TOKEN, checkoutId: CHECKOUT_ID, deadline: Date.now() + 15000, ...overrides });
 const money = amount => ({ shopMoney: { amount, currencyCode: 'USD' }, presentmentMoney: { amount, currencyCode: 'USD' } });
 function identity(scopes = ['read_products', 'read_orders', 'write_orders']) {
@@ -16,7 +18,7 @@ function identity(scopes = ['read_products', 'read_orders', 'write_orders']) {
 function order(overrides = {}) {
   return {
     id: 'gid://shopify/Order/12345', test: true, currencyCode: 'USD', presentmentCurrencyCode: 'USD',
-    sourceIdentifier: REF, tags: ['mulch-whop-sandbox', REF], displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED',
+    sourceIdentifier: REF, tags: ['mulch-whop-sandbox', TAG], displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED',
     taxesIncluded: false, requiresShipping: false, cancelledAt: null, fulfillments: [],
     totalPriceSet: money('10.00'), subtotalPriceSet: money('10.0'), totalTaxSet: money('0'),
     currentTotalPriceSet: money('10'), currentSubtotalPriceSet: money('10.000'), currentTotalTaxSet: money('0.00'),
@@ -81,12 +83,12 @@ test('parent contract returns a normalized top-level test order and sends only t
   assert.equal(JSON.stringify(result).includes('pay_sandboxSynthetic'), false);
   assert.equal(h.calls.length, 3);
   assert.deepEqual(h.calls[0].options.variables, {});
-  assert.deepEqual(h.calls[1].options.variables, { query: `tag:${REF} OR source_identifier:${REF}` });
+  assert.deepEqual(h.calls[1].options.variables, { query: `tag:${TAG} OR tag:${REF} OR source_identifier:${REF}` });
   const vars = mutations(h.calls)[0].options.variables;
   assert.deepEqual(vars, {
     order: {
       test: true, currency: 'USD', presentmentCurrency: 'USD', financialStatus: 'PAID', taxesIncluded: false,
-      sourceIdentifier: REF, tags: ['mulch-whop-sandbox', REF],
+      sourceIdentifier: REF, tags: ['mulch-whop-sandbox', TAG],
       lineItems: [{ title: C.title, quantity: 1, priceSet: money('10.00'), requiresShipping: false, taxable: false, giftCard: false }],
       transactions: [{ test: true, kind: 'SALE', status: 'SUCCESS', gateway: C.gateway, amountSet: money('10.00') }],
     },
@@ -104,6 +106,19 @@ test('deterministic UUID-based references are stable, distinct, bounded, and non
   for (const bad of ['', 'tag:paid OR test:false', 'person@example.invalid', CHECKOUT_ID.toUpperCase(), null]) {
     assert.throws(() => sandboxCheckoutReference(bad), safeCode('sandbox_shopify_input_invalid'));
   }
+});
+
+test('checkout order tags use a stable distinct 24-hex reference digest within both tag length limits', () => {
+  assert.equal(sandboxCheckoutOrderTag(CHECKOUT_ID), TAG);
+  assert.match(TAG, /^mulch-sbx-[0-9a-f]{24}$/);
+  assert.equal(TAG, `mulch-sbx-${REF.slice('mulch-sandbox-checkout-'.length, 'mulch-sandbox-checkout-'.length + 24)}`);
+  assert.equal(TAG.length, 34);
+  assert.ok(TAG.length <= 40);
+  assert.ok(TAG.length <= 55);
+  assert.notEqual(sandboxCheckoutOrderTag(OTHER_CHECKOUT_ID), TAG);
+  assert.equal(sandboxCheckoutOrderTag(OTHER_CHECKOUT_ID), sandboxCheckoutOrderTag(OTHER_CHECKOUT_ID));
+  assert.equal(REF.length, 87);
+  assert.notEqual(TAG, REF);
 });
 
 test('rejects caller shop, money, item, customer and transport overrides before any factory invocation', async t => {
@@ -202,6 +217,22 @@ test('one matching reconciliation and initial preflight reuse the normalized ord
   assert.equal(mutations(h.calls).length, 0);
 });
 
+test('legacy full-reference tags still reconcile with the unchanged full sourceIdentifier', async () => {
+  const h = harness({ lookupResult: found([order({ tags: ['mulch-whop-sandbox', REF] })]) });
+  const recovered = await h.adapter.reconcile(intent());
+  assert.equal(recovered.reference, REF);
+  assert.deepEqual(h.calls[1].options.variables, { query: `tag:${TAG} OR tag:${REF} OR source_identifier:${REF}` });
+  assert.deepEqual(await h.adapter.create(intent()), recovered);
+  assert.equal(mutations(h.calls).length, 0);
+});
+
+test('a matching short tag cannot reconcile a different full sourceIdentifier or allow creation', async () => {
+  const h = harness({ lookupResult: found([order({ sourceIdentifier: sandboxCheckoutReference(OTHER_CHECKOUT_ID) })]) });
+  await assert.rejects(h.adapter.reconcile(intent()), safeCode('sandbox_shopify_conflict'));
+  await assert.rejects(h.adapter.create(intent()), safeCode('sandbox_shopify_conflict'));
+  assert.equal(mutations(h.calls).length, 0);
+});
+
 test('multiple matching orders or remaining pages fail duplicate without any mutation', async t => {
   for (const [index, result] of [found([order(), order({ id: 'gid://shopify/Order/12346' })]), found([order()], true)].entries()) await t.test(String(index), async () => {
     const h = harness({ lookupResult: result });
@@ -217,7 +248,7 @@ test('wrong proof fails closed: reconciliation conflicts and returned mutation p
     order({ totalPriceSet: money('11.00') }), order({ subtotalPriceSet: money('9.99') }), order({ totalTaxSet: money('0.01') }),
     order({ currentTotalPriceSet: money('0.00') }), order({ currentSubtotalPriceSet: money('9.99') }), order({ currentTotalTaxSet: money('0.01') }),
     order({ totalPriceSet: { shopMoney: { amount: '10.00', currencyCode: 'USD' }, presentmentMoney: { amount: '10.00', currencyCode: 'EUR' } } }),
-    order({ sourceIdentifier: 'different' }), order({ tags: ['mulch-whop-sandbox'] }), order({ displayFinancialStatus: 'PENDING' }),
+    order({ sourceIdentifier: 'different' }), order({ tags: ['mulch-whop-sandbox'] }), order({ tags: [TAG] }), order({ displayFinancialStatus: 'PENDING' }),
     order({ displayFulfillmentStatus: 'FULFILLED' }), order({ fulfillments: [{ id: 'gid://shopify/Fulfillment/1' }] }),
     order({ requiresShipping: true }), order({ taxesIncluded: true }), order({ cancelledAt: '2026-11-29T21:00:00Z' }),
     order({ lineItems: { nodes: [], pageInfo: { hasNextPage: false } } }),
@@ -289,9 +320,14 @@ test('installed official SDK uses only the pinned URL, passed token, redirect re
     assert.equal(new Headers(init.headers).get('X-Shopify-Access-Token'), TOKEN);
     const body = JSON.parse(init.body);
     if (body.query === SANDBOX_IDENTITY_QUERY) return response(identity());
-    if (body.query === SANDBOX_ORDER_RECONCILE_QUERY) return response(found());
+    if (body.query === SANDBOX_ORDER_RECONCILE_QUERY) {
+      assert.deepEqual(body.variables, { query: `tag:${TAG} OR tag:${REF} OR source_identifier:${REF}` });
+      return response(found());
+    }
     assert.equal(body.query, SANDBOX_ORDER_CREATE_MUTATION);
     assert.equal(body.variables.order.test, true);
+    assert.equal(body.variables.order.sourceIdentifier, REF);
+    assert.deepEqual(body.variables.order.tags, ['mulch-whop-sandbox', TAG]);
     assert.equal(body.variables.order.transactions[0].test, true);
     assert.equal(body.variables.options.inventoryBehaviour, 'BYPASS');
     return response(created(order()));

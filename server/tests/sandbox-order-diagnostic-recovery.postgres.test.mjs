@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createSandboxCustomerCheckout, customerAttemptView, APPROVED_ORDER_RECOVERY as A, APPROVED_DIAGNOSTIC_RECOVERY as D } from '../src/sandbox-customer-checkout.js';
-import { createSandboxShopifyOrders, sandboxCheckoutReference, SANDBOX_ORDER_CONTRACT as C, SANDBOX_IDENTITY_QUERY, SANDBOX_ORDER_RECONCILE_QUERY, SANDBOX_ORDER_CREATE_MUTATION } from '../src/sandbox-shopify-orders.js';
+import { createSandboxShopifyOrders, sandboxCheckoutReference, sandboxCheckoutOrderTag, SANDBOX_ORDER_CONTRACT as C, SANDBOX_IDENTITY_QUERY, SANDBOX_ORDER_RECONCILE_QUERY, SANDBOX_ORDER_CREATE_MUTATION } from '../src/sandbox-shopify-orders.js';
 import { Models } from '../src/models.js';
 import { SANDBOX_ORIGIN } from '../src/sandbox-whop.js';
 
@@ -28,7 +28,7 @@ const money = amount => ({ shopMoney: { amount, currencyCode: 'USD' }, presentme
 function proof() {
   const reference = sandboxCheckoutReference(D.attemptId);
   return { id: 'gid://shopify/Order/123456', test: true, currencyCode: 'USD', presentmentCurrencyCode: 'USD', sourceIdentifier: reference,
-    tags: ['mulch-whop-sandbox', reference], displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED', requiresShipping: false,
+    tags: ['mulch-whop-sandbox', sandboxCheckoutOrderTag(D.attemptId)], displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED', requiresShipping: false,
     taxesIncluded: false, cancelledAt: null, fulfillments: [], totalPriceSet: money('10.00'), subtotalPriceSet: money('10.00'), totalTaxSet: money('0'),
     currentTotalPriceSet: money('10.00'), currentSubtotalPriceSet: money('10.00'), currentTotalTaxSet: money('0'),
     lineItems: { nodes: [{ title: C.title, quantity: 1, currentQuantity: 1, requiresShipping: false, taxable: false, isGiftCard: false, variant: null, originalUnitPriceSet: money('10.00') }], pageInfo: { hasNextPage: false } },
@@ -89,7 +89,7 @@ test('exact owner-approved diagnostic recovery is durable and single-use in isol
         return { data: { shop: { id: mode === 'identity_mismatch' ? 'gid://shopify/Shop/1' : C.shopId, myshopifyDomain: C.shop, currencyCode: 'USD' }, currentAppInstallation: { accessScopes: [{ handle: 'write_orders' }, { handle: 'read_products' }] } } };
       }
       if (operation === SANDBOX_ORDER_RECONCILE_QUERY) {
-        assert.equal(options.variables.query, `tag:${sandboxCheckoutReference(D.attemptId)} OR source_identifier:${sandboxCheckoutReference(D.attemptId)}`);
+        assert.equal(options.variables.query, `tag:${sandboxCheckoutOrderTag(D.attemptId)} OR tag:${sandboxCheckoutReference(D.attemptId)} OR source_identifier:${sandboxCheckoutReference(D.attemptId)}`);
         if (mode === 'lookup_error') return { errors: [{ message: PRIVATE, path: ['orders'], extensions: { code: 'ACCESS_DENIED' } }] };
         return { data: { orders: { nodes: mode === 'existing' ? [proof()] : mode === 'duplicate' ? [proof(), proof()] : [], pageInfo: { hasNextPage: mode === 'more_matches' } } } };
       }
@@ -99,6 +99,7 @@ test('exact owner-approved diagnostic recovery is durable and single-use in isol
       assert.equal(options.retries, 0);
       assert.equal(options.variables.order.test, true);
       assert.equal(options.variables.order.sourceIdentifier, sandboxCheckoutReference(D.attemptId));
+      assert.deepEqual(options.variables.order.tags, ['mulch-whop-sandbox', sandboxCheckoutOrderTag(D.attemptId)]);
       assert.equal(options.variables.order.transactions[0].test, true);
       assert.equal(options.variables.order.transactions[0].gateway, C.gateway);
       assert.equal(options.variables.order.lineItems[0].requiresShipping, false);

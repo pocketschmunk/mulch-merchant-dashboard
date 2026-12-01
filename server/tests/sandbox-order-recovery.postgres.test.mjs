@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createSandboxCustomerCheckout, customerAttemptView, APPROVED_ORDER_RECOVERY as A } from '../src/sandbox-customer-checkout.js';
-import { createSandboxShopifyOrders, sandboxCheckoutReference, SANDBOX_ORDER_CONTRACT as C, SANDBOX_IDENTITY_QUERY, SANDBOX_ORDER_RECONCILE_QUERY, SANDBOX_ORDER_CREATE_MUTATION } from '../src/sandbox-shopify-orders.js';
+import { createSandboxShopifyOrders, sandboxCheckoutReference, sandboxCheckoutOrderTag, SANDBOX_ORDER_CONTRACT as C, SANDBOX_IDENTITY_QUERY, SANDBOX_ORDER_RECONCILE_QUERY, SANDBOX_ORDER_CREATE_MUTATION } from '../src/sandbox-shopify-orders.js';
 import { Models } from '../src/models.js';
 import { SANDBOX_ORIGIN } from '../src/sandbox-whop.js';
 
@@ -17,7 +17,7 @@ const money = amount => ({ shopMoney: { amount, currencyCode: 'USD' }, presentme
 function proof() {
   const reference = sandboxCheckoutReference(A.attemptId);
   return { id: 'gid://shopify/Order/123456', test: true, currencyCode: 'USD', presentmentCurrencyCode: 'USD', sourceIdentifier: reference,
-    tags: ['mulch-whop-sandbox', reference], displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED', requiresShipping: false,
+    tags: ['mulch-whop-sandbox', sandboxCheckoutOrderTag(A.attemptId)], displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED', requiresShipping: false,
     taxesIncluded: false, cancelledAt: null, fulfillments: [], totalPriceSet: money('10.00'), subtotalPriceSet: money('10.00'), totalTaxSet: money('0'),
     currentTotalPriceSet: money('10.00'), currentSubtotalPriceSet: money('10.00'), currentTotalTaxSet: money('0'),
     lineItems: { nodes: [{ title: C.title, quantity: 1, currentQuantity: 1, requiresShipping: false, taxable: false, isGiftCard: false, variant: null, originalUnitPriceSet: money('10.00') }], pageInfo: { hasNextPage: false } },
@@ -55,6 +55,8 @@ test('exact owner-approved recovery is durable and single-use in isolated Postgr
       nativeMutations++;
       assert.equal(options.retries, 0);
       assert.equal(options.variables.order.test, true);
+      assert.equal(options.variables.order.sourceIdentifier, sandboxCheckoutReference(A.attemptId));
+      assert.deepEqual(options.variables.order.tags, ['mulch-whop-sandbox', sandboxCheckoutOrderTag(A.attemptId)]);
       assert.equal(options.variables.order.transactions[0].test, true);
       assert.equal(options.variables.order.transactions[0].gateway, C.gateway);
       assert.equal(options.variables.order.lineItems[0].requiresShipping, false);

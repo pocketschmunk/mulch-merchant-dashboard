@@ -49,6 +49,10 @@ export function sandboxCheckoutReference(checkoutId) {
   const digest = createHash('sha256').update(`mulch:sandbox-shopify-order:v1:${CONTRACT.shopId}:${validRef(checkoutId)}`).digest('hex');
   return `mulch-sandbox-checkout-${digest}`;
 }
+// Order tags have a smaller length limit than the third-party reference field.
+// Keep the full digest as sourceIdentifier; the short tag is not a unique key.
+function referenceTag(reference) { return `mulch-sbx-${reference.split('-').at(-1).slice(0, 24)}`; }
+export function sandboxCheckoutOrderTag(checkoutId) { return referenceTag(sandboxCheckoutReference(checkoutId)); }
 function input(value) {
   const required = ['shop', 'shopId', 'token', 'checkoutId', 'deadline'];
   const allowed = [...required, 'paymentId'];
@@ -73,7 +77,7 @@ function variables(reference) {
     order: {
       test: true, currency: CONTRACT.currencyCode, presentmentCurrency: CONTRACT.currencyCode,
       financialStatus: 'PAID', taxesIncluded: false,
-      sourceIdentifier: reference, tags: [MARKER_TAG, reference],
+      sourceIdentifier: reference, tags: [MARKER_TAG, referenceTag(reference)],
       lineItems: [{ title: CONTRACT.title, quantity: CONTRACT.quantity, priceSet: moneyBag(CONTRACT.amount), requiresShipping: false, taxable: false, giftCard: false }],
       transactions: [{ test: true, kind: 'SALE', status: 'SUCCESS', gateway: CONTRACT.gateway, amountSet: moneyBag(CONTRACT.amount) }],
     },
@@ -231,7 +235,7 @@ export function createSandboxShopifyOrders({ transportFactory = defaultTransport
   async function lookup(context) {
     // OR catches either marker surviving an edit; do not filter test/status/money
     // since doing so could hide a conflicting real or changed order.
-    const query = `tag:${context.reference} OR source_identifier:${context.reference}`;
+    const query = `tag:${referenceTag(context.reference)} OR tag:${context.reference} OR source_identifier:${context.reference}`;
     const data = requireData(await request(context, SANDBOX_ORDER_RECONCILE_QUERY, { query }), 'lookup');
     const connection = data.orders;
     if (!plain(connection) || !Array.isArray(connection.nodes) || connection.nodes.length > 2 || typeof connection.pageInfo?.hasNextPage !== 'boolean') fail('sandbox_shopify_unavailable', { stage: 'lookup', reason: 'invalid_response' });
@@ -287,7 +291,7 @@ function exactMoney(set, amount) {
 function normalize(node, reference) {
   if (!plain(node) || typeof node.id !== 'string' || !/^gid:\/\/shopify\/Order\/[1-9][0-9]{0,31}$/.test(node.id)
     || node.test !== true || node.currencyCode !== CONTRACT.currencyCode || node.presentmentCurrencyCode !== CONTRACT.currencyCode
-    || node.sourceIdentifier !== reference || !Array.isArray(node.tags) || !node.tags.includes(reference) || !node.tags.includes(MARKER_TAG)
+    || node.sourceIdentifier !== reference || !Array.isArray(node.tags) || (!node.tags.includes(referenceTag(reference)) && !node.tags.includes(reference)) || !node.tags.includes(MARKER_TAG)
     || node.displayFinancialStatus !== 'PAID' || node.displayFulfillmentStatus !== 'UNFULFILLED' || node.requiresShipping !== false
     || node.taxesIncluded !== false || node.cancelledAt !== null || !Array.isArray(node.fulfillments) || node.fulfillments.length !== 0) throw new Error('Order mismatch');
   const line = node.lineItems?.nodes?.[0];

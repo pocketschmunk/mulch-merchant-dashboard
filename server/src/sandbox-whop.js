@@ -5,6 +5,9 @@ export const SANDBOX_WHOP_BASE = 'https://sandbox-api.whop.com/api/v1';
 export const SANDBOX_WHOP_VERSION = '2026-11-25';
 export const SANDBOX_FLOW = 'mulch-sandbox-customer-v1';
 export const SANDBOX_ORIGIN = 'https://mulch-merchant-dashboard-sandbox.onrender.com';
+// Existing creating rows retain this human-readable request-version marker
+// until a checkout is confirmed. This needs no schema or credential change.
+export const SANDBOX_TITLE_V2_CREATING = 'Creating sandbox checkout (title limit fix).';
 const PRODUCTION_ACCOUNT = 'biz_9mMz04b8KEJcd7';
 const PRODUCTION_PLANS = new Set(['plan_GcWXKubnKvKib', 'plan_HchAp18dt8rm5']);
 export function sandboxPurchaseUrl(value) {
@@ -89,18 +92,20 @@ export function createSandboxWhop(config, fetcher = fetch) {
         reason = reason.replace(/https?:\/\/\S+/gi, '[URL omitted]').replace(/[^\s@]+@[^\s@]+/g, '[email omitted]')
           .replace(/[A-Za-z0-9_+\/=\-]{32,}/g, '[redacted]').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
         const hint = [401, 403].includes(res.status) ? ' Check sandbox authentication/permissions.' : '';
-        fail('sandbox_provider_rejected', `Whop rejected the sandbox request (HTTP ${res.status})${reason ? `: ${reason}` : '.'}${hint} The existing attempt is preserved; no live fallback was used.`, res.status === 429 || res.status >= 500 ? 503 : 502);
+        const titleRejected = res.status === 400 && reason === 'Failed to create dynamic plan: Validation failed: Title is too long (maximum is 30 characters)';
+        fail(titleRejected ? 'sandbox_checkout_title_rejected' : 'sandbox_provider_rejected', `Whop rejected the sandbox request (HTTP ${res.status})${reason ? `: ${reason}` : '.'}${hint} The existing attempt is preserved; no live fallback was used.`, res.status === 429 || res.status >= 500 ? 503 : 502);
       }
       return JSON.parse(text);
     } catch (error) { if (error instanceof AppError) throw error; fail('sandbox_provider_unavailable', 'Whop sandbox is unavailable. Retry the same checkout request; no live fallback was used.', 503); }
   }
-  async function create(attempt) {
+  async function create(attempt, revision = 2) {
+    if (![1, 2].includes(revision)) throw new TypeError('Unexpected sandbox checkout request revision.');
     return validateSandboxCheckout(await request('POST', '/checkout_configurations', {
       account_id: attempt.account_id, mode: 'payment',
-      variant: { account_id: attempt.account_id, title: 'Mulch customer checkout sandbox test', description: 'Fake payment only. No real goods, charge or fulfillment. Not a Mulch subscription.', billing_type: 'one_time', initial_price: 10, currency: 'usd', visibility: 'hidden', release_method: 'buy_now', force_create_new_plan: true, stock: 1, unlimited_stock: false },
+      variant: { account_id: attempt.account_id, title: revision === 1 ? 'Mulch customer checkout sandbox test' : 'Mulch sandbox purchase', description: 'Fake payment only. No real goods, charge or fulfillment. Not a Mulch subscription.', billing_type: 'one_time', initial_price: 10, currency: 'usd', visibility: 'hidden', release_method: 'buy_now', force_create_new_plan: true, stock: 1, unlimited_stock: false },
       payment_method_configuration: { enabled: ['card'], disabled: ['shop_pay'], include_platform_defaults: false },
       metadata: checkoutMetadata(attempt), redirect_url: `${SANDBOX_ORIGIN}/dashboard/settings/shopify`,
-    }, `mulch-sandbox-checkout:${attempt.id}`), attempt);
+    }, `mulch-sandbox-checkout:${attempt.id}${revision === 2 ? ':title-v2' : ''}`), attempt);
   }
   async function payment(attempt, deadline) { return verifySandboxPayment(await request('GET', `/payments/${attempt.payment_id}`, null, null, deadline), attempt); }
   return Object.freeze({ create, payment });

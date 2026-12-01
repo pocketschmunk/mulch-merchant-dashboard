@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { AppError, fail, uuid } from './security.js';
-import { sandboxCustomerEnabled, sandboxWhopConfiguration, createSandboxWhop, matchingMetadata, SANDBOX_FLOW, SANDBOX_WHOP_VERSION } from './sandbox-whop.js';
+import { sandboxCustomerEnabled, sandboxWhopConfiguration, createSandboxWhop, matchingMetadata, SANDBOX_FLOW, SANDBOX_WHOP_VERSION, SANDBOX_TITLE_V2_CREATING } from './sandbox-whop.js';
 import { createSandboxShopifyOrders } from './sandbox-shopify-orders.js';
 
 const OWNER_EMAIL = 'main@mulchcheckout.com';
@@ -85,10 +85,21 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
         if (count >= 20) fail('sandbox_attempt_limit', 'The temporary sandbox is limited to 20 checkout attempts.', 409);
         const current = await shopify.status(row);
         if (!current.connected || !current.scopes.includes('write_orders')) fail('sandbox_write_scope_required', 'Approve write_orders on the test store and reconnect Shopify before creating a checkout.', 409);
-        attempt = (await client.query('INSERT INTO mulch_sandbox_customer_checkouts(id,store_id,owner_id,request_id,account_id) VALUES($1,$2,$3,$4,$5) RETURNING *', [randomUUID(),row.id,row.owner_id,requestId,config.accountId])).rows[0];
+        attempt = (await client.query('INSERT INTO mulch_sandbox_customer_checkouts(id,store_id,owner_id,request_id,account_id,safe_message) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [randomUUID(),row.id,row.owner_id,requestId,config.accountId,SANDBOX_TITLE_V2_CREATING])).rows[0];
       }
       if (attempt.state !== 'creating') return customerAttemptView(attempt);
-      const checkout = await whop.create(attempt);
+      const revision = attempt.safe_message === SANDBOX_TITLE_V2_CREATING ? 2 : 1;
+      let checkout;
+      try { checkout = await whop.create(attempt, revision); }
+      catch (error) {
+        // A successful or uncertain legacy request is never re-keyed. Whop
+        // caches 4xx responses, so only this definitive validation refusal
+        // permits a corrected request, durably marked BEFORE its provider I/O.
+        if (revision !== 1 || !(error instanceof AppError) || error.code !== 'sandbox_checkout_title_rejected') throw error;
+        attempt = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET safe_message=$2,updated_at=clock_timestamp() WHERE id=$1 AND state='creating' AND payment_id IS NULL AND checkout_configuration_id IS NULL RETURNING *", [attempt.id,SANDBOX_TITLE_V2_CREATING])).rows[0];
+        if (!attempt) fail('sandbox_checkout_busy', 'This attempt changed during recovery. Refresh its status.', 409);
+        checkout = await whop.create(attempt, 2);
+      }
       const saved = (await client.query("UPDATE mulch_sandbox_customer_checkouts SET state='checkout_ready',checkout_configuration_id=$2,variant_id=$3,purchase_url=$4,safe_message=$5,updated_at=clock_timestamp() WHERE id=$1 RETURNING *", [attempt.id,checkout.id,checkout.variantId,checkout.purchaseUrl,messages.waiting])).rows[0];
       return customerAttemptView(saved);
     });

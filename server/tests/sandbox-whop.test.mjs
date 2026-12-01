@@ -38,6 +38,8 @@ test('Whop adapter pins sandbox base/version and stable idempotency; no payment 
  assert.equal(calls[0].options.headers['Idempotency-Key'],calls[1].options.headers['Idempotency-Key']);
  const body=JSON.parse(calls[0].options.body);
  assert.equal(body.variant.initial_price,10);assert.equal(body.variant.billing_type,'one_time');
+ assert.equal(body.variant.title,'Mulch sandbox purchase');assert.ok(body.variant.title.length<=30);
+ assert.equal(calls[0].options.headers['Idempotency-Key'],`mulch-sandbox-checkout:${attempt.id}:title-v2`);
  assert.deepEqual(body.payment_method_configuration,{enabled:['card'],disabled:['shop_pay'],include_platform_defaults:false});
 });
 
@@ -66,4 +68,21 @@ test('permission hints are limited to native401/403 and arbitrary error bodies a
    assert.equal(error.message.includes('not JSON'),false);return true;
   });
  }
+});
+
+test('legacy title refusal is classified exactly, and corrected payload has a distinct stable key',async()=>{
+ const calls=[];const reason='Failed to create dynamic plan: Validation failed: Title is too long (maximum is 30 characters)';
+ const whop=createSandboxWhop({configured:true,apiKey:'fixture-only-key'},async(url,options)=>{
+  calls.push(options);return new Response(JSON.stringify({error:{type:'bad_request',message:reason}}),{status:400});
+ });
+ await assert.rejects(whop.create(attempt,1),{code:'sandbox_checkout_title_rejected'});
+ await assert.rejects(whop.create(attempt,2),{code:'sandbox_checkout_title_rejected'});
+ await assert.rejects(whop.create(attempt,2),{code:'sandbox_checkout_title_rejected'});
+ assert.equal(JSON.parse(calls[0].body).variant.title,'Mulch customer checkout sandbox test');
+ assert.equal(calls[0].headers['Idempotency-Key'],`mulch-sandbox-checkout:${attempt.id}`);
+ assert.equal(JSON.parse(calls[1].body).variant.title,'Mulch sandbox purchase');
+ assert.notEqual(calls[0].headers['Idempotency-Key'],calls[1].headers['Idempotency-Key']);
+ assert.equal(calls[1].headers['Idempotency-Key'],calls[2].headers['Idempotency-Key']);assert.equal(calls[1].body,calls[2].body);
+ const denied=createSandboxWhop({configured:true,apiKey:'fixture-only-key'},async()=>new Response(JSON.stringify({error:{message:reason}}),{status:403}));
+ await assert.rejects(denied.create(attempt,1),{code:'sandbox_provider_rejected'});
 });

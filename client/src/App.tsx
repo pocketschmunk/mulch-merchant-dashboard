@@ -12,6 +12,7 @@ import { PurchasePage, StoreCreator } from './pages/Purchase';
 import { DashboardPage } from './pages/Dashboard';
 import { SandboxCartCustomer } from './pages/SandboxCartCheckout';
 import { sandboxBilling } from './lib/billing-links';
+import { currentStoreBootstrap } from './lib/store-refresh';
 export function App() {
   const path = usePath();
   return sandboxBilling && /^\/checkout\/sandbox\/[0-9a-f-]{36}$/.test(path) ? <SandboxCartCustomer /> : <MerchantApp />;
@@ -20,6 +21,7 @@ function MerchantApp() {
   const path = usePath(); const generation = useRef(0); const pollPending = useRef(false);
   const [session, setSession] = useState<Session | null>(null); const [access, setAccess] = useState<Access | null>(null);
   const [config, setConfig] = useState<PublicConfig | null>(null); const [stores, setStores] = useState<Store[]>([]); const [storeId, setStoreId] = useState('');
+  const selectedStore = useRef(storeId); selectedStore.current = storeId;
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null); const [initialized, setInitialized] = useState(false);
   const [busy, setBusy] = useState(false); const [reconciling, setReconciling] = useState(false); const [error, setError] = useState(''); const [bootstrapError, setBootstrapError] = useState('');
   const [dark, setDark] = useState(() => { try { return localStorage.getItem('mulch-appearance') === 'dark'; } catch { return false; } });
@@ -103,10 +105,9 @@ function MerchantApp() {
   const loadBootstrap = useCallback(async () => {
     if (!storeId) return;
     const version = generation.current;
-    const result = await api<Bootstrap>(storePath(storeId, 'bootstrap'));
-    if (version !== generation.current) return;
-    if (!validStoreAccess(result.store, access) || result.store.id !== storeId) throw new Error('The server did not return a store with current bound paid entitlement.');
-    setBootstrap(result);
+    const result = await currentStoreBootstrap(api, storeId, access,
+      () => version === generation.current && selectedStore.current === storeId);
+    if (result) setBootstrap(result);
   }, [api, storeId, access]);
   useEffect(() => {
     if (gate !== 'dashboard' || !storeId) { setBootstrap(null); return; }
@@ -131,7 +132,20 @@ function MerchantApp() {
     if (version !== generation.current) return;
     setAccess(result.access); setStores(result.stores); setStoreId(result.stores.some(item => item.id === store.id) ? store.id : ''); navigate('/dashboard', true);
   }
-  function onStore(id: string) { if (stores.some(store => store.id === id && validStoreAccess(store, access))) { setBootstrap(null); setBootstrapError(''); setStoreId(id); } }
+  function onStore(id: string) {
+    if (id !== storeId && stores.some(store => store.id === id && validStoreAccess(store, access))) {
+      generation.current++; selectedStore.current = id;
+      setBootstrap(null); setBootstrapError(''); setStoreId(id);
+    }
+  }
+  async function onCorrected(corrected: Store) {
+    const version = generation.current;
+    const current = await api<{ stores: Store[] }>('/api/stores');
+    if (version !== generation.current) return;
+    if (!current.stores.some(item => item.id === corrected.id && item.shopDomain === corrected.shopDomain && validStoreAccess(item, access))) throw new Error('Reload current paid store data before continuing.');
+    setStores(current.stores);
+    if (selectedStore.current === corrected.id) await loadBootstrap();
+  }
   if (!initialized) return <div className="boot-screen"><Brand /><Loading text="Checking session and paid membership…" /></div>;
   if (authPaths.includes(path as typeof authPaths[number])) return <><AuthPage key={path} path={path} api={api} configured={config?.authConfigured ?? null} onLogin={next => applySession(next)} />{error && <div className="global-error"><Notice error>{error}</Notice></div>}</>;
   if (gate === 'login') return <div className="boot-screen"><Loading text="Returning to sign in…" /></div>;
@@ -141,5 +155,5 @@ function MerchantApp() {
   const route = resolveRoute(path), store = stores.find(item => item.id === storeId);
   if (!route) return <div className="boot-screen"><Brand /><Notice error>This page does not exist. No public dashboard or bypass route is available.</Notice><button className="button" onClick={() => navigate('/dashboard')}>Return to paid workspace</button></div>;
   if (!store) return <div className="boot-screen"><Notice error>Select a store with current paid membership proof.</Notice><button className="button" onClick={() => onStore(stores[0].id)}>Select available paid store</button></div>;
-  return <Shell route={route} stores={stores} store={store} session={session} onStore={onStore} logout={logout} refreshAccess={refreshAccess} dark={dark} toggleTheme={() => setDark(!dark)}>{error && <Notice error>{error}</Notice>}{bootstrapError ? <Notice error>{bootstrapError}<button className="button small" onClick={async () => { setBootstrapError(''); try { await loadBootstrap(); } catch (err) { setBootstrapError(describeError(err)); } }}>Retry server data</button></Notice> : bootstrap?.store.id === storeId ? <DashboardPage key={`${storeId}:${route.path}`} route={route} bootstrap={bootstrap} access={access} stores={stores} csrf={session.csrfToken} api={api} onChanged={loadBootstrap} onCreated={onCreated} onStore={onStore} refreshAccess={refreshAccess} /> : <Loading text="Loading this paid store’s server data…" />}</Shell>;
+  return <Shell route={route} stores={stores} store={store} session={session} onStore={onStore} logout={logout} refreshAccess={refreshAccess} dark={dark} toggleTheme={() => setDark(!dark)}>{error && <Notice error>{error}</Notice>}{bootstrapError ? <Notice error>{bootstrapError}<button className="button small" onClick={async () => { setBootstrapError(''); try { await loadBootstrap(); } catch (err) { setBootstrapError(describeError(err)); } }}>Retry server data</button></Notice> : bootstrap?.store.id === storeId ? <DashboardPage key={`${storeId}:${route.path}`} route={route} bootstrap={bootstrap} access={access} stores={stores} csrf={session.csrfToken} api={api} onChanged={loadBootstrap} onCreated={onCreated} onCorrected={onCorrected} onStore={onStore} refreshAccess={refreshAccess} /> : <Loading text="Loading this paid store’s server data…" />}</Shell>;
 }

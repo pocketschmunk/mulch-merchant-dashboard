@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { domain, country, text, uuid, object, integer, fail } from './security.js';
 import { KINDS, PREMIUM_KINDS, kind, premium, requiresPremium, validateConfig } from './validation.js';
 import { FeeAdapter, POLICY_VERSION, PLANS } from './fees.js';
+import { storeOnboardingState } from './store-onboarding.js';
 
 const ACTIVE = `e.active=true AND e.status='active' AND e.verification_expires_at>clock_timestamp() AND e.paid_until>clock_timestamp()`;
 const STORE_SQL = `SELECT s.*, e.id AS entitlement_id, e.plan, e.verification_expires_at, e.paid_until,
@@ -75,6 +76,33 @@ export class Models {
       return storeId;
     });
     return this.publicStore(await this.storeRow(user.id, id));
+  }
+  async onboarding(row) {
+    return storeOnboardingState(this.pool, await this.storeRow(row.owner_id, row.id));
+  }
+  async correctStoreDomain(user, storeId, input) {
+    object(input, ['expectedShopDomain', 'shopDomain', 'confirmed'], ['expectedShopDomain', 'shopDomain', 'confirmed']);
+    const expected = domain(input.expectedShopDomain); const next = domain(input.shopDomain);
+    if (input.confirmed !== true || expected === next) fail('invalid_input', 'Explicitly confirm a different corrected myshopify.com domain.');
+    try {
+      await this.transaction(async client => {
+        // Same row locks as Shopify authorization, resource saves and consent.
+        // Whichever operation acquires them first determines the current binding;
+        // an authorization using a stale domain then fails its existing check.
+        const row = await this.storeRow(user.id, storeId, client, true);
+        if (row.shop_domain !== expected) fail('store_domain_changed', 'The store domain changed. Reload before correcting it.', 409);
+        const state = await storeOnboardingState(client, row);
+        if (!state.canCorrectDomain) fail('store_domain_locked', state.message, state.reason === 'schema_unavailable' ? 503 : 409);
+        const changed = await client.query(`UPDATE mulch_app_stores SET shop_domain=$1,updated_at=clock_timestamp() WHERE id=$2
+          AND EXISTS(SELECT 1 FROM mulch_entitlements e WHERE e.store_id=$2 AND e.user_id=$3 AND ${ACTIVE}) RETURNING id`, [next, row.id, user.id]);
+        if (!changed.rows.length) fail('subscription_required', 'Refresh current paid membership verification before correcting the domain.', 402);
+        await this.audit(client, row.id, user.id, 'store.domain_corrected');
+      });
+    } catch (error) {
+      if (error.code === '23505') fail('store_domain_unavailable', 'That domain is unavailable. No store or membership was changed.', 409);
+      throw error;
+    }
+    return this.publicStore(await this.storeRow(user.id, storeId));
   }
   async consent(user, storeId, input) {
     object(input, ['policyVersion', 'accepted'], ['policyVersion', 'accepted']);

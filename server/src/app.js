@@ -140,6 +140,11 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'onboarding' && !resourceId && !action) {
+        if (req.method === 'GET' && !part) return send(res, 200, await models.onboarding(row));
+        if (req.method === 'POST' && part === 'correct-domain') return send(res, 200, { store: await models.correctStoreDomain(session.user, storeId, await readBody(req)) });
+        fail('not_found', 'API route not found.', 404);
+      }
       if (section === 'sandbox-cart' && sandboxCart) {
         if (req.method === 'GET' && part === 'status' && !resourceId && !action) return send(res, 200, await sandboxCart.status(row));
         if (req.method === 'GET' && part === 'catalog' && !resourceId && !action) return send(res, 200, await sandboxCart.catalog(row));

@@ -220,7 +220,9 @@ async function fixture(t, { legacy = false } = {}) {
     return f.service.create(row, { quoteId: q.id, requestId: randomUUID() });
   };
   f.payable = async () => {
-    const d = await f.draft(); await f.service.pay(d.id, { token: token(d), requestId: randomUUID() });
+    const d = await f.draft(); assert.equal(d.paymentPreparationStarted, false);
+    const prepared = await f.service.pay(d.id, { token: token(d), requestId: randomUUID() });
+    assert.equal(prepared.paymentPreparationStarted, true);
     return { draft: d, attempt: await f.attempt(d.id) };
   };
   f.event = async (a, changes = {}) => ({ id: randomUUID(), hash: hash(`synthetic-signed:${a.id}`), checkoutId: a.id,
@@ -461,10 +463,17 @@ test('isolated synthetic merchant-cart checkout contract', { skip: !enabled }, a
   await t.test('fresh consent and historical child binding are rechecked before publishing any pay marker', async t => {
     const f = await fixture(t), d = await f.draft();
     await f.pool.query('DELETE FROM mulch_app_consents WHERE store_id=$1', [f.row.id]);
+    const blockedView = await f.service.view(d.id, token(d));
+    assert.equal(blockedView.paymentPreparationStarted, false);
+    assert.match(blockedView.message, /sandbox_cart_fee_consent_required/);
+    assert.equal(f.posts.length, 0); assert.equal(f.writes, 0);
     await assert.rejects(f.service.pay(d.id, { token: token(d), requestId: randomUUID() }), { code: 'sandbox_cart_fee_consent_required' });
     let a = await f.attempt(d.id); assert.equal(a.pay_started_at, null); assert.equal(await f.fees.get(a), null);
     assert.equal((await f.summary()).pendingCheckoutId, null); assert.equal(f.posts.length, 0);
     await f.pool.query('INSERT INTO mulch_app_consents(id,store_id,user_id,policy_version) VALUES($1,$2,$3,$4)', [randomUUID(), f.row.id, f.row.owner_id, POLICY_VERSION]);
+    const restoredView = await f.service.view(d.id, token(d));
+    assert.equal(restoredView.paymentPreparationStarted, false);
+    assert.doesNotMatch(restoredView.message, /sandbox_cart_fee_consent_required/);
     f.evidenceReady = false;
     await assert.rejects(f.service.pay(d.id, { token: token(d), requestId: randomUUID() }), { code: 'sandbox_merchant_test_not_ready' });
     a = await f.attempt(d.id); assert.equal(a.pay_started_at, null); assert.equal(await f.fees.get(a), null);

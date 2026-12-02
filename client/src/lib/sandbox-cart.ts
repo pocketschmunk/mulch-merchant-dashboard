@@ -44,6 +44,7 @@ export interface SandboxCartQuote {
 export interface SandboxCartView {
   id: string; state: string; quote: SandboxCartQuote | null; cart?: SandboxCartQuoteInput; purchaseUrl?: string;
   order?: { id: string; test: boolean; total: string; currencyCode: string }; message?: string;
+  paymentId?: string; paymentPreparationStarted?: boolean;
 }
 export interface SandboxCartCreated extends SandboxCartView { customerUrl: string; quote: SandboxCartQuote }
 
@@ -117,6 +118,10 @@ export function sandboxCartCanPay(view: SandboxCartView | null, now = Date.now()
   return !!view && !view.order && sandboxCartQuoteUsable(view.quote, now)
     && ['draft', 'quoted', 'quote_ready', 'cart_ready', 'created', 'checkout_ready'].includes(view.state);
 }
+export function sandboxCartPaymentNotStarted(view: SandboxCartView | null): boolean {
+  return !!view && view.state === 'draft' && view.paymentPreparationStarted === false
+    && view.purchaseUrl === undefined && view.paymentId === undefined && view.order === undefined;
+}
 export function isSandboxCartInput(value: unknown): value is SandboxCartQuoteInput {
   if (!value || typeof value !== 'object') return false;
   const cart = value as SandboxCartQuoteInput;
@@ -136,6 +141,8 @@ export function isSandboxCartView(value: unknown, expectedId: string): value is 
   return view.id === expectedId && isSandboxCartId(view.id) && typeof view.state === 'string' && !!view.state
     && ((view.state === 'draft' && view.quote === null && isSandboxCartInput(view.cart)) || isSandboxCartQuote(view.quote))
     && (view.cart === undefined || isSandboxCartInput(view.cart))
+    && (view.paymentPreparationStarted === undefined || typeof view.paymentPreparationStarted === 'boolean')
+    && (view.paymentId === undefined || (typeof view.paymentId === 'string' && !!view.paymentId))
     && (view.order === undefined || (!!view.order && typeof view.order.id === 'string'
       && typeof view.order.test === 'boolean' && typeof view.order.total === 'string' && typeof view.order.currencyCode === 'string'));
 }
@@ -218,6 +225,23 @@ export type SandboxCartBuyerRequester = (id: string, action: SandboxCartBuyerAct
 export class SandboxCartPermissionError extends Error {
   constructor() { super('Test-store permission required: write_draft_orders. The owner must authorize the optional draft-quote scope and reconnect the test store. Quoting and payment remain disabled.'); }
 }
+const requestBlockers: Readonly<Record<string, string>> = Object.freeze({
+  sandbox_cart_fee_consent_required: 'The merchant must accept the current Mulch fee policy under Dashboard → Settings → Payments → Mulch per-sale policy. Card verification alone does not provide fee-policy consent.',
+  sandbox_merchant_test_not_ready: 'Fresh active-card evidence for this exact sandbox merchant is required. The merchant must refresh verification; live payments remain disabled.',
+  sandbox_cart_quote_expired: 'The native quote expired before payment preparation. Refresh this existing checkout for server status; a confirmed unstarted draft can be quoted again.',
+  sandbox_cart_fee_quote_expired: 'The native quote expired before the atomic fee/payment reservation. Refresh this existing checkout for server status; do not create a replacement cart.',
+  sandbox_cart_fee_lease_expired: 'The paid membership lease or quote expired before fee reservation committed. Refresh the merchant membership and this existing checkout.',
+  sandbox_cart_fee_pending: 'Another checkout holds this store’s fee slot. The merchant must reconcile that exact attempt; do not create another payment.',
+  sandbox_cart_fee_binding_conflict: 'The frozen merchant, cart or fee binding could not be verified. Stop retries; the merchant must review this existing attempt.',
+  sandbox_cart_fee_quote_invalid: 'The immutable native quote did not pass fee validation. Stop retries; no alternate price or checkout will be used.',
+  sandbox_cart_snapshot_invalid: 'The encrypted immutable cart or quote could not be verified. Stop retries and have the merchant review this existing attempt.',
+  sandbox_cart_provider_unavailable: 'Whop payment preparation is unconfirmed. Keep this existing checkout and request identity; the merchant must review its status before another retry.',
+  sandbox_cart_busy: 'This exact checkout is already being processed. Wait, then refresh its status; do not create another cart.',
+  subscription_required: 'The merchant’s current paid membership could not be verified. The merchant must refresh membership verification; do not buy another subscription here.',
+  sandbox_merchant_cart_unconfigured: 'The separate merchant-child sandbox checkout configuration is incomplete. No root-account or live-payment fallback is allowed.',
+  sandbox_cart_fees_unconfigured: 'The isolated fee ledger is unavailable. Stop retries while the merchant reviews server configuration.',
+  service_unavailable: 'The server encountered an unavailable operation. Stop retries; no payment or order success is confirmed.',
+});
 export async function requestSandboxCartBuyer(id: string, action: SandboxCartBuyerAction, token: string, requestId?: string, cart?: SandboxCartQuoteInput): Promise<SandboxCartView> {
   if (!isSandboxCartId(id) || !isSandboxCartToken(token) || !['view', 'pay', 'quote', 'reconcile'].includes(action)
     || (action === 'pay' && !isSandboxCartId(requestId)) || (action === 'quote' && !isSandboxCartInput(cart))) {
@@ -236,9 +260,13 @@ export async function requestSandboxCartBuyer(id: string, action: SandboxCartBuy
   if (!response.ok && data && typeof data === 'object' && (data as { error?: unknown }).error === 'sandbox_cart_scope_required') {
     throw new SandboxCartPermissionError();
   }
-  if (!response.ok) throw new Error(response.status === 401 || response.status === 403
-    ? 'This private checkout link is unavailable or no longer authorized. Reopen your original private link; no sign-in is required.'
-    : 'The server could not confirm this checkout request. Refresh this existing checkout before trying again.');
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) throw new Error('This private checkout link is unavailable or no longer authorized. Reopen your original private link; no sign-in is required.');
+    const code = data && typeof data === 'object' ? (data as { error?: unknown }).error : undefined;
+    // Never display arbitrary message/details, provider text, stack traces or unknown error codes.
+    if (typeof code === 'string' && Object.hasOwn(requestBlockers, code)) throw new Error(`${requestBlockers[code]} [HTTP ${response.status}; ${code}]`);
+    throw new Error(`The server could not confirm this checkout request. Stop retries and keep this existing checkout. [HTTP ${response.status}]`);
+  }
   if (!isSandboxCartView(data, id)) throw new Error('The server did not return a valid status for your checkout. No payment or order outcome is confirmed.');
   return data;
 }

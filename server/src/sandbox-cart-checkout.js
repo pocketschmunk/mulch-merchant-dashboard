@@ -235,10 +235,21 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
   async function viewOf(a, client = pool) {
     const loaded = await loadQuote(a, client);
     const cart = a.state === 'draft' && a.cart_input_ciphertext ? validateSandboxCart(open(a.cart_input_ciphertext, a.store_id, a.id, 'cart')) : null;
+    const paymentPreparationStarted = a.state !== 'draft' || a.pay_started_at != null || a.pay_request_id != null
+      || a.checkout_configuration_id != null || a.purchase_url != null || a.payment_id != null
+      || a.order_write_started_at != null || a.order_id != null;
+    let message = a.safe_message;
+    if (a.payment_flow === 'merchant-v1' && !paymentPreparationStarted) {
+      // Existing callers already enforce paid ownership/capability. This is a read,
+      // not policy acceptance, fee reservation, native verification or payment I/O.
+      const current = await models.storeRow(a.owner_id, a.store_id, client);
+      if (current.consent !== true) message = 'The merchant must accept the current Mulch fee policy under Dashboard → Settings → Payments → Mulch per-sale policy before payment preparation. Card verification alone does not provide fee-policy consent. [sandbox_cart_fee_consent_required]';
+    }
     return { id: a.id, state: a.state, expiresAt: new Date(a.buyer_expires_at).toISOString(), quote: loaded ? safeQuote(loaded.quote, loaded.record) : null,
+      paymentPreparationStarted,
       ...(cart ? { cart } : {}), ...(a.purchase_url ? { purchaseUrl: a.purchase_url } : {}),
       ...(a.payment_id ? { paymentId: a.payment_id } : {}), ...(a.state === 'order_created' && a.order_id && a.order_data?.id === a.order_id ? { order: a.order_data } : {}),
-      ...(a.safe_message ? { message: a.safe_message } : {}) };
+      ...(message ? { message } : {}) };
   }
   async function status(row) {
     if (!configured) return { enabled, configured: false, quoteReady: false, requiredScope: 'write_draft_orders', attempts: [], message: messages.unconfigured };

@@ -10,7 +10,7 @@ import {
   CART_POLL_LIMIT_MS, CART_VIEW_INTERVAL_MS, captureSandboxCartToken, isSandboxCartQuote, isSandboxCartToken,
   isSandboxCartView, requestSandboxCartBuyer, safeSandboxCartCustomerUrl, safeSandboxCheckoutUrl,
   sandboxCartAmount, sandboxCartCanPay, sandboxCartIdFromPath, sandboxCartQuoteInput,
-  sandboxCartPaymentTarget, sandboxCartQuoteUsable, sandboxCartShouldPoll, sandboxCartTokenKey,
+  sandboxCartPaymentNotStarted, sandboxCartPaymentTarget, sandboxCartQuoteUsable, sandboxCartShouldPoll, sandboxCartTokenKey,
 } from '../src/lib/sandbox-cart';
 import type { SandboxCartCatalog, SandboxCartQuote, SandboxCartQuoteInput, SandboxCartStatus, SandboxCartView } from '../src/lib/sandbox-cart';
 import { SandboxCartBuilder, SandboxCartBuilderPanel, SandboxCartCustomer, SandboxCartCustomerPanel, SandboxCartCustomerQuoteEditor } from '../src/pages/SandboxCartCheckout';
@@ -353,4 +353,57 @@ test('confirmed TEST order hides payment actions, expired-quote and stopped-poll
   const editor = renderToStaticMarkup(<SandboxCartCustomerQuoteEditor view={draft} onQuote={async () => {}} />);
   assert.equal((editor.match(/readOnly=""/g) ?? []).length, 5);
   assert.match(editor, /Use fictional US test destination/);
+});
+
+test('only explicit validated server not-started proof permits same-draft quote recovery', () => {
+  const proven = { ...view, paymentPreparationStarted: false };
+  assert.ok(isSandboxCartView(proven, view.id)); assert.equal(sandboxCartPaymentNotStarted(proven), true);
+  for (const candidate of [null, view, { ...proven, paymentPreparationStarted: true },
+    { ...proven, state: 'creating' }, { ...proven, state: 'order_uncertain' },
+    { ...proven, paymentId: 'pay_fixture' }, { ...proven, purchaseUrl: 'https://sandbox.whop.com/checkout/fixture' },
+    { ...proven, order: { id: 'fixture-order', test: true, total: '28.00', currencyCode: 'USD' } }]) {
+    assert.equal(sandboxCartPaymentNotStarted(candidate), false);
+  }
+  assert.equal(isSandboxCartView({ ...view, paymentPreparationStarted: 'false' }, view.id), false);
+  assert.equal(isSandboxCartView({ ...view, paymentId: null }, view.id), false);
+  assert.equal(isSandboxCartView({ ...proven, id: 'another-cart' }, view.id), false);
+  assert.match(customer({ view: proven }), /Server confirms payment preparation has not started/);
+  assert.doesNotMatch(customer({ view: { ...proven, state: 'creating' } }), /Server confirms payment preparation has not started/);
+});
+
+test('known server blocker codes use fixed actionable text and never raw messages or details', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const [code, status, expected] of [
+      ['sandbox_cart_fee_consent_required', 409, /Mulch per-sale policy/],
+      ['sandbox_merchant_test_not_ready', 409, /refresh verification/],
+      ['sandbox_cart_quote_expired', 409, /quote expired/],
+      ['sandbox_cart_fee_pending', 409, /fee slot/],
+      ['sandbox_cart_fee_binding_conflict', 409, /Stop retries/],
+      ['sandbox_cart_provider_unavailable', 503, /Whop payment preparation is unconfirmed/],
+      ['subscription_required', 402, /current paid membership/],
+      ['service_unavailable', 503, /unavailable operation/],
+    ] as const) {
+      globalThis.fetch = (async () => new Response(JSON.stringify({ error: code, message: token, details: { secret: token } }), { status })) as typeof fetch;
+      await assert.rejects(requestSandboxCartBuyer(view.id, 'pay', token, 'fixture-request'), error => {
+        assert.ok(error instanceof Error); assert.match(error.message, expected);
+        assert.ok(error.message.includes(`[HTTP ${status}; ${code}]`)); assert.equal(error.message.includes(token), false); return true;
+      });
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+test('unknown codes and authorization failures never expose arbitrary response data or suggest blind retries', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const error of [token, '__proto__', 'constructor', 123, null]) {
+      globalThis.fetch = (async () => new Response(JSON.stringify({ error, message: token, details: token }), { status: 502 })) as typeof fetch;
+      await assert.rejects(requestSandboxCartBuyer(view.id, 'pay', token, 'fixture-request'), value => {
+        assert.ok(value instanceof Error); assert.match(value.message, /Stop retries/); assert.match(value.message, /HTTP 502/);
+        assert.equal(value.message.includes(token), false); return true;
+      });
+    }
+    globalThis.fetch = (async () => new Response(JSON.stringify({ error: 'sandbox_cart_fee_consent_required', message: token }), { status: 403 })) as typeof fetch;
+    await assert.rejects(requestSandboxCartBuyer(view.id, 'pay', token, 'fixture-request'), /no sign-in is required/);
+  } finally { globalThis.fetch = original; }
 });

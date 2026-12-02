@@ -9,7 +9,7 @@ import {
   captureSandboxCartToken, isSandboxCartId, isSandboxCartQuote, isSandboxCartView, requestSandboxCartBuyer,
   safeSandboxCartCustomerUrl, safeSandboxCheckoutUrl, sandboxCartAmount, sandboxCartCanPay,
   sandboxCartIdFromPath, sandboxCartQuoteInput, sandboxCartQuoteUsable, sandboxCartReady,
-  sandboxCartPaymentTarget, sandboxCartShouldPoll, sandboxCartUncertain,
+  sandboxCartPaymentNotStarted, sandboxCartPaymentTarget, sandboxCartShouldPoll, sandboxCartUncertain,
 } from '../lib/sandbox-cart';
 import type {
   SandboxCartCatalog, SandboxCartCreated, SandboxCartDestination, SandboxCartLine, SandboxCartQuote,
@@ -276,6 +276,7 @@ export function SandboxCartCustomerPanel({ view, hasToken, error = '', notice = 
       {view ? <>
         <Panel title="Your native test cart">{view.quote && !quoteDirty ? <SandboxCartQuoteSummary quote={view.quote} />
           : <Notice>No priced or payable native quote is available{quoteDirty ? ' after your edits' : ''}. Complete the draft below and explicitly request a native quote.</Notice>}{children}</Panel>
+        {sandboxCartPaymentNotStarted(view) && <Notice>Server confirms payment preparation has not started. This same draft can be quoted again; no replacement cart is needed.</Notice>}
         <Panel title={confirmed ? 'TEST purchase confirmed' : 'Fake payment · Whop sandbox only'} action={<Badge tone={confirmed ? 'blue' : 'warn'}>{view.state}</Badge>}>
           <p>No card details are collected here. This is not a subscription, Mulch membership purchase, Shop Pay or native Shopify checkout. There is no live-payment fallback.</p>
           {view.message && <Notice>{view.message}</Notice>}
@@ -385,7 +386,15 @@ function SandboxCartCustomerController({ id }: { id: string }) {
     setBusy(true); setError('');
     try {
       const next = await requestSandboxCartBuyer(id, 'view', token);
-      if (version === generation.current) { setView(next); if (!automatic) setQuotePermissionMissing(false); }
+      if (version === generation.current) {
+        setView(next);
+        if (!automatic) {
+          setQuotePermissionMissing(false);
+          // Only explicit, validated server proof may unlock an unstarted draft.
+          // Retain payRequestId: status reads never rotate a payment request identity.
+          if (sandboxCartPaymentNotStarted(next)) setPayUnconfirmed(false);
+        }
+      }
     } catch (err) { if (version === generation.current) setError(describeError(err)); }
     finally { if (version === generation.current) { pending.current = false; setBusy(false); } }
   }, [id]);

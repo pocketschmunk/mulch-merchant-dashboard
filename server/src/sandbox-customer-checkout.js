@@ -83,15 +83,22 @@ export async function verifyCustomerWebhook(req, config, now = Date.now(), allow
     const supplied = Buffer.from(value.slice(3), 'base64'); return supplied.length === expected.length && timingSafeEqual(expected, supplied);
   })) invalid();
   let body; try { body = JSON.parse(raw.toString('utf8')); } catch { invalid(); }
-  if (body?.api_version !== 'v1' || body.api_version_date !== SANDBOX_WHOP_VERSION || body.account_id !== config.accountId || body.type !== 'payment.succeeded') invalid();
+  const childOnly = config.childResourceEvents === true && allowedFlows.length === 1
+    && allowedFlows[0] === 'mulch-sandbox-merchant-cart-v1';
+  if (body?.api_version !== 'v1' || body.api_version_date !== SANDBOX_WHOP_VERSION || body.type !== 'payment.succeeded') invalid();
+  if (childOnly ? (!/^biz_[A-Za-z0-9]+$/.test(body.account_id || '')
+    || [config.accountId, 'biz_9mMz04b8KEJcd7'].includes(body.account_id)) : body.account_id !== config.accountId) invalid();
   // Billing subscriptions and unrelated account events are acknowledged but
   // ignored, so this new endpoint cannot write orders for existing tier sales.
   const flow = body.data?.metadata?.mulch_flow;
   if (!allowedFlows.includes(flow)) return { ignored: true };
   const paymentId = body.data?.id; const checkoutId = body.data?.metadata?.mulch_checkout_id;
-  if (!/^pay_[A-Za-z0-9]+$/.test(paymentId || '') || body.data.account_id !== config.accountId) invalid();
+  if (!/^pay_[A-Za-z0-9]+$/.test(paymentId || '') || body.data.account_id !== body.account_id) invalid();
+  if (childOnly && (typeof body.data.checkout_configuration_id !== 'string' || !/^ch_[A-Za-z0-9]+$/.test(body.data.checkout_configuration_id))) invalid();
   uuid(checkoutId);
-  return { id, paymentId, checkoutId, metadata: body.data.metadata, ...(allowedFlows.length > 1 ? { flow } : {}), hash: digest(JSON.stringify([body.type, body.account_id, paymentId, checkoutId, body.data.checkout_configuration_id, body.data.metadata])) };
+  return { id, paymentId, checkoutId, metadata: body.data.metadata, ...(allowedFlows.length > 1 || childOnly ? { flow } : {}),
+    ...(childOnly ? { accountId: body.account_id, checkoutConfigurationId: body.data.checkout_configuration_id } : {}),
+    hash: digest(JSON.stringify([body.type, body.account_id, paymentId, checkoutId, body.data.checkout_configuration_id, body.data.metadata])) };
 }
 export function createSandboxCustomerCheckout({ pool, env, models, shopify, entitlements, whop: suppliedWhop, orders: suppliedOrders } = {}) {
   const enabled = sandboxCustomerEnabled(env); const config = sandboxWhopConfiguration(env);

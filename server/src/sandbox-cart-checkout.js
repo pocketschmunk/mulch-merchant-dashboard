@@ -4,6 +4,7 @@ import { sandboxCustomerEnabled, sandboxWhopConfiguration, sandboxPurchaseUrl } 
 import { shopifyConfiguration } from './shopify-security.js';
 import { createSandboxCartShopify, SANDBOX_CART_TEST_DESTINATION } from './sandbox-cart-shopify.js';
 import { createSandboxCartWhop, matchingCartMetadata } from './sandbox-cart-whop.js';
+import { createSandboxCartFees } from './sandbox-cart-fees.js';
 
 const OWNER = 'main@mulchcheckout.com';
 const SHOP = 'mulch-integration-test.myshopify.com';
@@ -140,14 +141,20 @@ function orderProof(result, quote) {
  * Native quote JSON remains exact; quote id/expiry are outside that snapshot.
  * Public start's exact shop Origin/CORS gate is the parent's responsibility.
  */
-export function createSandboxCartCheckout({ pool, env = {}, models, shopify, entitlements, adapter: suppliedAdapter, whop: suppliedWhop } = {}) {
+export function createSandboxCartCheckout({ pool, env = {}, models, shopify, entitlements, merchantOnboarding, adapter: suppliedAdapter, whop: suppliedWhop } = {}) {
   const enabled = sandboxCustomerEnabled(env);
   const paymentConfig = sandboxWhopConfiguration(env);
   const shopifyConfig = shopifyConfiguration(env);
   const configured = enabled && paymentConfig.configured === true && shopifyConfig.configured === true && Buffer.isBuffer(shopifyConfig.key) && shopifyConfig.key.length === 32;
+  const merchantFlowRequested = env.MULCH_SANDBOX_MERCHANT_CART_ENABLED === 'yes';
+  const merchantFlowEnabled = configured && merchantOnboarding?.configured === true
+    && merchantFlowRequested
+    && /^ws_[A-Za-z0-9_-]{16,256}$/.test(env.MULCH_SANDBOX_MERCHANT_WEBHOOK_SECRET || '')
+    && env.MULCH_SANDBOX_MERCHANT_WEBHOOK_SECRET !== paymentConfig.webhookSecret;
+  const fees = createSandboxCartFees({ pool, models });
   const key = configured ? shopifyConfig.key : null; // Existing key only, in RAM; no new credential or token encryption limit reuse.
   const adapter = suppliedAdapter || createSandboxCartShopify();
-  const whop = suppliedWhop || createSandboxCartWhop(paymentConfig);
+  const whop = suppliedWhop || createSandboxCartWhop({ ...paymentConfig, merchantFeesEnabled: merchantFlowEnabled });
   const inFlight = new Set();
   function ready() { if (!configured) fail('sandbox_cart_unconfigured', messages.unconfigured, 503); }
   function seal(value, storeId, id, purpose) {
@@ -181,8 +188,14 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     return current;
   }
   async function byAttempt(attempt, client = pool) {
-    if (!attempt || attempt.account_id !== paymentConfig.accountId) fail('sandbox_cart_not_found', 'Sandbox cart session not found.', 404);
-    return paid({ id: attempt.store_id, owner_id: attempt.owner_id, shop_domain: SHOP }, client);
+    if (!attempt) fail('sandbox_cart_not_found', 'Sandbox cart session not found.', 404);
+    const row = await paid({ id: attempt.store_id, owner_id: attempt.owner_id, shop_domain: SHOP }, client);
+    if (attempt.payment_flow === 'merchant-v1') {
+      if (!merchantFlowEnabled) fail('sandbox_cart_not_found', 'Sandbox merchant cart session is disabled.', 404);
+      const binding = await merchantOnboarding.binding(row, client);
+      if (binding?.account_id !== attempt.account_id) fail('sandbox_cart_not_found', 'Sandbox merchant cart account binding is invalid.', 404);
+    } else if (attempt.account_id !== paymentConfig.accountId) fail('sandbox_cart_not_found', 'Sandbox cart session not found.', 404);
+    return row;
   }
   async function locked(id, work) {
     ready(); const client = await pool.connect(); let acquired = false;
@@ -198,7 +211,7 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
   }
   async function attempt(id, client = pool) {
     uuid(id); const a = (await client.query('SELECT * FROM mulch_sandbox_cart_checkouts WHERE id=$1', [id])).rows[0];
-    if (!a || a.redacted_at || a.account_id !== paymentConfig.accountId) fail('sandbox_cart_not_found', 'Sandbox cart session not found.', 404);
+    if (!a || a.redacted_at || (a.payment_flow === 'merchant-v1' ? !merchantFlowEnabled : a.account_id !== paymentConfig.accountId)) fail('sandbox_cart_not_found', 'Sandbox cart session not found.', 404);
     return a;
   }
   async function buyer(id, suppliedToken, client = pool) {
@@ -236,7 +249,9 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     const scope = native?.scopes || [];
     const rows = (await pool.query('SELECT * FROM mulch_sandbox_cart_checkouts WHERE store_id=$1 AND owner_id=$2 AND redacted_at IS NULL ORDER BY created_at DESC LIMIT 20', [current.id,current.owner_id])).rows;
     return { enabled, configured, quoteReady: native?.connected === true && native.shopId === SHOP_ID && ['read_products','write_draft_orders','write_orders'].every(s => scope.includes(s)),
-      requiredScope: 'write_draft_orders', attempts: await Promise.all(rows.map(a => viewOf(a))) };
+      requiredScope: 'write_draft_orders', merchantFeeConfigured: merchantFlowEnabled,
+      ...(merchantFlowEnabled ? { sandboxFees: await fees.summary(current) } : {}),
+      attempts: await Promise.all(rows.map(a => viewOf(a))) };
   }
   async function catalog(row) {
     ready(); const current = await paid(row);
@@ -264,9 +279,12 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
   async function newDraft(row, requestId, requestHash, quoteId, cart, client) {
     let a = (await client.query('SELECT * FROM mulch_sandbox_cart_checkouts WHERE store_id=$1 AND request_id=$2', [row.id,requestId])).rows[0];
     if (a) {
-      if (a.request_hash !== requestHash || a.owner_id !== row.owner_id || a.account_id !== paymentConfig.accountId) fail('sandbox_cart_request_conflict', 'The same request identifier cannot be used for a changed initial cart or quote.', 409);
+      if (a.request_hash !== requestHash || a.owner_id !== row.owner_id) fail('sandbox_cart_request_conflict', 'The same request identifier cannot be used for a changed initial cart or quote.', 409);
+      await byAttempt(a, client);
       return a; // Existing retry does not consume quota, even after the initial quote expires.
     }
+    if (merchantFlowRequested && !merchantFlowEnabled) fail('sandbox_merchant_cart_unconfigured',
+      'Merchant-child sandbox checkout requires its separate onboarding and signed child webhook configuration. No root-account fallback is allowed.', 503);
     const count = (await client.query("SELECT count(*)::int AS count FROM mulch_sandbox_cart_checkouts WHERE store_id=$1 AND created_at>clock_timestamp()-interval '1 hour'", [row.id])).rows[0].count;
     if (count >= 30) fail('sandbox_cart_rate_limit', 'At most thirty new sandbox buyer sessions per store per hour are allowed.', 429);
     let record = null;
@@ -276,9 +294,13 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
       await loadQuote({ quote_id: quoteId,quote_hash: record.quote_hash,store_id: row.id,owner_id: row.owner_id }, client, true);
     }
     const id = randomUUID(); const identity = { id,store_id: row.id };
-    a = (await client.query('INSERT INTO mulch_sandbox_cart_checkouts(id,store_id,owner_id,request_id,request_hash,quote_id,quote_hash,cart_input_ciphertext,buyer_token_hash,buyer_expires_at,account_id,safe_message) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *',
-      [id,row.id,row.owner_id,requestId,requestHash,record?.id || null,record?.quote_hash || null,cart ? seal(cart,row.id,id,'cart') : null,
-        digest(token(identity)),new Date(Date.now()+7200000).toISOString(),paymentConfig.accountId,messages.draft])).rows[0];
+    const binding = merchantFlowEnabled ? await merchantOnboarding.paymentTestBinding(row, client) : null;
+    const values = [id,row.id,row.owner_id,requestId,requestHash,record?.id || null,record?.quote_hash || null,cart ? seal(cart,row.id,id,'cart') : null,
+      digest(token(identity)),new Date(Date.now()+7200000).toISOString(),binding ? binding.account_id : paymentConfig.accountId,messages.draft];
+    const query = binding
+      ? "INSERT INTO mulch_sandbox_cart_checkouts(id,store_id,owner_id,request_id,request_hash,quote_id,quote_hash,cart_input_ciphertext,buyer_token_hash,buyer_expires_at,account_id,safe_message,payment_flow) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'merchant-v1') RETURNING *"
+      : 'INSERT INTO mulch_sandbox_cart_checkouts(id,store_id,owner_id,request_id,request_hash,quote_id,quote_hash,cart_input_ciphertext,buyer_token_hash,buyer_expires_at,account_id,safe_message) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *';
+    a = (await client.query(query, values)).rows[0];
     return a;
   }
   async function create(row, input) {
@@ -325,6 +347,13 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
       if (a.state !== 'draft' && a.state !== 'creating') fail('sandbox_cart_pay_blocked', 'This attempt cannot start a new payment checkout.', 409);
       const loaded = await loadQuote(a,client,!a.pay_started_at);
       if (!loaded || loaded.quote.ready !== true || minor(loaded.quote.total) < 50n || minor(loaded.quote.total) > 50000n) fail('sandbox_cart_quote_not_ready', 'A fresh ready native USD quote is required before payment.', 409);
+      let fee = null;
+      if (a.payment_flow === 'merchant-v1') {
+        const row = await byAttempt(a, client);
+        const binding = await merchantOnboarding.paymentTestBinding(row, client);
+        fee = await fees.reserve(a, loaded.quote, binding, { requestId: input.requestId });
+        a = await attempt(id, client); // Fee and initial payment marker were committed together.
+      }
       if (!a.pay_started_at) {
         await byAttempt(a,client);
         a = (await client.query("UPDATE mulch_sandbox_cart_checkouts a SET state='creating',pay_request_id=$2,pay_started_at=clock_timestamp(),safe_message=$3,updated_at=clock_timestamp() WHERE a.id=$1 AND a.state='draft' AND a.pay_started_at IS NULL AND a.redacted_at IS NULL AND EXISTS(SELECT 1 FROM mulch_sandbox_cart_quotes q WHERE q.id=a.quote_id AND q.quote_hash=a.quote_hash AND q.redacted_at IS NULL AND q.expires_at>clock_timestamp()) RETURNING a.*", [id,input.requestId,messages.creating])).rows[0];
@@ -332,7 +361,7 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
       }
       try {
         // Never replace the quote/key/body after creating began, including an expired quote or lost response.
-        const result = await whop.create({ ...a,quote: loaded.quote });
+        const result = await whop.create({ ...a,quote: loaded.quote, ...(fee ? { fee } : {}) });
         if (!plain(result) || !/^ch_[A-Za-z0-9]+$/.test(result.id || '') || !/^plan_[A-Za-z0-9]+$/.test(result.variantId || '')) throw new Error('Unverified checkout');
         const url = new URL(sandboxPurchaseUrl(result.purchaseUrl));
         if (url.search || ![`/checkout/${result.id}`,`/checkout/${result.id}/`].includes(url.pathname)) throw new Error('Unverified checkout URL');
@@ -350,7 +379,15 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     uuid(event.checkoutId);
     const received = await locked(event.checkoutId, async client => {
       const a = await attempt(event.checkoutId,client);
-      if (!a.pay_started_at || !a.checkout_configuration_id || !matchingCartMetadata(event.metadata,a)
+      const fee = a.payment_flow === 'merchant-v1' ? await fees.get(a, client) : null;
+      if (a.payment_flow === 'merchant-v1') {
+        // Signed captured-fund receipts survive a subsequently expired paid lease.
+        // Intake is correlation only; process() repeats the current paid gate.
+        const binding = (await client.query('SELECT account_id,parent_account_id,external_id FROM mulch_sandbox_merchant_accounts WHERE store_id=$1 AND owner_id=$2', [a.store_id,a.owner_id])).rows[0];
+        if (binding?.account_id !== a.account_id || binding.parent_account_id !== paymentConfig.accountId
+          || binding.external_id !== `mulch-store:${a.store_id}`) fail('sandbox_cart_webhook_binding_invalid', 'The signed event does not match the permanent sandbox merchant account.', 401);
+      }
+      if (!a.pay_started_at || !a.checkout_configuration_id || !matchingCartMetadata(event.metadata,{ ...a, ...(fee ? { fee } : {}) })
         || (event.accountId !== undefined && event.accountId !== a.account_id)
         || (event.checkoutConfigurationId !== undefined && event.checkoutConfigurationId !== a.checkout_configuration_id)) fail('sandbox_cart_webhook_binding_invalid', 'The signed event does not match this frozen sandbox payment session.', 401);
       if (a.payment_id && a.payment_id !== event.paymentId) fail('sandbox_cart_payment_conflict', 'A second payment requires manual review. No second TEST order is allowed.', 409);
@@ -385,12 +422,21 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
       if (!signed) return viewOf(a,client); // A DB/client payment identifier without a signed receipt is never authority.
       try {
         const loaded = await loadQuote(a,client); if (!loaded || !loaded.quote.ready || !a.pay_started_at) throw new Error('Missing frozen quote');
-        const payment = await whop.payment({ ...a,quote: loaded.quote },Date.now()+12000);
+        const fee = a.payment_flow === 'merchant-v1' ? await fees.get(a, client) : null;
+        const payment = await whop.payment({ ...a,quote: loaded.quote, ...(fee ? { fee } : {}) },Date.now()+12000);
         const paidAt = Date.parse(payment?.paidAt);
         if (payment?.id !== a.payment_id || payment.amount !== loaded.quote.total || payment.currencyCode !== 'USD' || !Number.isFinite(paidAt)
           || paidAt > Date.now() || paidAt < new Date(a.pay_started_at).getTime() || paidAt > new Date(loaded.record.expires_at).getTime()) fail('sandbox_cart_payment_stale', 'Payment did not occur during this frozen native quote validity. No TEST order will be created.', 409);
         await byAttempt(a,client);
         await client.query("UPDATE mulch_sandbox_cart_checkouts SET state=CASE WHEN order_write_started_at IS NULL THEN 'payment_verified' ELSE state END,payment_verified_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1", [id]);
+        if (fee) {
+          const collection = await fees.capture(a, payment, payment.applicationFee);
+          if (collection.ready !== true) {
+            await client.query('UPDATE mulch_sandbox_cart_checkouts SET safe_message=$2,updated_at=clock_timestamp() WHERE id=$1',
+              [id, 'Waiting for verified sandbox application-fee collection. No TEST order success is implied.']);
+            return viewOf(await attempt(id, client), client);
+          }
+        }
         const result = await shopify.withSandboxOrderAccess(row, async context => {
           await byAttempt(a,client); // Immediately before the guarded native call, not just at webhook intake/startup.
           if (a.order_write_started_at) return adapter.reconcile(context,{ checkoutId: id,quote: loaded.quote });
@@ -422,5 +468,5 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     for (const row of rows) { try { await kick(row.id); } catch { /* Fail closed on revoked paid leases and locked attempts. */ } }
     return { resumed: rows.length };
   }
-  return Object.freeze({ enabled,configured,status,catalog,quote,create,start,view,buyerQuote,pay,receiveVerified,process,reconcile,resumePending });
+  return Object.freeze({ enabled,configured,merchantFlowEnabled,status,catalog,quote,create,start,view,buyerQuote,pay,receiveVerified,process,reconcile,resumePending });
 }

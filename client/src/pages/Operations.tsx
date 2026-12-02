@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Analytics, Bootstrap, Check, Order, Store } from '../types';
 import type { Requester } from '../lib/api';
-import { describeError, safeExternalUrl, storePath } from '../lib/api';
+import { describeError, storePath } from '../lib/api';
+import { createMerchantOnboardingController, initialMerchantOnboardingState, isSandboxMerchantEnvironment, merchantEnvironment, merchantStateLabel, merchantVerificationLabel, readSandboxMerchantEvidence, safeSandboxMerchantUrl } from '../lib/merchant-onboarding';
+import type { MerchantEvidence, MerchantOnboardingState } from '../lib/merchant-onboarding';
 import { navigate } from '../lib/navigation';
 import { Badge, Empty, Loading, Metric, Notice, Panel, feeRate, money, percent } from '../components/UI';
 export function Overview({ bootstrap, full = false }: { bootstrap: Bootstrap; full?: boolean }) {
@@ -36,21 +38,70 @@ export function SetupCheck({ storeId, api }: { storeId: string; api: Requester }
   useEffect(() => { let active = true; api<{ checks: Check[] }>(storePath(storeId, 'setup-check')).then(response => { if (active) setChecks(response.checks); }).catch(err => { if (active) setError(describeError(err)); }); return () => { active = false; }; }, [api, storeId]);
   return <Panel title="Server readiness evidence" action={<button className="button small" onClick={refresh} disabled={busy}>Refresh checks</button>}><p className="muted">Read-only checks do not contact payment providers or activate anything.</p>{error && <Notice error>{error}</Notice>}{checks ? checks.map(check => <div className="data-row" key={check.id}><div><strong>{check.label}</strong><p className="muted">{check.detail}</p></div><Badge tone={check.status === 'verified' ? 'good' : 'warn'}>{check.status}</Badge></div>) : !error && <Loading />}</Panel>;
 }
-export function Connections({ bootstrap, csrf, api, type, onChanged }: { bootstrap: Bootstrap; csrf: string; api: Requester; type: 'payments'; onChanged: () => Promise<void> }) {
-  const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [message, setMessage] = useState(''); const [url, setUrl] = useState<string | null>(null); const [accepted, setAccepted] = useState(false);
+
+export function MerchantPaymentEvidence({ status }: { status: MerchantEvidence }) {
+  const approved = status.verificationApproved && status.state === 'verified';
+  return <div className="stack">
+    <Notice>Sandbox merchant onboarding only. Live payments remain disabled. Production store review remains pending; this is not production payment readiness.</Notice>
+    <div className="readiness-list">
+      <div className="data-row"><span>Sandbox connection</span><Badge tone={approved ? 'good' : 'warn'}>{merchantStateLabel(status)}</Badge></div>
+      <div className="data-row"><span>Sandbox account</span><Badge tone={status.accountCreated ? 'blue' : 'warn'}>{status.accountCreated ? 'Created' : 'Not created'}</Badge></div>
+      <div className="data-row"><span>Card-payment capability · sandbox</span><Badge tone="blue">{status.cardPaymentsStatus}</Badge></div>
+      <div className="data-row"><span>Identity / business verification (KYC)</span><Badge tone={approved ? 'good' : 'warn'}>{merchantVerificationLabel(status)}</Badge></div>
+      <div className="data-row"><span>Account country configuration</span><Badge tone={status.accountCountryMatches ? 'blue' : 'warn'}>{status.accountCountryMatches ? 'Matches configured sandbox country' : 'Configured country does not match'}</Badge></div>
+      <div className="data-row"><span>Sandbox payouts</span><Badge tone="warn">Unavailable in sandbox</Badge></div>
+      <div className="data-row"><span>Live payments</span><Badge tone="warn">Disabled</Badge></div>
+      <div className="data-row"><span>Last server check</span><span>{status.checkedAt ?? 'Not checked'}</span></div>
+    </div>
+    <p className="muted">An active card capability does not mean identity or business verification is approved. A configuration match is not merchant-country verification.</p>
+    {!status.configured && <Notice error>Sandbox merchant onboarding is not configured on the server. No hosted link is available.</Notice>}
+    {status.requiredActionCount > 0 && <Notice>Provider action required. Complete the outstanding checks in Whop, then refresh verification.</Notice>}
+  </div>;
+}
+
+type ConnectionsProps = { bootstrap: Bootstrap; csrf: string; api: Requester; type: 'payments'; onChanged: () => Promise<void> };
+export function Connections(props: ConnectionsProps) {
+  const identity = `${props.bootstrap.store.id}:${props.csrf}`;
+  const selected = useRef(identity); selected.current = identity;
+  // New store/session = new consent, busy, result, error and hosted-link state.
+  return <StoreConnections key={identity} {...props} isSelected={() => selected.current === identity} />;
+}
+function StoreConnections({ bootstrap, csrf, api, onChanged, isSelected }: ConnectionsProps & { isSelected: () => boolean }) {
   const store = bootstrap.store;
-  async function connect(action: string) {
-    setBusy(true); setError(''); setMessage(''); setUrl(null);
-    try {
-      const response = await api<{ url?: string; state?: string; readyForPayments?: boolean }>(storePath(store.id, `connections/${type}`), { method: 'POST', csrf, body: { action } });
-      if (response.url) { const safe = safeExternalUrl(response.url); if (!safe) throw new Error('The provider returned an unsafe connection URL. No redirect was opened.'); setUrl(safe); }
-      setMessage(response.state ? `Server connection state: ${response.state}. Readiness must still be verified.` : 'Server connection response received. Continue through the verified provider URL if available.'); await onChanged();
-    } catch (err) { setError(describeError(err)); } finally { setBusy(false); }
-  }
-  async function consent() {
-    setBusy(true); setError('');
-    try { await api(storePath(store.id, 'consent'), { method: 'POST', csrf, body: { policyVersion: 'mulch-2026-11-24-280-150-50', accepted: true } }); await onChanged(); setMessage('Fee-policy consent recorded. This is not payment connection or merchant verification.'); }
-    catch (err) { setError(describeError(err)); } finally { setBusy(false); }
-  }
-  return <div className="stack"><Panel title="Connected merchant payments"><Readiness store={store} />{error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}<><p className="muted">Connect a new merchant-owned Whop account for this store. Complete identity, business and bank verification, then refresh. Existing Whop users can retain their login; pasting an unrelated business ID or API key is not supported.</p><div className="row wrap"><button className="button primary" disabled={busy} onClick={() => connect('connect')}>Connect payments</button><button className="button" disabled={busy} onClick={() => connect('refresh')}>Refresh verification</button><button className="button" disabled={busy} onClick={() => connect('payouts')}>Manage payouts</button></div><p className="fine-print">Payments remain subject to provider availability, review, holds, reserves and payout timing. Forecast revenue is not available bank cash.</p></>{url && <a className="button primary" href={url} target="_blank" rel="noopener noreferrer">Continue at verified provider URL ↗</a>}</Panel><Panel title="Mulch per-sale policy"><p>2.8% below $50,000; 1.5% from $50,000; 0.5% from $250,000 lifetime Mulch-processed customer-payment gross, tax-inclusive before processor deductions. The whole threshold-crossing payment uses the lower rate; earned rates never increase. Processing fees are separate.</p><div className="metrics compact"><Metric label="Earned rate" value={feeRate(bootstrap.fees.earnedBasisPoints)} /><Metric label="Expected fee ledger" value={money(bootstrap.fees.expectedFeeMinor)} /><Metric label="Collected fee ledger" value={money(bootstrap.fees.collectedFeeMinor)} /></div>{!store.readiness.consent ? <><label className="check-field"><input type="checkbox" checked={accepted} onChange={event => setAccepted(event.target.checked)} />I accept the Mulch fee policy above for this store.</label><button className="button" disabled={!accepted || busy} onClick={consent}>Record fee-policy consent</button></> : <Badge tone="good">Fee policy accepted</Badge>}<p className="muted">Consent does not activate payments. Live collection still requires server-verified account, paid plan and store review.</p></Panel></div>;
+  const canMutate = !!csrf && store.planStatus === 'active' && (store.plan === 'standard' || store.plan === 'premium');
+  const [state, setState] = useState<MerchantOnboardingState>(initialMerchantOnboardingState);
+  const [controller] = useState(() => createMerchantOnboardingController({
+    storeId: store.id, csrf, api, canMutate, sandbox: isSandboxMerchantEnvironment() || store.paymentConnection?.environment === 'sandbox',
+    isCurrent: isSelected, onChanged, onState: setState,
+  }));
+  useEffect(() => { controller.activate(); return () => controller.dispose(); }, [controller]);
+  const status = state.status ?? readSandboxMerchantEvidence(store.paymentConnection);
+  const sandbox = isSandboxMerchantEnvironment() || store.paymentConnection?.environment === 'sandbox' || status !== null;
+  const url = state.url && safeSandboxMerchantUrl({ environment: state.status?.environment, url: state.url, ...(state.expiresAt ? { expiresAt: state.expiresAt } : {}) }, merchantEnvironment());
+  const disabled = state.busy || !canMutate;
+  return <div className="stack">
+    <Panel title="Connected merchant payments">
+      <Readiness store={store} />
+      {status ? <MerchantPaymentEvidence status={status} /> : sandbox && <Notice>Sandbox merchant onboarding only. No current merchant verification evidence is available. Live payments remain disabled; payouts are unavailable in sandbox.</Notice>}
+      {state.error && <Notice error>{state.error}</Notice>}
+      {state.message && <Notice>{state.message}</Notice>}
+      <p className="muted">Connect a new merchant-owned Whop account for this store. Complete identity, business and bank verification, then refresh. Existing Whop users can retain their login; pasting an unrelated business ID or API key is not supported.</p>
+      <div className="row wrap">
+        <button className="button primary" disabled={disabled || (status !== null && !status.configured)} onClick={() => void controller.connect('connect')}>Connect payments</button>
+        <button className="button" disabled={disabled} onClick={() => void controller.connect('refresh')}>Refresh verification</button>
+        {sandbox ? <button className="button" disabled aria-describedby="sandbox-payout-explanation">Payouts unavailable in sandbox</button> : <button className="button" disabled={disabled} onClick={() => void controller.connect('payouts')}>Manage payouts</button>}
+      </div>
+      {sandbox && <p className="muted" id="sandbox-payout-explanation">Sandbox payouts are unavailable. This dashboard cannot enable live payments or promise a payout.</p>}
+      <p className="muted">Refresh verification checks the existing connection only; it does not create a payment. Nothing connects or refreshes automatically on page load or return. A return URL is not proof of verification.</p>
+      <p className="fine-print">Payments remain subject to provider availability, review, holds, reserves and payout timing. Forecast revenue is not available bank cash.</p>
+      {url && <a className="button primary" href={url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">Continue at sandbox Whop ↗</a>}
+      {url && state.expiresAt && <p className="fine-print">Hosted link expires at {state.expiresAt}. Open it explicitly; no external page is opened automatically.</p>}
+    </Panel>
+    <Panel title="Mulch per-sale policy">
+      <p>2.8% below $50,000; 1.5% from $50,000; 0.5% from $250,000 lifetime Mulch-processed customer-payment gross, tax-inclusive before processor deductions. The whole threshold-crossing payment uses the lower rate; earned rates never increase. Processing fees are separate.</p>
+      <div className="metrics compact"><Metric label="Earned rate" value={feeRate(bootstrap.fees.earnedBasisPoints)} /><Metric label="Expected fee ledger" value={money(bootstrap.fees.expectedFeeMinor)} /><Metric label="Collected fee ledger" value={money(bootstrap.fees.collectedFeeMinor)} /></div>
+      {!store.readiness.consent ? <><label className="check-field"><input type="checkbox" checked={state.accepted} disabled={disabled} onChange={event => controller.setAccepted(event.target.checked)} />I accept the Mulch fee policy above for this store.</label><button className="button" disabled={!state.accepted || disabled} onClick={() => void controller.consent()}>Record fee-policy consent</button></> : <Badge tone="good">Fee policy accepted</Badge>}
+      <p className="muted">Consent does not activate payments. Live collection still requires server-verified account, paid plan and store review.</p>
+    </Panel>
+  </div>;
 }

@@ -30,6 +30,9 @@ export class FeeAdapter {
     };
   }
   async connection(store, action) {
+    if (this.sandboxMerchantOnboarding?.configured === true) {
+      return this.sandboxMerchantOnboarding.connection(store, action);
+    }
     // The browser cannot register a fee store, paste an account/API key, set fee
     // readiness, or grant access. The existing provider's activation guard is
     // retained; no invented OAuth/review implementation or flag can unlock it.

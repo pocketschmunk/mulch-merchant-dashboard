@@ -9,9 +9,17 @@ export interface Session { authenticated: boolean; user?: User; csrfToken?: stri
 export interface PurchasePlan { code: Plan; name: string; amountMinor: number; checkoutUrl: string }
 export interface Entitlement { id: string; plan: Plan; status: string; storeId: string | null }
 export interface Access { hasAccess: boolean; entitlements: Entitlement[]; plans: PurchasePlan[]; verification: { configured: boolean; message: string } }
+export interface PaymentConnection {
+  environment: 'sandbox'; configured: boolean; accountCreated: boolean;
+  state: 'unconnected' | 'provisioning' | 'verification_pending' | 'verified' | 'blocked' | 'stale';
+  verificationApproved: boolean; cardPaymentsStatus: 'active' | 'inactive' | 'pending' | 'unavailable';
+  accountCountryMatches: boolean; checkedAt: string | null; requiredActions: string[];
+  payoutStatus: 'unavailable_in_sandbox'; readyForPayments: false; message: string;
+}
 export interface Store {
   id: string; name: string; shopDomain: string; country: string; plan: Plan; planStatus: 'active';
-  readiness: { shopify: 'unconnected' | 'configured' | 'verified'; payments: 'unconnected' | 'pending' | 'verified'; storeReview: 'pending' | 'approved'; consent: boolean };
+  readiness: { shopify: 'unconnected' | 'configured' | 'verified'; payments: 'unconnected' | 'pending' | 'awaiting_verification' | 'verified'; storeReview: 'pending' | 'approved'; consent: boolean };
+  paymentConnection?: PaymentConnection;
   lifetimeGrossMinor: string; earnedBasisPoints: 280 | 150 | 50;
 }
 export type ResourceKind = 'checkout-design' | 'thank-you' | 'offer' | 'discount' | 'buy-link' | 'survey' | 'experiment' | 'general' | 'shipping' | 'integration' | 'subscription-rule' | 'portal' | 'recovery' | 'cancel-flow';

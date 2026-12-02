@@ -9,7 +9,8 @@ import { createShopify } from './shopify.js';
 import { createSandboxCustomerCheckout, verifyCustomerWebhook } from './sandbox-customer-checkout.js';
 import { sandboxCustomerEnabled, sandboxWhopConfiguration, SANDBOX_FLOW } from './sandbox-whop.js';
 import { createSandboxCartCheckout } from './sandbox-cart-checkout.js';
-import { SANDBOX_CART_FLOW } from './sandbox-cart-whop.js';
+import { SANDBOX_CART_FLOW, SANDBOX_MERCHANT_CART_FLOW } from './sandbox-cart-whop.js';
+import { createSandboxMerchantOnboarding } from './sandbox-merchant-onboarding.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -30,17 +31,21 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, sandboxCart: suppliedSandboxCart, onSandboxReady, onSandboxCartReady }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, sandboxCart: suppliedSandboxCart, onSandboxReady, onSandboxCartReady, onSandboxMerchantReady }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
   models.shopify = shopify;
+  const merchantOnboarding = createSandboxMerchantOnboarding({ pool, env, models, shopify, entitlements });
+  if (merchantOnboarding.configured) models.fees.sandboxMerchantOnboarding = merchantOnboarding;
   const sandboxCheckout = sandboxCustomerEnabled(env) ? createSandboxCustomerCheckout({ pool, env, models, shopify, entitlements }) : null;
-  const sandboxCart = sandboxCustomerEnabled(env) ? suppliedSandboxCart ?? createSandboxCartCheckout({ pool, env, models, shopify, entitlements }) : null;
+  const sandboxCart = sandboxCustomerEnabled(env) ? suppliedSandboxCart ?? createSandboxCartCheckout({ pool, env, models, shopify, entitlements, merchantOnboarding }) : null;
   if (onSandboxReady !== undefined && typeof onSandboxReady !== 'function') throw new TypeError('The internal sandbox hook must be a function.');
   if (onSandboxCartReady !== undefined && typeof onSandboxCartReady !== 'function') throw new TypeError('The internal cart hook must be a function.');
+  if (onSandboxMerchantReady !== undefined && typeof onSandboxMerchantReady !== 'function') throw new TypeError('The internal merchant hook must be a function.');
   if (sandboxCheckout) onSandboxReady?.(sandboxCheckout);
   if (sandboxCart) onSandboxCartReady?.(sandboxCart);
+  if (merchantOnboarding.configured) onSandboxMerchantReady?.(merchantOnboarding);
   const server = createServer(async (req, res) => {
     securityHeaders(res, env);
     try {
@@ -63,6 +68,13 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (req.method !== 'POST') fail('not_found', 'API route not found.', 404);
         await shopify.webhook(req);
         return send(res, 200, { ok: true });
+      }
+      if (pathname === '/api/sandbox-merchant/webhooks' && sandboxCart?.merchantFlowEnabled) {
+        if (req.method !== 'POST') fail('not_found', 'API route not found.', 404);
+        const config = { ...sandboxWhopConfiguration(env), webhookSecret: env.MULCH_SANDBOX_MERCHANT_WEBHOOK_SECRET, childResourceEvents: true };
+        const event = await verifyCustomerWebhook(req, config, Date.now(), [SANDBOX_MERCHANT_CART_FLOW]);
+        if (!event.ignored) await sandboxCart.receiveVerified(event);
+        return send(res, 202, { accepted: true });
       }
       if (pathname === '/api/sandbox-customer/webhooks' && sandboxCheckout) {
         if (req.method !== 'POST') fail('not_found', 'API route not found.', 404);
@@ -140,6 +152,14 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'merchant-onboarding' && merchantOnboarding.configured && !resourceId && !action) {
+        if (req.method !== 'GET' || !['return', 'refresh'].includes(part)) fail('not_found', 'API route not found.', 404);
+        if ([...url.searchParams.keys()].some(key => key !== 'state') || url.searchParams.getAll('state').length !== 1) fail('invalid_input', 'A single owned onboarding return state is required.');
+        await merchantOnboarding.callback(row, { state: url.searchParams.get('state') });
+        // A hosted return never sets verification, creates another link or activates checkout.
+        res.writeHead(303, { Location: '/dashboard/settings/payments', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
+        return res.end();
+      }
       if (section === 'onboarding' && !resourceId && !action) {
         if (req.method === 'GET' && !part) return send(res, 200, await models.onboarding(row));
         if (req.method === 'POST' && part === 'correct-domain') return send(res, 200, { store: await models.correctStoreDomain(session.user, storeId, await readBody(req)) });

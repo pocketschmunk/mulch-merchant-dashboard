@@ -5,6 +5,7 @@ import { createApp } from '../server/src/app.js';
 import { createAuth } from '../server/src/auth.js';
 import { createEntitlements } from '../server/src/entitlements.js';
 import { fail } from '../server/src/security.js';
+import { provisionApprovedSandboxMerchant } from '../server/src/sandbox-merchant-provision.js';
 
 const PRODUCTION_DB_HOST = 'dpg-dc37b4vlot8c739aki40-a';
 const PRODUCTION_ACCOUNT = 'biz_9mMz04b8KEJcd7';
@@ -109,16 +110,34 @@ try {
       console.log('Installed isolated sandbox real-cart schema; no checkout, payment or order operation performed.');
     }
   }
+  for (const [flag, version, file] of [
+    ['MULCH_SANDBOX_MERCHANT_ONBOARDING_ENABLED', 6, '006_sandbox_merchant_onboarding.sql'],
+    ['MULCH_SANDBOX_MERCHANT_CART_ENABLED', 7, '007_sandbox_cart_fees.sql'],
+  ]) {
+    if (process.env[flag] !== 'yes') continue;
+    const schema = await pool.query('SELECT 1 FROM mulch_schema_migrations WHERE version=$1', [version]);
+    if (!schema.rows.length) {
+      if (process.env.APPLY_MULCH_SCHEMA !== 'yes') throw new Error('Isolated merchant schema requires explicit APPLY_MULCH_SCHEMA=yes.');
+      await pool.query(await readFile(new URL(`../server/migrations/${file}`, import.meta.url), 'utf8'));
+      console.log(`Installed isolated sandbox merchant schema ${version}; no provider account or payment operation performed.`);
+    }
+  }
   const auth = sandboxAuth(createAuth({ pool, env: process.env }), pool);
   const entitlements = createEntitlements({ pool, env: process.env });
-  let approvedVerification, resumeCart;
+  let approvedVerification, resumeCart, provisionMerchant;
   const server = createApp({ pool, env: process.env, auth, entitlements,
     onSandboxReady: checkout => { approvedVerification = () => checkout.runCorrectedVerification(); },
-    onSandboxCartReady: checkout => { if (checkout.configured) resumeCart = () => checkout.resumePending(); } });
+    onSandboxCartReady: checkout => { if (checkout.configured) resumeCart = () => checkout.resumePending(); },
+    onSandboxMerchantReady: onboarding => { provisionMerchant = () => provisionApprovedSandboxMerchant({ pool, env: process.env, onboarding, entitlements }); } });
   const port = Number(process.env.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid TCP port.');
   server.listen(port, '0.0.0.0', () => {
     console.log(`Mulch isolated Shopify sandbox ready on port ${port}. Account restricted to ${TARGET_EMAIL}; payment activation flags remain disabled.`);
+    if (provisionMerchant) setImmediate(() => {
+      void provisionMerchant().then(outcome => console.log('MULCH_SANDBOX_MERCHANT_PROVISION_OUTCOME ' + JSON.stringify(outcome)))
+        .catch(() => console.log('MULCH_SANDBOX_MERCHANT_PROVISION_OUTCOME ' + JSON.stringify({ state: 'provider_or_paid_owner_check_unconfirmed',
+          realChargePerformed: false, automaticReplayAllowed: false })));
+    });
     if (resumeCart) setImmediate(() => { void resumeCart().catch(() => console.log('Pending sandbox cart work stopped safely; no checkout creation or uncertain order replay.')); });
     if (approvedVerification) setImmediate(() => {
       void approvedVerification().then(view => console.log('MULCH_APPROVED_TAG_CORRECTION_OUTCOME ' + JSON.stringify({

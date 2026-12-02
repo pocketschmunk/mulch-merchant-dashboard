@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { AppError, fail } from './security.js';
-import { decimalMinor } from '../../fee-service/src/policy.js';
+import { decimalMinor, feeFor, POLICY_VERSION } from '../../fee-service/src/policy.js';
 import { SANDBOX_WHOP_BASE, SANDBOX_WHOP_VERSION, SANDBOX_ORIGIN, sandboxPurchaseUrl } from './sandbox-whop.js';
 
 export const SANDBOX_CART_FLOW = 'mulch-sandbox-cart-v1';
+export const SANDBOX_MERCHANT_CART_FLOW = 'mulch-sandbox-merchant-cart-v1';
+const PLATFORM_ACCOUNT = 'biz_ErfFBxmtTYn871';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const QUOTE_HASH = /^[a-f0-9]{64}$/;
 const PRODUCTION_ACCOUNT = 'biz_9mMz04b8KEJcd7';
@@ -16,14 +18,33 @@ function metadataBinding(attempt) {
     fail('sandbox_cart_attempt_invalid', 'The cart attempt requires checkout/store UUIDs and its immutable lowercase SHA-256 quote hash.', 409);
   }
 }
+function merchantFee(attempt) {
+  if (attempt.payment_flow !== 'merchant-v1') return null;
+  const fee = attempt.fee;
+  if (!fee || fee.checkout_id !== attempt.id || fee.store_id !== attempt.store_id
+    || fee.account_id !== attempt.account_id || fee.parent_account_id !== PLATFORM_ACCOUNT
+    || fee.quote_hash !== attempt.quote_hash || fee.policy_version !== POLICY_VERSION
+    || !/^biz_[A-Za-z0-9]+$/.test(fee.account_id || '') || [PLATFORM_ACCOUNT, PRODUCTION_ACCOUNT].includes(fee.account_id)) {
+    fail('sandbox_cart_fee_binding_invalid', 'The frozen merchant account and fee binding are required.', 409);
+  }
+  const calculated = feeFor({ lifetimeMinor: fee.lifetime_before_minor, grossMinor: fee.gross_minor, earnedBasisPoints: fee.basis_points });
+  if (calculated.feeMinor !== fee.fee_minor || calculated.basisPoints !== fee.basis_points) {
+    fail('sandbox_cart_fee_binding_invalid', 'The frozen tax-inclusive fee calculation is invalid.', 409);
+  }
+  return { ...fee };
+}
 export function cartCheckoutMetadata(attempt) {
   metadataBinding(attempt);
+  const fee = merchantFee(attempt);
   // Deliberately never spread attempt/quote: buyer capabilities, addresses,
   // emails and cart contents must not be transmitted as metadata or return URLs.
   return {
-    mulch_flow: SANDBOX_CART_FLOW, mulch_environment: 'sandbox',
+    mulch_flow: fee ? SANDBOX_MERCHANT_CART_FLOW : SANDBOX_CART_FLOW, mulch_environment: 'sandbox',
     mulch_checkout_id: attempt.id, mulch_store_id: attempt.store_id,
     mulch_quote_hash: attempt.quote_hash,
+    ...(fee ? { mulch_platform_id: fee.parent_account_id, mulch_fee_policy: fee.policy_version,
+      mulch_fee_minor: fee.fee_minor, mulch_fee_basis_points: String(fee.basis_points),
+      mulch_gross_minor: fee.gross_minor } : {}),
   };
 }
 export function matchingCartMetadata(value, attempt) {
@@ -86,6 +107,7 @@ function validateCheckout(value, bound) {
   if ((variant.trial_period_days != null && variant.trial_period_days !== 0)
     || (variant.billing_period != null && variant.billing_period !== 0)
     || (variant.renewal_price != null && !exactDecimal(variant.renewal_price, 0n))) invalidCheckout('recurring or trial terms');
+  if (bound.fee && !exactDecimal(variant.application_fee_amount, BigInt(bound.fee.fee_minor))) invalidCheckout('application fee mismatch');
   // Native payment-mode checkouts may return null here; variant.currency above
   // remains the mandatory price currency. Reject any non-null conflicting value.
   if (value.currency != null && value.currency !== 'usd') invalidCheckout('checkout currency mismatch');
@@ -173,7 +195,8 @@ async function responseText(res, signal) {
  * but cannot replace, database immutability across processes/restarts.
  */
 export function createSandboxCartWhop(config, fetcher = fetch) {
-  const settings = Object.freeze({ configured: config?.configured, accountId: config?.accountId, apiKey: config?.apiKey, webhookSecret: config?.webhookSecret });
+  const settings = Object.freeze({ configured: config?.configured, accountId: config?.accountId, apiKey: config?.apiKey,
+    webhookSecret: config?.webhookSecret, merchantFeesEnabled: config?.merchantFeesEnabled === true });
   const attempts = new Map();
   function bind(attempt, payment = false) {
     // Consume the shared configuration guard's result, and additionally reject
@@ -184,7 +207,10 @@ export function createSandboxCartWhop(config, fetcher = fetch) {
       fail('sandbox_cart_unconfigured', 'The isolated sandbox customer cart checkout is not configured.', 503);
     }
     metadataBinding(attempt);
-    if (attempt.account_id !== settings.accountId) fail('sandbox_cart_attempt_invalid', 'The cart account must equal the configured sandbox customer account.', 409);
+    const fee = merchantFee(attempt);
+    if (fee ? (!settings.merchantFeesEnabled || settings.accountId !== PLATFORM_ACCOUNT) : attempt.account_id !== settings.accountId) {
+      fail('sandbox_cart_attempt_invalid', 'The cart must use its configured sandbox platform or verified merchant fee binding.', 409);
+    }
     for (const [field, pattern] of [['checkout_configuration_id', /^ch_[A-Za-z0-9]+$/], ['variant_id', /^plan_[A-Za-z0-9]+$/], ['payment_id', /^pay_[A-Za-z0-9]+$/]]) {
       if ((payment || attempt[field] != null) && (typeof attempt[field] !== 'string' || !pattern.test(attempt[field]))) {
         fail('sandbox_cart_attempt_invalid', 'The cart attempt has invalid native provider bindings.', 409);
@@ -192,10 +218,15 @@ export function createSandboxCartWhop(config, fetcher = fetch) {
     }
     if (PRODUCTION_PLANS.has(attempt.variant_id)) fail('sandbox_cart_attempt_invalid', 'A production plan cannot be used for a sandbox cart.', 409);
     const quote = quoteSnapshot(attempt.quote);
-    const bound = Object.freeze({ id: attempt.id, store_id: attempt.store_id, quote_hash: attempt.quote_hash, account_id: settings.accountId,
+    if (fee && (fee.gross_minor !== quote.grossMinor.toString() || decimalMinor(attempt.quote.tax).toString() !== fee.tax_minor)) {
+      fail('sandbox_cart_fee_binding_invalid', 'The merchant fee must use the exact native gross and tax snapshot.', 409);
+    }
+    const bound = Object.freeze({ id: attempt.id, store_id: attempt.store_id, quote_hash: attempt.quote_hash,
+      account_id: fee ? fee.account_id : settings.accountId, payment_flow: fee ? 'merchant-v1' : 'parent-v1', fee,
       checkout_configuration_id: attempt.checkout_configuration_id, variant_id: attempt.variant_id, payment_id: attempt.payment_id,
       amount: quote.amount, grossMinor: quote.grossMinor });
-    const fingerprint = createHash('sha256').update(JSON.stringify([bound.store_id, bound.account_id, bound.quote_hash, quote.fingerprint])).digest('hex');
+    const fingerprint = createHash('sha256').update(JSON.stringify([bound.store_id, bound.account_id, bound.quote_hash, quote.fingerprint,
+      fee ? [fee.fee_minor, fee.basis_points, fee.lifetime_before_minor, fee.policy_version] : null])).digest('hex');
     if (attempts.has(bound.id) && attempts.get(bound.id) !== fingerprint) {
       fail('sandbox_cart_attempt_changed', 'The existing cart attempt and quote are immutable. Retry the same request; do not rotate its idempotency key.', 409);
     }
@@ -204,7 +235,9 @@ export function createSandboxCartWhop(config, fetcher = fetch) {
     return bound;
   }
   async function request(method, path, body, idempotency, deadline = Date.now() + 14000) {
-    if (!((method === 'POST' && path === '/checkout_configurations') || (method === 'GET' && /^\/payments\/pay_[A-Za-z0-9]+$/.test(path)))) throw new TypeError('Unexpected sandbox cart API operation.');
+    if (!((method === 'POST' && path === '/checkout_configurations')
+      || (method === 'GET' && /^\/payments\/pay_[A-Za-z0-9]+$/.test(path))
+      || (settings.merchantFeesEnabled && method === 'GET' && /^\/payments\/pay_[A-Za-z0-9]+\/fees$/.test(path)))) throw new TypeError('Unexpected sandbox cart API operation.');
     if (!Number.isFinite(deadline) || deadline <= Date.now()) fail('sandbox_cart_provider_unavailable', 'The sandbox cart verification deadline has expired. No live fallback was used.', 503);
     const signal = AbortSignal.timeout(Math.max(1, Math.min(10000, Math.floor(deadline - Date.now()))));
     try {
@@ -236,15 +269,42 @@ export function createSandboxCartWhop(config, fetcher = fetch) {
       variant: { account_id: bound.account_id, title: 'Mulch sandbox cart',
         description: 'Fake cart payment only. No real goods, charge or fulfillment. Not a Mulch subscription.',
         billing_type: 'one_time', initial_price: initialPrice, currency: 'usd', visibility: 'hidden', release_method: 'buy_now',
-        force_create_new_plan: true, stock: 1, unlimited_stock: false },
+        force_create_new_plan: true, stock: 1, unlimited_stock: false,
+        ...(bound.fee ? { application_fee_amount: Number(bound.fee.fee_minor) / 100 } : {}) },
       payment_method_configuration: { enabled: ['card'], disabled: ['shop_pay'], include_platform_defaults: false },
       metadata: cartCheckoutMetadata(bound), redirect_url: `${SANDBOX_ORIGIN}/checkout/sandbox/${bound.id}`,
     });
-    return validateCheckout(await request('POST', '/checkout_configurations', body, `mulch-sandbox-cart:${bound.id}:v1`), bound);
+    const prefix = bound.fee ? 'mulch-sandbox-merchant-cart' : 'mulch-sandbox-cart';
+    return validateCheckout(await request('POST', '/checkout_configurations', body, `${prefix}:${bound.id}:v1`), bound);
   }
   async function payment(attempt, deadline) {
     const bound = bind(attempt, true);
-    return verifyPayment(await request('GET', `/payments/${bound.payment_id}`, null, null, deadline), bound);
+    const proof = verifyPayment(await request('GET', `/payments/${bound.payment_id}`, null, null, deadline), bound);
+    if (!bound.fee) return proof;
+    const fees = await request('GET', `/payments/${bound.payment_id}/fees`, null, null, deadline);
+    if (!Array.isArray(fees?.data) || fees.data.length > 100 || fees.page_info?.has_next_page !== false) invalidPayment('incomplete application fee evidence');
+    const feeIds = new Set();
+    for (const line of fees.data) {
+      if (!line || typeof line !== 'object' || Array.isArray(line) || typeof line.origin !== 'string'
+        || (Object.hasOwn(line,'id') && (typeof line.id !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{1,127}$/.test(line.id) || feeIds.has(line.id)))) invalidPayment('malformed or duplicate fee evidence');
+      // PaymentFee's documented shape has no mandatory ID. If the provider
+      // supplies one, it cannot be duplicated; never invent one for native rows.
+      if (Object.hasOwn(line,'id')) feeIds.add(line.id);
+    }
+    const lines = fees.data.filter(line => line?.origin === 'application_fee');
+    if (!lines.length || lines.some(line => line.collected_at == null)) return { ...proof, applicationFee: null };
+    let amountMinor = 0n; let collectedAt = 0;
+    for (const line of lines) {
+      const iso = line.collected_at;
+      if (typeof iso !== 'string' || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(iso)) invalidPayment('application fee timestamp');
+      const timestamp = Date.parse(iso), calendar = new Date(`${iso.slice(0,10)}T00:00:00Z`);
+      if (!Number.isFinite(timestamp) || !Number.isFinite(calendar.getTime()) || calendar.toISOString().slice(0,10) !== iso.slice(0,10)
+        || timestamp > Date.now()) invalidPayment('application fee timestamp');
+      try { if (line.settlement_amount?.currency !== 'usd' || line.settlement_amount.decimals !== 2) throw new Error();
+        amountMinor += decimalMinor(line.settlement_amount.amount); } catch { invalidPayment('application fee settlement money'); }
+      collectedAt = Math.max(collectedAt, timestamp);
+    }
+    return { ...proof, applicationFee: { amountMinor: amountMinor.toString(), collectedAt: new Date(collectedAt).toISOString() } };
   }
   return Object.freeze({ create, payment });
 }

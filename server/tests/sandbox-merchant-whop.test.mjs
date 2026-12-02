@@ -21,7 +21,7 @@ function binding() {
 const root = () => ({ id: SANDBOX_MERCHANT_ROOT,status: 'active',country: 'us',parent_account: null });
 const account = b => ({ id: b.account_id,parent_account: { id: SANDBOX_MERCHANT_ROOT },external_id: b.external_id,email: b.email,
   country: 'us',status: 'active',capabilities: { accept_card_payments: 'active' },required_actions: [],
-  payment_controls: { restricted_payment_methods: [],merchant_of_record: 'whop' },verification: { individual: { status: 'approved' },business: null } });
+  merchant_of_record: 'whop',payment_controls: { restricted_payment_methods: [] },verification: { individual: { status: 'approved' },business: null } });
 const profile = b => ({ id: 'idpf_fixture',kind: 'individual',status: 'approved',account_ids: [b.account_id],country: 'US',
   owners: [],requested_information: [],first_name: 'PII-must-not-persist',session_url: 'https://private.example/?secret=sensitive' });
 function mock(value,settings = config,status = 200) {
@@ -102,13 +102,33 @@ test('null scopes, suspended account, wrong country, card blocks and unknown pro
   const b = binding(),a = account(b),p = profile(b);
   for (const change of [{ status: 'suspended' },{ country: 'ca' },{ capabilities: null },{ capabilities: { accept_card_payments: { status: 'active' } } },
     { capabilities: { accept_card_payments: 'pending' } },{ required_actions: null },{ payment_controls: null },
-    { payment_controls: { restricted_payment_methods: [],merchant_of_record: 'pending' } },
-    { payment_controls: { restricted_payment_methods: ['card_visa'],merchant_of_record: 'whop' } },
+    { merchant_of_record: 'pending' },
+    { payment_controls: { restricted_payment_methods: ['card_visa'] } },
     { required_actions: [{ action: 'verify_identity',status: 'required',blocked_capabilities: ['accept_card_payments'] }] },
     { required_actions: [{ action: 'Secret email private@example.invalid',status: 'required',blocked_capabilities: [] }] },
     { required_actions: [{ action: 'verify_identity',status: 'required' }] }]) assert.equal(merchantEvidence({ ...a,...change },[p],b).card_test_eligible,false);
   const payoutOnly = merchantEvidence({ ...a,required_actions: [{ action: 'accept_payout_terms',status: 'required',blocked_capabilities: ['standard_payout'],title: 'private@example.invalid',cta: 'https://secret' }] },[p],b);
   assert.equal(payoutOnly.card_test_eligible,true);assert.equal(JSON.stringify(payoutOnly).includes('private'),false);
+});
+test('native top-level merchant-of-record whop/account/explicit null can retain an active fake card rail without KYC approval', () => {
+  const b = binding();
+  for (const merchant_of_record of ['whop','account',null]) {
+    const e = merchantEvidence({ ...account(b),merchant_of_record,verification: { individual: null,business: null },
+      required_actions: [{ action: 'verify_identity',status: 'required',blocked_capabilities: [] }] },[],b);
+    assert.equal(e.card_test_eligible,true);assert.equal(e.verification_approved,false);assert.equal(e.merchant_of_record_present,true);assert.equal(e.merchant_of_record_pending,false);
+  }
+});
+test('missing top-level merchant-of-record cannot fall back to an invented nested control; top-level pending blocks even with nested whop', () => {
+  const b = binding(),missing = account(b);delete missing.merchant_of_record;
+  missing.payment_controls.merchant_of_record = 'whop';
+  assert.equal(merchantEvidence(missing,[],b).card_test_eligible,false);
+  const e = merchantEvidence({ ...missing,merchant_of_record: 'pending' },[],b);
+  assert.equal(e.card_test_eligible,false);assert.equal(e.merchant_of_record_pending,true);
+});
+test('malformed native top-level merchant-of-record or payment method controls fail closed', () => {
+  const b = binding();
+  for (const merchant_of_record of [undefined,'future',true,0,{},[]]) assert.equal(merchantEvidence({ ...account(b),merchant_of_record },[],b).card_test_eligible,false);
+  for (const restricted_payment_methods of [undefined,null,{},[1],[null]]) assert.equal(merchantEvidence({ ...account(b),payment_controls: { restricted_payment_methods } },[],b).card_test_eligible,false);
 });
 test('verification list is exact-child scoped and follows short pages and end cursors; incomplete/looping lists fail', async () => {
   const b = binding(); const { provider,calls } = mock(n => ({ data: [{ ...profile(b),id: `idpf_${n}` }],page_info: { has_next_page: n === 1,end_cursor: n === 1 ? 'next_cursor' : null } }));

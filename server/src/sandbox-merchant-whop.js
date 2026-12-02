@@ -87,7 +87,10 @@ export function merchantEvidence(account, profiles, binding) {
   }) : [];
   const controls = account.payment_controls;
   const controlsPresent = !!controls && Array.isArray(controls.restricted_payment_methods) && controls.restricted_payment_methods.length <= 100
-    && [null,'whop','account','pending'].includes(controls.merchant_of_record);
+    && controls.restricted_payment_methods.every(method => typeof method === 'string');
+  // Native Account owns this field; it is not part of AccountPaymentControls.
+  const merchantOfRecord = account.merchant_of_record;
+  const merchantOfRecordPresent = Object.hasOwn(account,'merchant_of_record') && [null,'whop','account','pending'].includes(merchantOfRecord);
   const cardRestricted = controlsPresent && controls.restricted_payment_methods.some(method => typeof method !== 'string' || method.startsWith('card_'));
   const cardCapability = ['active','inactive','pending'].includes(account.capabilities?.accept_card_payments) ? account.capabilities.accept_card_payments : 'unavailable';
   const accountActive = account.status === 'active';
@@ -95,7 +98,7 @@ export function merchantEvidence(account, profiles, binding) {
   const blocksCard = requiredActions.some(action => action.action === 'provider_action_unresolved' || action.status === 'unknown'
     || action.blocked_capabilities.includes('accept_card_payments') || action.blocked_capabilities.includes('unknown'));
   const cardTestEligible = accountActive && countryMatches && cardCapability === 'active' && requiredActionsPresent && !blocksCard
-    && controlsPresent && !cardRestricted && controls.merchant_of_record !== 'pending';
+    && controlsPresent && !cardRestricted && merchantOfRecordPresent && merchantOfRecord !== 'pending';
   const verificationApproved = accountActive && verificationProfiles.length > 0
     && verificationProfiles.every(profile => profile.status === 'approved' && profile.owners_approved && profile.information_complete
       && summaries[profile.kind] === 'approved')
@@ -104,7 +107,8 @@ export function merchantEvidence(account, profiles, binding) {
     card_capability: cardCapability, card_test_eligible: cardTestEligible, verification_approved: verificationApproved,
     required_actions_present: requiredActionsPresent, required_actions: requiredActions, verification_summaries: summaries,
     verification_profiles: verificationProfiles, verifications_complete: true,
-    payment_controls_present: controlsPresent, card_methods_restricted: Boolean(cardRestricted), merchant_of_record_pending: controls?.merchant_of_record === 'pending' };
+    payment_controls_present: controlsPresent, card_methods_restricted: Boolean(cardRestricted),
+    merchant_of_record_present: merchantOfRecordPresent, merchant_of_record_pending: merchantOfRecord === 'pending' };
 }
 function withAbort(promise, signal) {
   if (signal.aborted) return Promise.reject(signal.reason);

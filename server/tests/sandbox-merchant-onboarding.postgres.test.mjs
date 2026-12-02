@@ -42,7 +42,7 @@ test('isolated merchant PostgreSQL lifecycle never uses real providers or global
   const createSnapshots = [],nonces = [];
   const account = b => ({ id: b.account_id || 'biz_childOffline',parent_account: { id: SANDBOX_MERCHANT_ROOT },external_id: b.external_id,email: b.email,
     country: b.country,status: 'active',capabilities: { accept_card_payments: cardPending ? 'pending' : 'active' },required_actions: [],
-    payment_controls: { restricted_payment_methods: [],merchant_of_record: 'whop' },
+    merchant_of_record: 'whop',payment_controls: { restricted_payment_methods: [] },
     verification: { individual: noKyc ? null : { status: 'approved' },business: null },owner: { id: 'user_PII_NOT_PERSISTED' },
     arbitrary_private_field: 'provider-secret-must-not-leak' });
   const entitlements = { access: async user => { assert.equal(user.id,owner);return { hasAccess: allowAccess }; } };

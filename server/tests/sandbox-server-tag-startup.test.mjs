@@ -44,6 +44,7 @@ test('actual isolated startup listener queues the approved action once, after li
       server: { listen: (port, host, callback) => { assert.equal(port, 3000); assert.equal(host, '0.0.0.0'); callbacks.push(callback); } },
       setImmediate: callback => scheduled.push(callback),
       console: { log: message => logs.push(message) },
+      resumeCart: undefined,
       approvedVerification: async () => {
         executions++;
         if (rejected) throw new Error('private-provider-token-do-not-log');

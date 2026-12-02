@@ -1,0 +1,106 @@
+{% comment %}
+  OPTIONAL TEST STORE ONLY. Do not install on a production theme.
+  Render with the actual paid Mulch store ID supplied by its owner:
+  {% render 'mulch-sandbox-cart-handoff', mulch_sandbox_store_id: 'OWNER_CONFIGURE_MULCH_STORE_ID' %}
+  This is an extra button. It does not intercept, hide or replace Shopify checkout.
+{% endcomment %}
+{% if request.host == 'mulch-integration-test.myshopify.com' %}
+  {% assign mulch_sandbox_store = mulch_sandbox_store_id | default: 'OWNER_CONFIGURE_MULCH_STORE_ID' %}
+  <div data-mulch-sandbox-cart data-store-id="{{ mulch_sandbox_store | escape }}">
+    <button type="button" class="button" data-mulch-sandbox-start
+      {% if mulch_sandbox_store == 'OWNER_CONFIGURE_MULCH_STORE_ID' or mulch_sandbox_store == blank %}disabled{% endif %}>
+      Open Mulch fake-payment cart test
+    </button>
+    <p data-mulch-sandbox-message role="status" aria-live="polite">
+      {% if mulch_sandbox_store == 'OWNER_CONFIGURE_MULCH_STORE_ID' or mulch_sandbox_store == blank %}
+        Test handoff is disabled: the owner must configure this paid Mulch store’s actual ID.
+      {% else %}
+        USD test cart only. Fake Whop payment, no real charge or fulfillment. Existing Shopify checkout is unchanged.
+      {% endif %}
+    </p>
+  </div>
+  <script>
+    (() => {
+      'use strict';
+      const expectedShop = 'mulch-integration-test.myshopify.com';
+      const sandboxOrigin = 'https://mulch-merchant-dashboard-sandbox.onrender.com';
+      if (window.location.host !== expectedShop || window.location.protocol !== 'https:') return;
+      document.querySelectorAll('[data-mulch-sandbox-cart]').forEach(root => {
+        if (root.dataset.mulchSandboxBound === 'yes') return;
+        root.dataset.mulchSandboxBound = 'yes';
+        const button = root.querySelector('[data-mulch-sandbox-start]');
+        const message = root.querySelector('[data-mulch-sandbox-message]');
+        const storeId = root.dataset.storeId;
+        if (!button || !message) return;
+        if (!storeId || storeId === 'OWNER_CONFIGURE_MULCH_STORE_ID' || !/^[A-Za-z0-9_-]{1,128}$/.test(storeId)) {
+          button.disabled = true;
+          message.textContent = 'Test handoff is disabled: the owner must configure the actual paid Mulch store ID.';
+          return;
+        }
+        let busy = false;
+        let pendingBody = null;
+        const safeCustomerUrl = value => {
+          if (typeof value !== 'string' || value.length > 2048 || /[\s\\\u0000-\u001f\u007f]/.test(value)) return null;
+          const exact = /^(?:https:\/\/mulch-merchant-dashboard-sandbox\.onrender\.com)?\/checkout\/sandbox\/[A-Za-z0-9_-]{1,128}#token=[A-Za-z0-9_-]{43}$/;
+          if (!exact.test(value)) return null;
+          try {
+            const url = new URL(value, sandboxOrigin);
+            return url.origin === sandboxOrigin && !url.username && !url.password && !url.port && !url.search ? url.href : null;
+          } catch { return null; }
+        };
+        button.addEventListener('click', async () => {
+          if (busy || button.disabled) return;
+          busy = true; button.disabled = true;
+          message.textContent = pendingBody ? 'Retrying the same existing test handoff…' : 'Reading native test-cart variants…';
+          try {
+            if (!pendingBody) {
+              const cartResponse = await fetch('/cart.js', {
+                method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+                headers: { Accept: 'application/json' }
+              });
+              if (!cartResponse.ok) throw new Error('cart_read_failed');
+              const cart = await cartResponse.json();
+              if (cart.currency !== 'USD' || !Array.isArray(cart.items) || !cart.items.length || cart.items.length > 10) {
+                throw new Error('unsupported_cart');
+              }
+              const variants = new Map();
+              for (const item of cart.items) {
+                if (!item || item.selling_plan_allocation || item.selling_plan || item.gift_card
+                  || (item.properties && Object.keys(item.properties).length)) throw new Error('unsupported_cart');
+                const rawId = item.variant_id;
+                if ((typeof rawId === 'number' && !Number.isSafeInteger(rawId))
+                  || !['string', 'number'].includes(typeof rawId) || !/^[1-9]\d*$/.test(String(rawId))
+                  || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 20) throw new Error('unsupported_cart');
+                const variantId = `gid://shopify/ProductVariant/${String(rawId)}`;
+                const quantity = (variants.get(variantId) || 0) + item.quantity;
+                if (quantity > 20) throw new Error('unsupported_cart');
+                variants.set(variantId, quantity);
+              }
+              // Browser prices, totals, discounts, taxes and shipping never leave this cart.
+              pendingBody = { storeId, requestId: crypto.randomUUID(),
+                lines: Array.from(variants, ([variantId, quantity]) => ({ variantId, quantity })) };
+            }
+            message.textContent = 'Preparing this existing private sandbox cart…';
+            const response = await fetch(`${sandboxOrigin}/api/sandbox-cart/start`, {
+              method: 'POST', mode: 'cors', credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+              headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(pendingBody)
+            });
+            if (!response.ok) throw new Error('handoff_unconfirmed');
+            const data = await response.json();
+            const customerUrl = safeCustomerUrl(data && data.customerUrl);
+            if (!customerUrl) throw new Error('handoff_unconfirmed');
+            // Only an explicit click can start the handoff. The private token remains a fragment.
+            window.location.assign(customerUrl);
+          } catch (error) {
+            message.textContent = pendingBody
+              ? 'Handoff outcome is not confirmed. Retry uses the same cart and request ID; do not start a replacement. No Shopify checkout fallback was opened.'
+              : error instanceof Error && error.message === 'unsupported_cart'
+                ? 'This test supports only a USD cart with 1–10 native variants, 1–20 units each, and no selling plans, gift cards or item properties. Nothing was submitted.'
+                : 'The native test cart could not be read. Nothing was submitted and no alternate checkout was opened.';
+            busy = false; button.disabled = false;
+          }
+        });
+      });
+    })();
+  </script>
+{% endif %}

@@ -63,7 +63,7 @@ export function customerAttemptView(row) {
       ...(['started', 'order_verified', 'known_rejection', 'stopped_before_write', 'uncertain'].includes(row.order_data?.operatorTagCorrection?.outcome) ? { outcome: row.order_data.operatorTagCorrection.outcome } : {}) } } : {}),
     ...(row.safe_message ? { message: row.safe_message } : {}) };
 }
-export async function verifyCustomerWebhook(req, config, now = Date.now()) {
+export async function verifyCustomerWebhook(req, config, now = Date.now(), allowedFlows = [SANDBOX_FLOW]) {
   if (!config.configured) fail('sandbox_checkout_unconfigured', 'Sandbox webhook is not configured.', 503);
   const invalid = () => fail('sandbox_webhook_invalid', 'The Whop sandbox webhook signature or envelope is invalid.', 401);
   for (const name of ['webhook-id','webhook-timestamp','webhook-signature','content-type']) {
@@ -86,11 +86,12 @@ export async function verifyCustomerWebhook(req, config, now = Date.now()) {
   if (body?.api_version !== 'v1' || body.api_version_date !== SANDBOX_WHOP_VERSION || body.account_id !== config.accountId || body.type !== 'payment.succeeded') invalid();
   // Billing subscriptions and unrelated account events are acknowledged but
   // ignored, so this new endpoint cannot write orders for existing tier sales.
-  if (body.data?.metadata?.mulch_flow !== SANDBOX_FLOW) return { ignored: true };
+  const flow = body.data?.metadata?.mulch_flow;
+  if (!allowedFlows.includes(flow)) return { ignored: true };
   const paymentId = body.data?.id; const checkoutId = body.data?.metadata?.mulch_checkout_id;
   if (!/^pay_[A-Za-z0-9]+$/.test(paymentId || '') || body.data.account_id !== config.accountId) invalid();
   uuid(checkoutId);
-  return { id, paymentId, checkoutId, metadata: body.data.metadata, hash: digest(JSON.stringify([body.type, body.account_id, paymentId, checkoutId, body.data.checkout_configuration_id, body.data.metadata])) };
+  return { id, paymentId, checkoutId, metadata: body.data.metadata, ...(allowedFlows.length > 1 ? { flow } : {}), hash: digest(JSON.stringify([body.type, body.account_id, paymentId, checkoutId, body.data.checkout_configuration_id, body.data.metadata])) };
 }
 export function createSandboxCustomerCheckout({ pool, env, models, shopify, entitlements, whop: suppliedWhop, orders: suppliedOrders } = {}) {
   const enabled = sandboxCustomerEnabled(env); const config = sandboxWhopConfiguration(env);
@@ -285,7 +286,10 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
     return recoverOnce(row,a.attemptId,false,true,user);
   }
   async function receive(req) {
-    requireReady(); const event = await verifyCustomerWebhook(req, config);
+    return receiveVerified(await verifyCustomerWebhook(req, config));
+  }
+  async function receiveVerified(event) {
+    requireReady();
     if (event.ignored) return { ignored: true };
     return locked(event.checkoutId, async client => {
       const attempt = (await client.query('SELECT * FROM mulch_sandbox_customer_checkouts WHERE id=$1', [event.checkoutId])).rows[0];
@@ -319,5 +323,5 @@ export function createSandboxCustomerCheckout({ pool, env, models, shopify, enti
     } finally { inFlight.delete(id); }
   }
   return Object.freeze({ enabled, configured: config.configured, status, create, process, recoverOnce, runCorrectedVerification,
-    diagnoseOnce: (row, id) => recoverOnce(row, id, true), receive });
+    diagnoseOnce: (row, id) => recoverOnce(row, id, true), receive, receiveVerified });
 }

@@ -102,16 +102,24 @@ try {
       await pool.query(await readFile(new URL('../server/migrations/004_sandbox_customer_checkout.sql', import.meta.url), 'utf8'));
       console.log('Installed isolated sandbox customer checkout schema; no payment or order operation performed.');
     }
+    const cartSchema = await pool.query('SELECT 1 FROM mulch_schema_migrations WHERE version=5');
+    if (!cartSchema.rows.length) {
+      if (process.env.APPLY_MULCH_SCHEMA !== 'yes') throw new Error('Sandbox real-cart schema requires explicit APPLY_MULCH_SCHEMA=yes.');
+      await pool.query(await readFile(new URL('../server/migrations/005_sandbox_cart_checkout.sql', import.meta.url), 'utf8'));
+      console.log('Installed isolated sandbox real-cart schema; no checkout, payment or order operation performed.');
+    }
   }
   const auth = sandboxAuth(createAuth({ pool, env: process.env }), pool);
   const entitlements = createEntitlements({ pool, env: process.env });
-  let approvedVerification;
+  let approvedVerification, resumeCart;
   const server = createApp({ pool, env: process.env, auth, entitlements,
-    onSandboxReady: checkout => { approvedVerification = () => checkout.runCorrectedVerification(); } });
+    onSandboxReady: checkout => { approvedVerification = () => checkout.runCorrectedVerification(); },
+    onSandboxCartReady: checkout => { if (checkout.configured) resumeCart = () => checkout.resumePending(); } });
   const port = Number(process.env.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid TCP port.');
   server.listen(port, '0.0.0.0', () => {
     console.log(`Mulch isolated Shopify sandbox ready on port ${port}. Account restricted to ${TARGET_EMAIL}; payment activation flags remain disabled.`);
+    if (resumeCart) setImmediate(() => { void resumeCart().catch(() => console.log('Pending sandbox cart work stopped safely; no checkout creation or uncertain order replay.')); });
     if (approvedVerification) setImmediate(() => {
       void approvedVerification().then(view => console.log('MULCH_APPROVED_TAG_CORRECTION_OUTCOME ' + JSON.stringify({
         approval: 'owner-2026-12-01T23:11:28Z', attemptId: view.id, state: view.state,

@@ -28,7 +28,7 @@ export function shopifyConfiguration(env = {}) {
     const key = Buffer.from(encoded, 'base64');
     if (key.length !== 32 || key.toString('base64') !== encoded || key.equals(Buffer.alloc(32)) || encoded === secret) return { configured: false };
     return { configured: true, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks`, clientId, secret, key,
-      sandboxOrderWrites: sandboxCustomerEnabled(env) };
+      sandboxOrderWrites: sandboxCustomerEnabled(env), sandboxCartQuotes: sandboxCustomerEnabled(env) };
   } catch { return { configured: false }; }
 }
 export function requireConfigured(config) {

@@ -10,7 +10,13 @@ import { Shell } from './components/Shell';
 import { AuthPage } from './pages/Auth';
 import { PurchasePage, StoreCreator } from './pages/Purchase';
 import { DashboardPage } from './pages/Dashboard';
+import { SandboxCartCustomer } from './pages/SandboxCartCheckout';
+import { sandboxBilling } from './lib/billing-links';
 export function App() {
+  const path = usePath();
+  return sandboxBilling && /^\/checkout\/sandbox\/[0-9a-f-]{36}$/.test(path) ? <SandboxCartCustomer /> : <MerchantApp />;
+}
+function MerchantApp() {
   const path = usePath(); const generation = useRef(0); const pollPending = useRef(false);
   const [session, setSession] = useState<Session | null>(null); const [access, setAccess] = useState<Access | null>(null);
   const [config, setConfig] = useState<PublicConfig | null>(null); const [stores, setStores] = useState<Store[]>([]); const [storeId, setStoreId] = useState('');

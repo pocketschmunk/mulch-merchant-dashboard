@@ -30,15 +30,16 @@ export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expected
         callback.protocol !== 'https:' || callback.origin !== expected.origin || callback.username || callback.password ||
         callback.pathname !== '/api/shopify/callback' || callback.search || callback.hash) return null;
     // Production stays read-only. The guarded test build may request exactly
-    // both existing reads plus write_orders, for this public app identity only.
+    // both reads plus write_orders and optionally write_draft_orders, for this app only.
     const scope = url.searchParams.get('scope');
     if (scope !== null) {
       const scopes = scope.split(',');
       const allowed = sandboxShopifyOrderWrites(shopDomain, expectedOrigin, sandboxEnabled)
-        ? ['read_products', 'read_orders', 'write_orders'] : ['read_products', 'read_orders'];
+        ? ['read_products', 'read_orders', 'write_orders', 'write_draft_orders'] : ['read_products', 'read_orders'];
       if (!scope || scopes.some(item => !allowed.includes(item))) return null;
-      if (scopes.includes('write_orders') && (scopes.length !== 3 || new Set(scopes).size !== 3
+      if ((scopes.includes('write_orders') || scopes.includes('write_draft_orders')) && (![3, 4].includes(scopes.length) || new Set(scopes).size !== scopes.length
           || !scopes.includes('read_products') || !scopes.includes('read_orders')
+          || !scopes.includes('write_orders') || (scopes.length === 4 && !scopes.includes('write_draft_orders'))
           || url.searchParams.get('client_id') !== SANDBOX_SHOPIFY_CLIENT_ID)) return null;
     }
     return value; // Continue to the exact trusted server URL; never construct a checkout fallback.

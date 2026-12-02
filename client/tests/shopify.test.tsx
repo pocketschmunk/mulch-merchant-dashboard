@@ -105,6 +105,10 @@ test('sandbox reconnect accepts only the exact approved app/shop/origin and comp
   const url = make();
   assert.equal(safeShopifyOAuthUrl(url, sandboxShop, sandboxOrigin, true), url);
   assert.equal(safeShopifyOAuthUrl(make({ scope: 'write_orders,read_orders,read_products' }), sandboxShop, sandboxOrigin, true), make({ scope: 'write_orders,read_orders,read_products' }));
+  const cart = make({ scope: 'read_products,read_orders,write_orders,write_draft_orders' });
+  assert.equal(safeShopifyOAuthUrl(cart, sandboxShop, sandboxOrigin, true), cart);
+  assert.equal(safeShopifyOAuthUrl(cart, sandboxShop, sandboxOrigin, false), null);
+  assert.equal(safeShopifyOAuthUrl(make({ scope: 'read_products,read_orders,write_draft_orders' }), sandboxShop, sandboxOrigin, true), null);
   assert.equal(safeShopifyOAuthUrl(url, sandboxShop, sandboxOrigin, false), null);
   assert.equal(safeShopifyOAuthUrl(url, sandboxShop, sandboxOrigin), null, 'Unflagged SSR/default build stays read-only');
   assert.equal(safeShopifyOAuthUrl(make({ client_id: 'foreign-app' }), sandboxShop, sandboxOrigin, true), null);

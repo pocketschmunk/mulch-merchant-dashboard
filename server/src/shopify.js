@@ -3,6 +3,7 @@ import { AppError, fail, uuid } from './security.js';
 import { API_VERSION, SCOPES, digest, opaque, validOpaque, exactShop, shopifyConfiguration, requireConfigured, validateOAuth, encryptToken, decryptToken, signedWebhook } from './shopify-security.js';
 import { createProvider, SHOP_QUERY, tokenPair, shopIdentity, snapshot, remaining, providerFail, safeProviderError } from './shopify-provider.js';
 import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purgeShopPrivacy } from './shopify-privacy.js';
+import { redactSandboxCartData } from './sandbox-cart-privacy.js';
 
 const iso = value => value ? new Date(value).toISOString() : null;
 const safeMessages = new Set([
@@ -18,9 +19,9 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
   if (!pool?.query || !pool?.connect || !models?.storeRow) throw new TypeError('A PostgreSQL pool and paid-owned store models are required.');
   const config = shopifyConfiguration(env);
   const provider = createProvider(config, transport);
-  const allowedScopes = config.sandboxOrderWrites ? [...SCOPES, 'write_orders'] : [...SCOPES];
-  const identityOf = (data, shop) => shopIdentity(data, shop, config.sandboxOrderWrites);
-  const pairOf = raw => tokenPair(raw, config.sandboxOrderWrites);
+  const allowedScopes = [...SCOPES, ...(config.sandboxOrderWrites ? ['write_orders'] : []), ...(config.sandboxOrderWrites && config.sandboxCartQuotes ? ['write_draft_orders'] : [])];
+  const identityOf = (data, shop) => shopIdentity(data, shop, config.sandboxOrderWrites, config.sandboxCartQuotes);
+  const pairOf = raw => tokenPair(raw, config.sandboxOrderWrites, config.sandboxCartQuotes);
 
   function binding(session) {
     if (!session?.user?.id || !validOpaque(session.csrfToken)) fail('unauthenticated', 'Sign in to the initiating verified Mulch session.', 401);
@@ -213,6 +214,22 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       return work({ shop: row.shop_domain, shopId: current.shop_id, token, deadline });
     });
   }
+  async function withSandboxCartAccess(row, work, { quote = false } = {}) {
+    requireConfigured(config);
+    if (!config.sandboxOrderWrites || !config.sandboxCartQuotes || row.shop_domain !== 'mulch-integration-test.myshopify.com') fail('sandbox_cart_disabled', 'The real-cart sandbox is disabled.', 409);
+    return locked(row.shop_domain, async client => {
+      await tx(client, () => models.storeRow(row.owner_id, row.id, client, true));
+      const current = await connection(client, row.id);
+      if (!current || current.owner_id !== row.owner_id || current.shop_id !== 'gid://shopify/Shop/84411351291' || current.shop_domain !== row.shop_domain) fail('sandbox_shop_invalid', 'The exact development-store identity is required.', 409);
+      const deadline = Date.now() + 30000;
+      const token = await accessToken(client, null, current, deadline);
+      const identity = identityOf(await provider.read(row.shop_domain, token, SHOP_QUERY, {}, deadline), row.shop_domain);
+      if (identity.id !== current.shop_id) fail('sandbox_shop_invalid', 'The exact development-store identity is required.', 409);
+      if (quote && (!identity.scopes.includes('write_draft_orders') || !identity.scopes.includes('write_orders'))) fail('sandbox_cart_scope_required', 'Approve write_draft_orders on the Shopify test store, then reconnect Shopify. Live payments remain disabled.', 409);
+      await models.storeRow(row.owner_id, row.id, client);
+      return work({ shop: row.shop_domain, shopId: current.shop_id, token, deadline });
+    });
+  }
   async function sync(session, row) {
     requireConfigured(config); const shop = exactShop(row.shop_domain); const startedAt = Date.now();
     return locked(shop, async client => {
@@ -292,6 +309,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       const pendingPrivacyAction = event.topic === 'customers/data_request' ? await queuePrivacyRequest(client, config, event, bound) : false;
       if (event.topic === 'customers/redact') await redactCustomerOrders(client, config, event, bound, deadline);
       if (event.topic === 'shop/redact') await purgeShopPrivacy(client, event);
+      if (event.topic === 'shop/redact' && config.sandboxCartQuotes && bound?.store_id) await redactSandboxCartData(client, bound.store_id);
       if (['app/uninstalled', 'shop/redact'].includes(event.topic)) {
         const current = bound;
         if (current) {
@@ -311,5 +329,5 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       } : {}) };
     }));
   }
-  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, products: row => list(row, 'products'), orders: row => list(row, 'orders'), webhook, withSandboxOrderAccess });
+  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, products: row => list(row, 'products'), orders: row => list(row, 'orders'), webhook, withSandboxOrderAccess, withSandboxCartAccess });
 }

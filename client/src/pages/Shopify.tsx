@@ -6,6 +6,7 @@ import { canSyncShopify, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, shopifyAmount, 
 import type { ShopifyView } from '../lib/shopify';
 import { Badge, Empty, Loading, Metric, Notice, Panel } from '../components/UI';
 import { SandboxCheckout } from './SandboxCheckout';
+import { SandboxCartBuilder } from './SandboxCartCheckout';
 
 type Operation = 'loading' | 'syncing' | 'connecting' | null;
 
@@ -145,5 +146,6 @@ export function ShopifyIntegration({ store, csrf, api }: { store: Store; csrf: s
   return <div className="stack"><ShopifyPanel shopDomain={store.shopDomain} view={view} operation={operation} error={error} message={message}
     onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />
     <SandboxCheckout store={store} csrf={csrf} api={api} />
+    <SandboxCartBuilder store={store} csrf={csrf} api={api} />
   </div>;
 }

@@ -135,7 +135,10 @@ export function createProvider(config, transport) {
 export function grantedScopes(value, sandboxOrderWrites = false, sandboxCartQuotes = false) {
   const list = typeof value === 'string' ? value.split(',').map(scope => scope.trim()) : value;
   const allowed = [...SCOPES, ...(sandboxOrderWrites ? ['write_orders'] : []), ...(sandboxOrderWrites && sandboxCartQuotes ? ['write_draft_orders'] : [])];
-  if (!Array.isArray(list) || new Set(list).size !== list.length || list.some(scope => !allowed.includes(scope))
+  // Shopify includes read_draft_orders with write_draft_orders. It is not a
+  // separately requested grant and never authorizes a write on its own.
+  const implicitDraftRead = sandboxOrderWrites && sandboxCartQuotes && Array.isArray(list) && list.includes('write_draft_orders');
+  if (!Array.isArray(list) || new Set(list).size !== list.length || list.some(scope => !allowed.includes(scope) && !(implicitDraftRead && scope === 'read_draft_orders'))
     || !list.includes('read_products') || (!list.includes('read_orders') && !(sandboxOrderWrites && list.includes('write_orders')))) providerFail('shopify_scope_invalid');
   return allowed.filter(scope => list.includes(scope));
 }

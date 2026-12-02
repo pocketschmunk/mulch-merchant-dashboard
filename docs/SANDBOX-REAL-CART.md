@@ -4,7 +4,9 @@ This build is for the existing isolated Mulch Render sandbox and `mulch-integrat
 
 ## Owner setup
 
-Open https://mulch-merchant-dashboard-sandbox.onrender.com/dashboard/settings/shopify using the existing sandbox account. In **Native cart sandbox · fake payment only**, approve the additional optional `write_draft_orders` permission. This is Shopify’s native calculation permission; the app uses `draftOrderCalculate`, which does not create or save a draft order. The required app scopes remain `read_orders` and `read_products`; `write_orders` remains the existing optional test-order grant.
+Open https://mulch-merchant-dashboard-sandbox.onrender.com/dashboard/settings/shopify using the existing sandbox account. The exact test store's native `write_draft_orders` grant was independently confirmed on December 2, 2026 at 00:48:52 UTC. Do not approve it again or purchase a plan on the production return screen; return to the sandbox and press **Reconnect Shopify** after the scope-normalization correction is deployed.
+
+For a new installation that lacks the grant, **Native cart sandbox · fake payment only** offers the additional optional `write_draft_orders` permission. This is Shopify’s native calculation permission; the app uses `draftOrderCalculate`, which does not create or save a draft order. The required app scopes remain `read_orders` and `read_products`; `write_orders` remains the existing optional test-order grant. Shopify may return the included `read_draft_orders` handle too. The server accepts that included handle only alongside `write_draft_orders` with both sandbox switches enabled, then saves the existing canonical scope list; standalone read permission and production scope broadening remain rejected.
 
 The direct permission link is https://admin.shopify.com/store/mulch-integration-test/oauth/install?client_id=5698be458c8eb8f8e30fe2b4cb493fdb&optional_scopes=write_draft_orders. It opens a separate tab. After approving, return to the original sandbox tab and press **Reconnect Shopify**. The existing app return URL is the production dashboard, so do not use that screen to continue sandbox testing. No new API key or password is required by this feature. Readiness is confirmed by current server/store evidence, not by merely opening the permission link.
 
@@ -30,7 +32,7 @@ The first payment reservation checks quote validity at database wall-clock time 
 
 ## Evidence boundary
 
-The new provider adapters, PostgreSQL durability fixtures, route guards and UI helpers passed focused local/mock checks, and the sandbox bundle compiled. This does not yet prove an actual native cart quote, fresh fake purchase, signed delivery or matching variant/shipping/tax/discount TEST order. The earlier fixed USD10 acceptance proves only that fixed contract. The owner scope grant and a fresh bounded cart purchase remain the next native acceptance steps. Production merchant distribution/protected customer data, connected merchant payment routing, usage fees, refunds, subscriptions/renewals and live launch remain separate work.
+The new provider adapters, PostgreSQL durability fixtures, route guards and UI helpers passed focused local/mock checks, and the sandbox bundle compiled. The exact native quote permission is now confirmed, including Shopify's included read handle. This does not yet prove refreshed runtime token/scope evidence, an actual native cart quote, fresh fake purchase, signed delivery or matching variant/shipping/tax/discount TEST order. The earlier fixed USD10 acceptance proves only that fixed contract. Runtime reconnect and a fresh bounded cart purchase remain the next native acceptance steps. Production merchant distribution/protected customer data, connected merchant payment routing, usage fees, refunds, subscriptions/renewals and live launch remain separate work.
 
 ## Sources
 

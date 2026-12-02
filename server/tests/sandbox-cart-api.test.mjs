@@ -53,6 +53,25 @@ test('draft calculation scopes require both sandbox scope switches; defaults rem
   assert.throws(() => shopIdentity(identity, 'mulch-integration-test.myshopify.com', true), error => error.code === 'shopify_scope_invalid');
 });
 
+test('native included draft-read scope normalizes only with the paired sandbox write grant', () => {
+  const native = ['read_orders', 'read_products', 'write_draft_orders', 'write_orders', 'read_draft_orders'];
+  const canonical = ['read_products', 'read_orders', 'write_orders', 'write_draft_orders'];
+  assert.deepEqual(grantedScopes(native, true, true), canonical);
+  const pair = { access_token: 'offline-test-access', refresh_token: 'offline-test-refresh', expires_in: 3600, refresh_token_expires_in: 86400, scope: native.join(',') };
+  assert.deepEqual(tokenPair(pair, true, true).scopes, canonical);
+  const identity = { shop: { id: 'gid://shopify/Shop/84411351291', myshopifyDomain: 'mulch-integration-test.myshopify.com' },
+    currentAppInstallation: { accessScopes: native.map(handle => ({ handle })) } };
+  assert.deepEqual(shopIdentity(identity, 'mulch-integration-test.myshopify.com', true, true).scopes, canonical);
+  for (const args of [[], [true], [false, true], [true, false]]) {
+    assert.throws(() => grantedScopes(native, ...args), error => error.code === 'shopify_scope_invalid');
+    assert.throws(() => tokenPair(pair, ...args), error => error.code === 'shopify_scope_invalid');
+    assert.throws(() => shopIdentity(identity, 'mulch-integration-test.myshopify.com', ...args), error => error.code === 'shopify_scope_invalid');
+  }
+  for (const invalid of [native.filter(scope => scope !== 'write_draft_orders'), [...native, 'read_draft_orders'], [...native, 'read_customers']]) {
+    assert.throws(() => grantedScopes(invalid, true, true), error => error.code === 'shopify_scope_invalid');
+  }
+});
+
 test('anonymous buyer capability permits only its own view, not merchant session or workspace', () => fixture(async request => {
   const view = await request(`/api/sandbox-cart/${id}/view`, { body: { token } });
   assert.equal(view.status, 200); assert.equal(view.data.id, id);

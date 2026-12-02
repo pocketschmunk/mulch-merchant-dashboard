@@ -22,6 +22,12 @@ Order creation is TEST-only, external TEST SUCCESS SALE, gateway `mulch_whop_san
 
 Before any order-create call the adapter reads exact native identity/scopes and searches full deterministic `sourceIdentifier` OR canonical short tag. `sandboxCartCheckoutReference(checkoutId)` returns `mulch-sandbox-cart-` plus a full SHA256 digest; `sandboxCartCheckoutOrderTag(checkoutId)` returns `mulch-sbx-cart-` plus the first 40 hex characters of that digest, exactly 55 characters. The cart-specific SHA256 namespace and marker/tag differ from the fixed adapter. One existing order must pass full exact monetary, item, shipping, tax, discount and TEST transaction proof. Multiple results, paging, tag collision, read failure or proof mismatch stop. A malformed or failed mutation is uncertain; the adapter never retries. Only a valid null-order native userErrors response is a known no-creation rejection. Address-bearing validation messages are suppressed; otherwise bounded messages use existing credential/PII scrubbing.
 
+### Native fictional-recipient correction — December 2, 2026
+
+The existing paid TEST order #1003 was created once with the correct item and USD32.95 total, but Shopify saved no shipping address. Its hash-verified quote contained the approved five-field fictional destination; the order mapper omitted `lastName`. Shopify's directly matching developer case explains that `orderCreate` can silently drop addresses without `lastName`, with no userErrors. `MailingAddressInput` supports that field. [17] [18]
+
+Only native order mapping adds the exported fixed `SANDBOX_CART_TEST_RECIPIENT_LAST_NAME = 'Sandbox Test'`. The quote, hash, input form, customer data and Whop metadata do not gain a name field. Caller-supplied names remain rejected. Proof now requires the exact fictional lastName and all five destination fields; firstName, address2, company and phone must remain null/empty. Missing or different addresses/names still fail closed. No billing address or customer record is created. This source correction never authorizes orderCreate replay or automatically repairs #1003; that existing order needs a separately approved address-only `orderUpdate`, followed by unchanged monetary/item/TEST proof.
+
 ## Sources
 
 ### Native catalog correction — December 2, 2026
@@ -46,6 +52,8 @@ Official exact-version references reviewed 2026-12-01. No Storefront estimated C
 [14]: https://shopify.dev/docs/api/admin-graphql/2026-10/objects/ProductVariant "Native online inventory and product variants"
 [15]: https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Product "Native active publication and selling plan restriction"
 [16]: https://shopify.dev/docs/api/admin-graphql/2026-10/objects/InventoryItem "Native requiresShipping tracking and product read scope"
+[17]: https://shopify.dev/docs/api/admin-graphql/2026-10/input-objects/MailingAddressInput "Native order shipping address and lastName input"
+[18]: https://community.shopify.dev/t/shippingaddress-and-billingaddress-are-not-saving-to-order-via-ordercreate/5413 "Shopify developer case on silent address omission without lastName"
 
 ## Transport and offline acceptance
 

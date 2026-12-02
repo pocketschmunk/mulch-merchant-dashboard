@@ -11,6 +11,8 @@ export const SANDBOX_CART_CONTRACT = Object.freeze({
 export const SANDBOX_CART_TEST_DESTINATION = Object.freeze({
   address1: '123 Sandbox Test Street', city: 'Beverly Hills', provinceCode: 'CA', countryCode: 'US', zip: '90210',
 });
+// Shopify orderCreate can silently omit an address without lastName. Never accept a caller-supplied name.
+export const SANDBOX_CART_TEST_RECIPIENT_LAST_NAME = 'Sandbox Test';
 const C = SANDBOX_CART_CONTRACT;
 const MARKER = 'mulch-whop-sandbox-cart';
 const MAX_BYTES = 256 * 1024;
@@ -351,7 +353,7 @@ function orderVariables(reference, q) {
       requiresShipping: l.requiresShipping, taxable: l.taxable, giftCard: false, taxLines: taxInputs(l.taxLines) })),
     shippingLines: s ? [{ title: s.title, ...(s.code !== null ? { code: s.code } : {}), ...(s.source !== null ? { source: s.source } : {}),
       priceSet: moneyBag(s.originalPrice), taxLines: taxInputs(s.taxLines) }] : [],
-    ...(q.destination !== null ? { shippingAddress: { ...q.destination } } : {}),
+    ...(q.destination !== null ? { shippingAddress: { ...q.destination, lastName: SANDBOX_CART_TEST_RECIPIENT_LAST_NAME } } : {}),
     ...(d ? { discountCode: d.kind === 'items-fixed' ? { itemFixedDiscountCode: { code: d.code, amountSet: moneyBag(d.amount) } }
       : { freeShippingDiscountCode: { code: d.code } } } : {}),
     transactions: [{ test: true, kind: 'SALE', status: 'SUCCESS', gateway: C.gateway, amountSet: moneyBag(q.total) }],
@@ -411,7 +413,8 @@ function proveOrder(n, reference, q) {
   else {
     const a = n.shippingAddress;
     if (!plain(a) || !same({ address1: a.address1, city: a.city, provinceCode: a.provinceCode, countryCode: a.countryCodeV2, zip: a.zip }, q.destination)
-      || ['address2', 'firstName', 'lastName', 'company', 'phone'].some(k => a[k] !== null && a[k] !== '')) fail('sandbox_cart_quote_invalid');
+      || a.lastName !== SANDBOX_CART_TEST_RECIPIENT_LAST_NAME
+      || ['address2', 'firstName', 'company', 'phone'].some(k => a[k] !== null && a[k] !== '')) fail('sandbox_cart_quote_invalid');
   }
   const tx = n.transactions?.[0];
   if (!Array.isArray(n.transactions) || n.transactions.length !== 1 || tx.test !== true || tx.kind !== 'SALE' || tx.status !== 'SUCCESS'

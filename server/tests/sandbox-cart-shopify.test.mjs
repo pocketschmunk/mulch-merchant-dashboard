@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createSandboxCartShopify, SANDBOX_CART_CONTRACT as C, SANDBOX_CART_TEST_DESTINATION as DEST,
+  SANDBOX_CART_TEST_RECIPIENT_LAST_NAME as RECIPIENT,
   sandboxCartCheckoutReference, sandboxCartCheckoutOrderTag,
   SANDBOX_CART_IDENTITY_QUERY as IDENTITY, SANDBOX_CART_CATALOG_QUERY as CATALOG,
   SANDBOX_CART_VARIANTS_QUERY as VARIANTS, SANDBOX_CART_CALCULATE_MUTATION as CALCULATE,
@@ -74,7 +75,7 @@ function orderFromQuote(q, overrides = {}) {
     currentShippingPriceSet: money(q.shipping), currentTotalDiscountsSet: money(q.totalDiscounts), totalOutstandingSet: money('0.00'), totalRefundedSet: money('0.00'),
     taxLines: q.taxLines.map(nativeTax), currentTaxLines: q.taxLines.map(nativeTax), discountCodes: q.discountCodes,
     discountApplications: conn(q._native.discount ? [{ __typename: 'DiscountCodeApplication', code: q.discountCodes[0] }] : []),
-    shippingAddress: q.destination ? { ...q.destination, countryCodeV2: q.destination.countryCode, address2: null, firstName: null, lastName: null, company: null, phone: null } : null,
+    shippingAddress: q.destination ? { ...q.destination, countryCodeV2: q.destination.countryCode, address2: null, firstName: null, lastName: RECIPIENT, company: null, phone: null } : null,
     shippingLines: conn(s ? [{ title: s.title, code: s.code, source: s.source, shippingRateHandle: null, isRemoved: false,
       originalPriceSet: money(s.originalPrice), discountedPriceSet: money(s.discountedPrice), taxLines: s.taxLines.map(nativeTax),
       discountAllocations: allocations(Math.round((Number(s.originalPrice) - Number(s.discountedPrice)) * 100)) }] : []),
@@ -113,7 +114,8 @@ test('strict context/cart/ref bounds fail before transport, and references are s
     await assert.rejects(h.adapter.catalog(bad), code('sandbox_shopify_input_invalid'));
   for (const bad of [cart({ customer: {} }), cart({ discountCodes: ['A', 'a'] }), cart({ lines: [{ variantId: VID, quantity: 21 }] }),
     cart({ lines: [{ variantId: VID, quantity: 1 }, { variantId: VID, quantity: 2 }] }), cart({ lines: [{ variantId: VID, quantity: 1, sellingPlanId: 'x' }] }),
-    cart({ destination: { ...DEST, firstName: 'Do not accept names' } }), cart({ lines: Array.from({ length: 11 }, (_, i) => ({ variantId: `gid://shopify/ProductVariant/${i + 1}`, quantity: 1 })) })])
+    cart({ destination: { ...DEST, firstName: 'Do not accept names' } }), cart({ destination: { ...DEST, lastName: RECIPIENT } }),
+    cart({ destination: { ...DEST, lastName: 'Do not accept names' } }), cart({ lines: Array.from({ length: 11 }, (_, i) => ({ variantId: `gid://shopify/ProductVariant/${i + 1}`, quantity: 1 })) })])
     await assert.rejects(h.adapter.quote(context(), bad), code('sandbox_shopify_input_invalid'));
   assert.equal(h.calls.length, 0);
   assert.match(REF, /^mulch-sandbox-cart-[0-9a-f]{64}$/); assert.equal(TAG.length, 55); assert.ok(TAG.length <= 55);
@@ -210,7 +212,37 @@ test('full native free-shipping code maps to supported input, original shipping 
   await h.adapter.create(context(), { checkoutId: CHECKOUT, quote: q });
   const v = h.calls.find(c => c.query === CREATE).variables;
   assert.deepEqual(v.order.discountCode, { freeShippingDiscountCode: { code: 'FREESHIP' } }); assert.deepEqual(v.order.shippingLines[0].priceSet, money('5.00'));
-  assert.deepEqual(v.order.shippingAddress, DEST); assert.equal(Object.hasOwn(v.order.shippingLines[0], 'shippingRateHandle'), false);
+  assert.deepEqual(v.order.shippingAddress, { ...DEST, lastName: 'Sandbox Test' }); assert.equal(Object.hasOwn(v.order.shippingLines[0], 'shippingRateHandle'), false);
+});
+
+test('native address mapping supplies a fixed fictional lastName; silent omission stays uncertain and the quote is unchanged', async () => {
+  let q;
+  const h = harness({ variants: [variant({ shipping: true })], handler(query, variables) {
+    if (query !== CREATE) return undefined;
+    const node = orderFromQuote(q);
+    // Native-shaped regression: orderCreate returns an order and no errors but drops a nameless address.
+    node.shippingAddress = variables.order.shippingAddress?.lastName ? node.shippingAddress : null;
+    return { data: { orderCreate: { userErrors: [], order: node } } };
+  } });
+  q = await getQuote(h, cart({ destination: { ...DEST }, shippingRateHandle: 'native-rate-1' }));
+  const before = JSON.stringify(q);
+  assert.equal(RECIPIENT, 'Sandbox Test');
+  assert.equal((await h.adapter.create(context(), { checkoutId: CHECKOUT, quote: q })).total, q.total);
+  assert.equal(JSON.stringify(q), before);
+  assert.deepEqual(q.destination, DEST);
+  assert.equal(Object.hasOwn(q.destination, 'lastName'), false);
+  assert.deepEqual(h.calls.find(c => c.query === CREATE).variables.order.shippingAddress, { ...DEST, lastName: 'Sandbox Test' });
+  for (const change of [n => { n.shippingAddress = null; }, n => { n.shippingAddress.lastName = null; },
+    n => { n.shippingAddress.lastName = ''; }, n => { n.shippingAddress.lastName = 'Different fictional name'; },
+    n => { n.shippingAddress.firstName = 'Do not accept names'; }]) {
+    const node = orderFromQuote(q); change(node);
+    const existing = harness({ lookupNodes: [node] });
+    await assert.rejects(existing.adapter.create(context(), { checkoutId: CHECKOUT, quote: q }), code('sandbox_shopify_conflict'));
+    assert.equal(count(existing, CREATE), 0);
+    const dropped = harness({ handler: query => query === CREATE ? { data: { orderCreate: { userErrors: [], order: node } } } : undefined });
+    await assert.rejects(dropped.adapter.create(context(), { checkoutId: CHECKOUT, quote: q }), code('sandbox_shopify_uncertain'));
+    assert.equal(count(dropped, CREATE), 1);
+  }
 });
 
 test('missing/inconsistent money, skipped/automatic/multiple discounts, alerts and unallocatable taxes all fail closed', async () => {

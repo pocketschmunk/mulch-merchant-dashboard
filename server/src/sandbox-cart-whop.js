@@ -86,7 +86,9 @@ function validateCheckout(value, bound) {
   if ((variant.trial_period_days != null && variant.trial_period_days !== 0)
     || (variant.billing_period != null && variant.billing_period !== 0)
     || (variant.renewal_price != null && !exactDecimal(variant.renewal_price, 0n))) invalidCheckout('recurring or trial terms');
-  if (Object.hasOwn(value, 'currency') && value.currency !== 'usd') invalidCheckout('checkout currency mismatch');
+  // Native payment-mode checkouts may return null here; variant.currency above
+  // remains the mandatory price currency. Reject any non-null conflicting value.
+  if (value.currency != null && value.currency !== 'usd') invalidCheckout('checkout currency mismatch');
   if (Object.hasOwn(value, 'redirect_url') && value.redirect_url !== `${SANDBOX_ORIGIN}/checkout/sandbox/${bound.id}`) invalidCheckout('buyer return URL mismatch');
   const purchaseUrl = sandboxPurchaseUrl(value.purchase_url);
   // The shared guard allows only Whop's sandbox origin. Bind its documented

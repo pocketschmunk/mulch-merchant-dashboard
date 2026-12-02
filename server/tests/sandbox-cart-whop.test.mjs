@@ -186,6 +186,30 @@ test('creation allows initially absent native IDs then verifies persisted IDs on
   assert.equal(calls.length, 4);
 });
 
+test('native payment-mode null checkout currency uses the mandatory exact USD variant, without changing the same request', async () => {
+  const a = attempt('32.95');
+  const value = checkout(a); value.currency = null;
+  delete value.variant.account_id; delete value.variant.account;
+  const { adapter, calls } = mock(value);
+  const expected = { id: a.checkout_configuration_id, variantId: a.variant_id, purchaseUrl: value.purchase_url };
+  assert.deepEqual(await adapter.create(a), expected);
+  assert.deepEqual(await adapter.create(a), expected);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].options.body, calls[1].options.body);
+  assert.equal(calls[0].options.headers['Idempotency-Key'], calls[1].options.headers['Idempotency-Key']);
+  assert.equal(JSON.parse(calls[0].options.body).variant.initial_price, 32.95);
+  const absent = structuredClone(value); delete absent.currency;
+  assert.deepEqual(await mock(absent).adapter.create(a), expected);
+  for (const currency of ['eur', 'USD', '', 0, false, {}, []]) {
+    await assert.rejects(mock({ ...value, currency }).adapter.create(a), rejected('sandbox_cart_checkout_invalid', /checkout currency mismatch/));
+  }
+  for (const currency of [null, undefined, 'eur', 'USD']) {
+    const wrong = structuredClone(value); wrong.variant.currency = currency;
+    await assert.rejects(mock(wrong).adapter.create(a), rejected('sandbox_cart_checkout_invalid', /billing, currency or exact gross mismatch/));
+  }
+  await assert.rejects(mock({ ...value, mode: 'setup' }).adapter.create(a), rejected('sandbox_cart_checkout_invalid', /mode or cart metadata mismatch/));
+});
+
 test('native checkout rejects account, metadata/cross-flow, checkout/variant, subscription/trial, currency and non-exact initial-price tampering', async () => {
   const a = attempt();
   const changes = [v => { v.account_id = 'biz_other'; }, v => { v.id = 'ch_other'; }, v => { v.id = 'pay_fake123'; },

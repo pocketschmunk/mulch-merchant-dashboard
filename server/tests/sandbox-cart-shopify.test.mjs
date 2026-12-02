@@ -184,6 +184,12 @@ test('shipping is two-phase: no handle is not ready, real available rate only, t
   assert.equal(q.ready, true); assert.equal(q.shipping, '5.00'); assert.equal(q.tax, '2.00'); assert.equal(q.total, '27.00');
   assert.equal(q.lines[0].taxLines[0].price, '1.60'); assert.equal(q.shippingLine.taxLines[0].price, '0.40');
   assert.deepEqual(h.calls.filter(c => c.query === CALCULATE).at(-1).variables.input.shippingLine, { shippingRateHandle: 'native-rate-1' });
+  assert.equal((await h.adapter.create(context(), { checkoutId: CHECKOUT, quote: q })).total, '27.00');
+  const nativeInput = h.calls.find(c => c.query === CREATE).variables.order;
+  assert.equal(nativeInput.taxesIncluded, false);
+  assert.deepEqual(nativeInput.lineItems[0].taxLines[0].priceSet, money('1.60'));
+  assert.deepEqual(nativeInput.shippingLines[0].taxLines[0].priceSet, money('0.40'));
+  assert.deepEqual(nativeInput.transactions[0].amountSet, money('27.00'));
   const invalid = harness({ variants: [variant({ shipping: true })] });
   await assert.rejects(invalid.adapter.quote(context(), cart({ destination: { ...DEST }, shippingRateHandle: 'invented' })), code('sandbox_cart_shipping_invalid'));
   assert.equal(count(invalid, CALCULATE), 1);
@@ -196,6 +202,7 @@ test('native discounts and included tax are preserved without changing original 
   const q = await getQuote(h, cart({ discountCodes: ['save'] }));
   assert.equal(q.taxesIncluded, true); assert.equal(q.subtotal, '18.00'); assert.equal(q.total, '18.00'); assert.equal(q.totalDiscounts, '2.00');
   assert.equal(q.lines[0].originalUnitPrice, '10.00'); assert.equal(q.lines[0].discountedTotal, '18.00');
+  assert.equal(q.tax, '1.33'); assert.equal(q.lines[0].taxLines[0].price, '1.33');
   assert.deepEqual(q._native, { apiVersion: '2026-10', discount: { kind: 'items-fixed', code: 'SAVE', amount: '2.00' } });
   const result = await h.adapter.create(context(), { checkoutId: CHECKOUT, quote: q }); assert.equal(result.test, true); assert.equal(result.total, q.total);
   const input = h.calls.find(c => c.query === CREATE).variables;
@@ -209,10 +216,56 @@ test('full native free-shipping code maps to supported input, original shipping 
   const h = harness({ variants: [variant({ shipping: true, taxable: true })] });
   const q = await getQuote(h, cart({ discountCodes: ['FREESHIP'], destination: { ...DEST }, shippingRateHandle: 'native-rate-1' }));
   assert.equal(q.shipping, '0.00'); assert.equal(q.shippingLine.originalPrice, '5.00'); assert.equal(q.totalDiscounts, '5.00');
+  assert.equal(q.tax, '1.60'); assert.equal(q.total, '21.60'); assert.deepEqual(q.shippingLine.taxLines, []);
   await h.adapter.create(context(), { checkoutId: CHECKOUT, quote: q });
   const v = h.calls.find(c => c.query === CREATE).variables;
   assert.deepEqual(v.order.discountCode, { freeShippingDiscountCode: { code: 'FREESHIP' } }); assert.deepEqual(v.order.shippingLines[0].priceSet, money('5.00'));
+  assert.deepEqual(v.order.shippingLines[0].taxLines, []); assert.deepEqual(v.order.lineItems[0].taxLines[0].priceSet, money('1.60'));
   assert.deepEqual(v.order.shippingAddress, { ...DEST, lastName: 'Sandbox Test' }); assert.equal(Object.hasOwn(v.order.shippingLines[0], 'shippingRateHandle'), false);
+});
+
+test('single-line quantity twenty retains one fixed item discount and exact included line/shipping taxes', async () => {
+  const h = harness({ variants: [variant({ shipping: true, taxable: true })], quoteOptions: { included: true } });
+  const q = await getQuote(h, cart({ lines: [{ variantId: VID, quantity: 20 }], discountCodes: ['SAVE'], destination: { ...DEST }, shippingRateHandle: 'native-rate-1' }));
+  const before = structuredClone(q);
+  assert.equal(q.lines[0].quantity, 20); assert.equal(q.lines[0].originalUnitPrice, '10.00'); assert.equal(q.lines[0].discountedTotal, '198.00');
+  assert.equal(q.totalDiscounts, '2.00'); assert.equal(q.subtotal, '198.00'); assert.equal(q.shipping, '5.00');
+  assert.equal(q.taxesIncluded, true); assert.equal(q.tax, '15.04'); assert.equal(q.total, '203.00');
+  assert.equal(q.lines[0].taxLines[0].price, '14.67'); assert.equal(q.shippingLine.taxLines[0].price, '0.37');
+  assert.equal((await h.adapter.create(context(), { checkoutId: CHECKOUT, quote: q })).total, '203.00');
+  const input = h.calls.find(c => c.query === CREATE).variables.order;
+  assert.equal(input.lineItems[0].quantity, 20); assert.deepEqual(input.lineItems[0].priceSet, money('10.00'));
+  assert.deepEqual(input.discountCode, { itemFixedDiscountCode: { code: 'SAVE', amountSet: money('2.00') } });
+  assert.equal(input.taxesIncluded, true); assert.deepEqual(input.lineItems[0].taxLines[0].priceSet, money('14.67'));
+  assert.deepEqual(input.shippingLines[0].priceSet, money('5.00')); assert.deepEqual(input.shippingLines[0].taxLines[0].priceSet, money('0.37'));
+  assert.deepEqual(input.transactions[0].amountSet, money('203.00')); assert.equal(count(h, CREATE), 1);
+  assert.deepEqual(q, before);
+});
+
+test('balanced partial-shipping, combined-class and order-only discount allocations are rejected before TEST creation', async () => {
+  const shippingCart = discountCode => cart({ discountCodes: [discountCode], destination: { ...DEST }, shippingRateHandle: 'native-rate-1' });
+  const cases = [
+    { name: 'partial shipping discount', input: shippingCart('FREESHIP'), shipping: true, reason: 'discount_allocation', modify(n, input) {
+      if (!input.shippingLine) return;
+      n.shippingLine.discountedPriceSet = money('3.00'); n.totalShippingPriceSet = money('3.00');
+      n.totalDiscountsSet = money('2.00'); n.platformDiscounts[0].totalAmountPriceSet = money('2.00'); n.totalPriceSet = money('23.00');
+    } },
+    { name: 'one code combining product and shipping discounts', input: shippingCart('SAVE'), shipping: true, reason: 'discount_shape', modify(n, input) {
+      if (!input.shippingLine) return;
+      n.shippingLine.discountedPriceSet = money('3.00'); n.totalShippingPriceSet = money('3.00');
+      n.totalDiscountsSet = money('4.00'); n.platformDiscounts[0].totalAmountPriceSet = money('4.00'); n.totalPriceSet = money('21.00');
+      n.platformDiscounts[0].discountClasses = ['PRODUCT', 'SHIPPING'];
+    } },
+    { name: 'order-level subtotal discount without line allocation', input: cart({ discountCodes: ['SAVE'] }), shipping: false, reason: 'order_discount_allocation', modify(n) {
+      n.lineItems[0].discountedTotalSet = money('20.00'); n.lineItems[0].totalDiscountSet = money('0.00');
+      n.platformDiscounts[0].discountClasses = ['ORDER'];
+    } },
+  ];
+  for (const item of cases) {
+    const h = harness({ variants: [variant({ shipping: item.shipping })], quoteOptions: { modify: item.modify } });
+    await assert.rejects(h.adapter.quote(context(), item.input), e => code('sandbox_cart_unsupported')(e) && e.details.reason === item.reason, item.name);
+    assert.equal(count(h, CALCULATE), item.shipping ? 2 : 1, item.name); assert.equal(count(h, CREATE), 0, item.name);
+  }
 });
 
 test('native address mapping supplies a fixed fictional lastName; silent omission stays uncertain and the quote is unchanged', async () => {

@@ -10,7 +10,7 @@ import {
   CART_POLL_LIMIT_MS, CART_VIEW_INTERVAL_MS, captureSandboxCartToken, isSandboxCartQuote, isSandboxCartToken,
   isSandboxCartView, requestSandboxCartBuyer, safeSandboxCartCustomerUrl, safeSandboxCheckoutUrl,
   sandboxCartAmount, sandboxCartCanPay, sandboxCartIdFromPath, sandboxCartQuoteInput,
-  sandboxCartQuoteUsable, sandboxCartShouldPoll, sandboxCartTokenKey,
+  sandboxCartPaymentTarget, sandboxCartQuoteUsable, sandboxCartShouldPoll, sandboxCartTokenKey,
 } from '../src/lib/sandbox-cart';
 import type { SandboxCartCatalog, SandboxCartQuote, SandboxCartQuoteInput, SandboxCartStatus, SandboxCartView } from '../src/lib/sandbox-cart';
 import { SandboxCartBuilder, SandboxCartBuilderPanel, SandboxCartCustomer, SandboxCartCustomerPanel, SandboxCartCustomerQuoteEditor } from '../src/pages/SandboxCartCheckout';
@@ -295,4 +295,62 @@ test('Liquid handoff is explicit, reuses unknown start request and resolves rela
   assert.equal(submissions.length, 2); assert.equal(submissions[0].init?.body, submissions[1].init?.body);
   assert.deepEqual(JSON.parse(String(submissions[0].init?.body)), { storeId: 'fixture-store', requestId: 'fixture-request', lines: [{ variantId, quantity: 2 }] });
   assert.deepEqual(assigned, [`${origin}/checkout/sandbox/fixture-cart#token=${token}`]);
+});
+
+test('same-tab payment needs exact storage readback; silent writes, denial and another cart use a protected new tab', () => {
+  const location = { hash: `#token=${token}`, pathname: '/checkout/sandbox/fixture-cart' };
+  const silent = { getItem: () => null, setItem: noop, removeItem: noop };
+  const capture = captureSandboxCartToken('fixture-cart', { location, history: { replaceState: noop }, storage: silent });
+  assert.equal(capture.token, token); assert.equal(capture.persistent, false);
+  const retained = { token, persistent: true };
+  const storage = { getItem: (key: string) => key === sandboxCartTokenKey('fixture-cart') ? token : null };
+  assert.equal(sandboxCartPaymentTarget('fixture-cart', retained, storage), '_self');
+  for (const result of [sandboxCartPaymentTarget('fixture-cart', capture, storage),
+    sandboxCartPaymentTarget('other-cart', retained, storage), sandboxCartPaymentTarget('fixture-cart', null, storage),
+    sandboxCartPaymentTarget('fixture-cart', retained), sandboxCartPaymentTarget('fixture-cart', retained, silent),
+    sandboxCartPaymentTarget('fixture-cart', retained, { getItem: () => 'x'.repeat(43) }),
+    sandboxCartPaymentTarget('fixture-cart', retained, { getItem: () => { throw new Error('denied'); } })]) {
+    assert.equal(result, '_blank');
+  }
+});
+
+test('same-tab return restores only its own stored token and issues only an explicit view request', async () => {
+  const calls: { url: string; init?: RequestInit }[] = [], original = globalThis.fetch;
+  const storage = { getItem: (key: string) => key === sandboxCartTokenKey(view.id) ? token : null };
+  const capture = captureSandboxCartToken(view.id, { location: { hash: '', pathname: `/checkout/sandbox/${view.id}` },
+    history: { replaceState: noop }, storage: { ...storage, setItem: noop, removeItem: noop } });
+  assert.deepEqual(capture, { token, persistent: true });
+  assert.equal(sandboxCartPaymentTarget(view.id, capture, storage), '_self');
+  globalThis.fetch = (async (input, init) => { calls.push({ url: String(input), init });
+    return new Response(JSON.stringify(view), { status: 200 }); }) as typeof fetch;
+  try {
+    await requestSandboxCartBuyer(view.id, 'view', capture.token!);
+    assert.equal(calls.length, 1); assert.equal(calls[0].url, `/api/sandbox-cart/${view.id}/view`);
+    assert.equal(calls[0].init?.credentials, 'omit'); assert.doesNotMatch(calls[0].url, /token|pay|quote|reconcile/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('payment navigation and missing-return-token copy do not infer success or expose tokens', () => {
+  const ready = { ...view, state: 'checkout_ready', purchaseUrl: 'https://sandbox.whop.com/checkout/fixture' };
+  const same = customer({ view: ready, paymentTarget: '_self' });
+  assert.match(same, /target="_self" rel="noopener noreferrer" referrerPolicy="no-referrer"/);
+  assert.match(same, /Whop opens in this tab/); assert.doesNotMatch(same, /#token=|\?token=|TEST purchase confirmed/);
+  assert.match(customer({ view: ready }), /Keep this original Mulch tab open/);
+  const missing = customer({ view: null, hasToken: false });
+  assert.match(missing, /Return to your original checkout tab/); assert.match(missing, /does not mean payment failed/);
+  assert.match(missing, /Do not pay again or start another cart/); assert.doesNotMatch(missing, /<a\b|TEST order confirmed/);
+  assert.match(button(missing, 'Refresh checkout status'), /disabled/);
+});
+
+test('confirmed TEST order hides payment actions, expired-quote and stopped-polling noise', () => {
+  const done = { ...view, state: 'order_created', quote: { ...quote, expiresAt: '2000-01-01T00:00:00Z' },
+    order: { id: 'fixture-order', test: true, total: '28.00', currencyCode: 'USD' } };
+  const html = customer({ view: done, pollStopped: true });
+  assert.match(html, /TEST purchase confirmed/); assert.match(html, /TEST order confirmed by server/);
+  assert.doesNotMatch(html, /Get fake payment link|Open fake Whop payment|The quote expired|Automatic status refresh has stopped/);
+  assert.doesNotMatch(customer({ view: { ...done, order: { ...done.order, test: false } } }), /TEST purchase confirmed/);
+  const draft = { ...view, quote: null, cart };
+  const editor = renderToStaticMarkup(<SandboxCartCustomerQuoteEditor view={draft} onQuote={async () => {}} />);
+  assert.equal((editor.match(/readOnly=""/g) ?? []).length, 5);
+  assert.match(editor, /Use fictional US test destination/);
 });

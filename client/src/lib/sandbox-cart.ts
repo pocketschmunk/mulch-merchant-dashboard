@@ -191,6 +191,7 @@ export function captureSandboxCartToken(id: string, env: TokenEnvironment): Sand
     try {
       if (!env.storage) throw new Error('Storage unavailable');
       env.storage.setItem(key, match[1]);
+      if (env.storage.getItem(key) !== match[1]) throw new Error('Storage not retained');
       return { token: match[1], persistent: true };
     } catch {
       return { token: match[1], persistent: false, message: 'Session storage is unavailable. Keep this page open while paying; returning in another page will require your original private link.' };
@@ -201,6 +202,15 @@ export function captureSandboxCartToken(id: string, env: TokenEnvironment): Sand
     if (isSandboxCartToken(token)) return { token, persistent: true };
   } catch { /* Missing storage is handled by the same safe notice. */ }
   return { token: null, persistent: false, message: 'Your private checkout capability is missing in this tab. Reopen your original private checkout link. No account or membership is needed.' };
+}
+
+// Recheck the exact tab-local entry on the explicit payment click. No capability
+// is passed to Whop, another tab, a URL query, cookies or localStorage.
+export function sandboxCartPaymentTarget(id: string, capture: SandboxCartTokenCapture | null,
+  storage?: Pick<Storage, 'getItem'>): '_self' | '_blank' {
+  if (!isSandboxCartId(id) || !capture?.persistent || !isSandboxCartToken(capture.token)) return '_blank';
+  try { return storage?.getItem(sandboxCartTokenKey(id)) === capture.token ? '_self' : '_blank'; }
+  catch { return '_blank'; }
 }
 
 export type SandboxCartBuyerAction = 'view' | 'pay' | 'quote' | 'reconcile';

@@ -9,7 +9,7 @@ import {
   captureSandboxCartToken, isSandboxCartId, isSandboxCartQuote, isSandboxCartView, requestSandboxCartBuyer,
   safeSandboxCartCustomerUrl, safeSandboxCheckoutUrl, sandboxCartAmount, sandboxCartCanPay,
   sandboxCartIdFromPath, sandboxCartQuoteInput, sandboxCartQuoteUsable, sandboxCartReady,
-  sandboxCartShouldPoll, sandboxCartUncertain,
+  sandboxCartPaymentTarget, sandboxCartShouldPoll, sandboxCartUncertain,
 } from '../lib/sandbox-cart';
 import type {
   SandboxCartCatalog, SandboxCartCreated, SandboxCartDestination, SandboxCartLine, SandboxCartQuote,
@@ -257,11 +257,13 @@ export function SandboxCartBuilder(props: BuilderProps) {
 }
 
 export function SandboxCartCustomerPanel({ view, hasToken, error = '', notice = '', busy = false, pollStopped = false,
-  quoteDirty = false, canRetryPay = false, onRefresh, onPay, children }: {
+  quoteDirty = false, canRetryPay = false, paymentTarget = '_blank', onPaymentOpen, onRefresh, onPay, children }: {
   view: SandboxCartView | null; hasToken: boolean; error?: string; notice?: string; busy?: boolean;
   pollStopped?: boolean; quoteDirty?: boolean; canRetryPay?: boolean; onRefresh?: () => void; onPay?: () => void; children?: ReactNode;
+  paymentTarget?: '_self' | '_blank'; onPaymentOpen?: () => '_self' | '_blank';
 }) {
   const uncertain = sandboxCartUncertain(view?.state);
+  const confirmed = view?.state === 'order_created' && view.order?.test === true;
   const canPay = hasToken && !quoteDirty && (sandboxCartCanPay(view) || (canRetryPay && view?.state === 'creating' && !view.order));
   const paymentUrl = canPay && view?.state === 'checkout_ready' ? safeSandboxCheckoutUrl(view.purchaseUrl) : null;
   return <div className="gate-page">
@@ -270,21 +272,23 @@ export function SandboxCartCustomerPanel({ view, hasToken, error = '', notice = 
       <div className="page-heading"><div><span className="eyebrow">CUSTOMER TEST CHECKOUT</span><h1>Your cart, quoted by Shopify.</h1>
         <p>Actual native variants. USD test quote. No real charge or fulfillment.</p></div></div>
       {error && <Notice error>{error}</Notice>}{notice && <Notice>{notice}</Notice>}
-      {!hasToken && <Notice>Your private checkout capability is missing or invalid. Reopen the original private link in this tab. No Mulch account or membership is needed. No request or payment will be sent without your capability.</Notice>}
+      {!hasToken && <Notice><strong>Return to your original checkout tab.</strong><p>Your private checkout capability is missing or invalid in this tab. If you just returned from Whop, switch to the Mulch tab where you prepared payment and refresh its checkout status. This message does not mean payment failed. Do not pay again or start another cart.</p><p>If that tab was closed, reopen your original private link or ask the merchant to review this existing checkout. No Mulch account or membership is needed. This tab sends no request or payment without its capability.</p></Notice>}
       {view ? <>
         <Panel title="Your native test cart">{view.quote && !quoteDirty ? <SandboxCartQuoteSummary quote={view.quote} />
           : <Notice>No priced or payable native quote is available{quoteDirty ? ' after your edits' : ''}. Complete the draft below and explicitly request a native quote.</Notice>}{children}</Panel>
-        <Panel title="Fake payment · Whop sandbox only" action={<Badge tone="warn">{view.state}</Badge>}>
+        <Panel title={confirmed ? 'TEST purchase confirmed' : 'Fake payment · Whop sandbox only'} action={<Badge tone={confirmed ? 'blue' : 'warn'}>{view.state}</Badge>}>
           <p>No card details are collected here. This is not a subscription, Mulch membership purchase, Shop Pay or native Shopify checkout. There is no live-payment fallback.</p>
           {view.message && <Notice>{view.message}</Notice>}
           {uncertain && <Notice error>Order outcome uncertain. Read-only status review only. Do not replace this checkout, pay again or create another order. The merchant must review the existing server evidence.</Notice>}
-          {(!view.quote?.ready || quoteDirty) && <Notice>The native quote is not ready. Test-store write_draft_orders permission, a destination or a native shipping selection may still be required. Payment is disabled.</Notice>}
-          {view.quote?.ready && !quoteDirty && !sandboxCartQuoteUsable(view.quote) && <Notice>The quote expired. No new payment can be prepared. Refresh this existing checkout for server status.</Notice>}
-          {paymentUrl ? <a className="button primary" href={paymentUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">Open fake Whop payment</a>
-            : <button type="button" className="button primary" disabled={busy || !canPay || !onPay} onClick={onPay}>{canRetryPay ? 'Retry same fake payment request' : 'Get fake payment link'}</button>}
+          {!confirmed && (!view.quote?.ready || quoteDirty) && <Notice>The native quote is not ready. Test-store write_draft_orders permission, a destination or a native shipping selection may still be required. Payment is disabled.</Notice>}
+          {!view.order && view.quote?.ready && !quoteDirty && !sandboxCartQuoteUsable(view.quote) && <Notice>The quote expired. No new payment can be prepared. Refresh this existing checkout for server status.</Notice>}
+          {paymentUrl ? <><a className="button primary" href={paymentUrl} target={paymentTarget} rel="noopener noreferrer" referrerPolicy="no-referrer"
+            onClick={event => { if (onPaymentOpen) event.currentTarget.target = onPaymentOpen(); }}>Open fake Whop payment</a>
+            <p className="fine-print">{paymentTarget === '_self' ? 'Whop opens in this tab so its return page can recover your private checkout status. Keep this tab open. Payment is confirmed only by the server.' : 'Whop opens in a separate tab because this tab cannot safely retain its private checkout. Keep this original Mulch tab open, then return here and refresh status after paying. Do not pay again from Whop’s return tab.'}</p></>
+            : !view.order && <button type="button" className="button primary" disabled={busy || !canPay || !onPay} onClick={onPay}>{canRetryPay ? 'Retry same fake payment request' : 'Get fake payment link'}</button>}
           {view.purchaseUrl && !paymentUrl && canPay && <Notice>No safe fake Whop payment link was returned. No alternate checkout will be opened.</Notice>}
           {sandboxCartShouldPoll(view.state) && <Notice>Waiting for server payment verification and automatic TEST-order processing. Only read-only status refreshes run here, at most every 5 seconds for up to 2 minutes. Returning from Whop does not prove payment.</Notice>}
-          {pollStopped && <Notice>Automatic status refresh has stopped. The server webhook may still finish processing. Use Refresh checkout status to read this same checkout; do not start a replacement.</Notice>}
+          {pollStopped && !view.order && <Notice>Automatic status refresh has stopped. The server webhook may still finish processing. Use Refresh checkout status to read this same checkout; do not start a replacement.</Notice>}
           {view.order ? <Notice error={!view.order.test || view.state !== 'order_created'}>
             {view.order.test && view.state === 'order_created' ? 'TEST order confirmed by server' : 'Order reported — review required; not confirmed as a completed TEST order'}: {view.order.id} · {sandboxCartAmount(view.order.total, view.order.currencyCode)}. Test evidence only, not real revenue or verified fulfillment.
           </Notice> : <p className="muted">No Shopify order has been reported. No payment or order success is inferred by this page.</p>}
@@ -327,7 +331,7 @@ export function SandboxCartCustomerQuoteEditor({ view, busy = false, onDirty, on
   }
   return <form className="form-stack" onSubmit={event => void quote(event)}>
     <h3>Draft cart · test delivery only</h3>
-    <p className="muted small-text">Only this original cart’s native variants are available. Enter a fictional US destination, not your real address. Every edit invalidates the payable quote. Editing stops when checkout processing begins.</p>
+    <p className="muted small-text">Only this original cart’s native variants are available. Click Use fictional US test destination for shipping; the exact fixture below is read-only. Never enter your real address. Every edit invalidates the payable quote. Editing stops when checkout processing begins.</p>
     {validationError && <Notice error>{validationError}</Notice>}
     {lines.map((line, index) => <Field key={line.variantId} label={view.quote?.lines.find(item => item.variantId === line.variantId)?.title || line.variantId}>
       <input type="number" min={1} max={CART_QUANTITY_LIMIT} step={1} required disabled={busy} value={line.quantity || ''}
@@ -343,9 +347,8 @@ export function SandboxCartCustomerQuoteEditor({ view, busy = false, onDirty, on
     <div className="form-grid">{([
       ['address1', 'Test address', 200], ['city', 'Test city', 100], ['provinceCode', 'US state code', 2],
       ['countryCode', 'Country code (US only)', 2], ['zip', 'Test ZIP', 10],
-    ] as const).map(([key, label, maxLength]) => <Field key={key} label={label}><input disabled={busy} autoComplete="off" maxLength={maxLength}
-      value={destination[key]} onChange={event => { if (edited()) setDestination(current => ({ ...current,
-        [key]: key.endsWith('Code') ? event.target.value.toUpperCase() : event.target.value })); }} /></Field>)}</div>
+    ] as const).map(([key, label, maxLength]) => <Field key={key} label={label}><input readOnly disabled={busy} autoComplete="off" maxLength={maxLength}
+      value={destination[key]} /></Field>)}</div>
     <Field label="Native shipping option" hint="Get native options, explicitly select a rate, then request a fresh quote. No zero-cost shipping is assumed.">
       <select disabled={busy || !options.length} value={shippingHandle ?? ''} onChange={event => { if (edited(true)) setShippingHandle(event.target.value || null); }}>
         <option value="">No native rate selected</option>{options.map(option => <option key={option.handle} value={option.handle}>{option.title} · {sandboxCartAmount(option.price)}</option>)}
@@ -453,8 +456,16 @@ function SandboxCartCustomerController({ id }: { id: string }) {
     finally { if (version === generation.current) { pending.current = false; setBusy(false); } }
   }
 
-  return <SandboxCartCustomerPanel view={view} hasToken={!!capture?.token} notice={capture?.message} error={error}
-    busy={busy} quoteDirty={quoteDirty} canRetryPay={payUnconfirmed} pollStopped={pollStopped} onRefresh={() => void refresh()} onPay={() => void pay()}>
+  return <SandboxCartCustomerPanel view={view} hasToken={!!capture?.token} notice={capture?.token ? capture.message : undefined} error={error}
+    busy={busy} quoteDirty={quoteDirty} canRetryPay={payUnconfirmed} pollStopped={pollStopped} onRefresh={() => void refresh()} onPay={() => void pay()}
+    paymentTarget={capture?.persistent ? '_self' : '_blank'} onPaymentOpen={() => {
+      let storage: Storage | undefined;
+      try { storage = window.sessionStorage; } catch { /* Preserve the original tab when storage is denied. */ }
+      const target = sandboxCartPaymentTarget(id, captured.current, storage);
+      if (target === '_blank' && captured.current) setCapture({ ...captured.current, persistent: false,
+        message: 'Keep this original Mulch tab open. Whop will open separately; return here after paying to refresh this existing checkout.' });
+      return target;
+    }}>
     {payUnconfirmed && <Notice>Payment preparation outcome is unknown. Draft edits are locked; refresh this checkout or explicitly retry the same payment request ID. No replacement is created.</Notice>}
     {quotePermissionMissing && <Notice>Native quoting is blocked until the test-store owner confirms write_draft_orders authorization. After reconnecting the test store, explicitly refresh this existing checkout before trying a native quote.</Notice>}
     {view?.state === 'draft' && capture?.token && <SandboxCartCustomerQuoteEditor view={view} busy={busy || payUnconfirmed || quotePermissionMissing}

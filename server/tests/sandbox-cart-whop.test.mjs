@@ -86,7 +86,7 @@ test('shared configuration guard result is consumed without reading runtime env;
 test('dynamic cart POST prices Shopify gross once with hidden stock one, card only, no fees/subscriptions/trials/gift card or buyer token', async () => {
   const a = attempt(); a.buyer_token = 'capability-token-must-stay-in-browser'; a.return_url = 'https://evil.test/?token=secret';
   const { adapter, calls } = mock(checkout(a));
-  assert.deepEqual(Object.keys(adapter).sort(), ['create', 'payment']); assert.equal(Object.isFrozen(adapter), true);
+  assert.deepEqual(Object.keys(adapter).sort(), ['create', 'payment', 'recover']); assert.equal(Object.isFrozen(adapter), true);
   assert.deepEqual(await adapter.create(a), { id: a.checkout_configuration_id, variantId: a.variant_id, purchaseUrl: `https://sandbox.whop.com/checkout/${a.checkout_configuration_id}/` });
   const { url, options } = calls[0]; const body = JSON.parse(options.body);
   assert.equal(url, 'https://sandbox-api.whop.com/api/v1/checkout_configurations');
@@ -104,6 +104,9 @@ test('dynamic cart POST prices Shopify gross once with hidden stock one, card on
   for (const forbidden of ['application_fee', 'billing_period', 'renewal_price', 'trial_period', 'gift_card', a.buyer_token, 'evil.test', 'gid://shopify', 'shipping', 'totalDiscounts']) {
     assert.equal(options.body.includes(forbidden), false, forbidden);
   }
+  await assert.rejects(adapter.recover({ ...a, pay_started_at: new Date().toISOString(), pay_request_id: a.id }),
+    { code: 'sandbox_cart_checkout_recovery_unverified' });
+  assert.equal(calls.length, 1, 'Parent-account recovery must not send a GET or POST.');
 });
 
 test('canonical totals are exact integer cents before JSON-number conversion, including both sandbox bounds', async () => {

@@ -381,6 +381,8 @@ test('known server blocker codes use fixed actionable text and never raw message
       ['sandbox_cart_fee_pending', 409, /fee slot/],
       ['sandbox_cart_fee_binding_conflict', 409, /Stop retries/],
       ['sandbox_cart_provider_unavailable', 503, /Whop payment preparation is unconfirmed/],
+      ['sandbox_cart_quote_revalidation_blocked', 409, /Payment remains blocked/],
+      ['sandbox_cart_quote_revalidation_cap', 409, /ten minutes remaining/],
       ['subscription_required', 402, /current paid membership/],
       ['service_unavailable', 503, /unavailable operation/],
     ] as const) {
@@ -405,5 +407,45 @@ test('unknown codes and authorization failures never expose arbitrary response d
     }
     globalThis.fetch = (async () => new Response(JSON.stringify({ error: 'sandbox_cart_fee_consent_required', message: token }), { status: 403 })) as typeof fetch;
     await assert.rejects(requestSandboxCartBuyer(view.id, 'pay', token, 'fixture-request'), /no sign-in is required/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('existing-link recovery is explicit and capability-protected even after quote expiry', () => {
+  const started = { ...view, state: 'creating', paymentPreparationStarted: true,
+    quote: { ...quote, expiresAt: '2000-01-01T00:00:00Z' } };
+  const html = customer({ view: started, onRecover: noop });
+  assert.doesNotMatch(button(html, 'Recover existing Whop link'), /disabled/);
+  assert.doesNotMatch(html, /<a\b|TEST purchase confirmed/);
+  assert.match(button(customer({ view: started, onRecover: noop, hasToken: false }), 'Recover existing Whop link'), /disabled/);
+  assert.match(button(customer({ view: started, onRecover: noop, busy: true }), 'Recover existing Whop link'), /disabled/);
+  assert.doesNotMatch(customer({ view: { ...view, state: 'order_uncertain' }, onRecover: noop }), /Recover existing Whop link/);
+});
+
+test('same-cart quote revalidation requires exact typed server capability and keeps expired payment hidden', () => {
+  const renewable = { ...view, state: 'checkout_ready', paymentPreparationStarted: true, canRevalidateQuote: true,
+    purchaseUrl: 'https://sandbox.whop.com/checkout/fixture', quote: { ...quote, expiresAt: '2000-01-01T00:00:00Z' } };
+  assert.ok(isSandboxCartView(renewable, view.id));
+  const html = customer({ view: renewable, onRevalidate: noop });
+  assert.doesNotMatch(button(html, 'Revalidate same cart quote'), /disabled/);
+  assert.doesNotMatch(html, /Open fake Whop payment|TEST purchase confirmed/);
+  assert.match(button(customer({ view: renewable, onRevalidate: noop, hasToken: false }), 'Revalidate same cart quote'), /disabled/);
+  for (const patch of [{ canRevalidateQuote: 'true' }, { cart: undefined }, { paymentPreparationStarted: false },
+    { paymentId: 'pay_fixture' }, { state: 'creating' }, { purchaseUrl: 'https://whop.com/checkout/live' }]) {
+    assert.equal(isSandboxCartView({ ...renewable, ...patch }, view.id), false);
+  }
+});
+
+test('explicit recovery uses reconcile with token only; same-cart revalidation uses the original quote input, never pay', async () => {
+  const original = globalThis.fetch, calls: { url: string; init?: RequestInit }[] = [];
+  globalThis.fetch = (async (input, init) => {
+    calls.push({ url: String(input), init }); return new Response(JSON.stringify(view), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await requestSandboxCartBuyer(view.id, 'reconcile', token);
+    await requestSandboxCartBuyer(view.id, 'quote', token, undefined, cart);
+    assert.deepEqual(calls.map(call => call.url), [`/api/sandbox-cart/${view.id}/reconcile`, `/api/sandbox-cart/${view.id}/quote`]);
+    assert.deepEqual(calls.map(call => JSON.parse(String(call.init?.body))), [{ token }, { token, cart }]);
+    assert.equal(calls.some(call => call.url.endsWith('/pay')), false);
+    for (const call of calls) assert.equal(call.init?.credentials, 'omit');
   } finally { globalThis.fetch = original; }
 });

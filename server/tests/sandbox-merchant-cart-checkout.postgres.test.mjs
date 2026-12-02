@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID, randomBytes, createHash, createCipheriv } from 'node:crypto';
+import { randomUUID, randomBytes, createHash, createHmac, createCipheriv } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createSandboxCartCheckout } from '../src/sandbox-cart-checkout.js';
 import { createSandboxCartFees } from '../src/sandbox-cart-fees.js';
@@ -69,6 +69,7 @@ async function fixture(t, { legacy = false } = {}) {
   const f = { pool, row, child, entitlement, posts: [], paymentReads: 0, feeReads: 0, quotes: 0, writes: 0, reads: 0,
     bindingChecks: 0, nativeLocked: false, pauseProcessing: false, paused: 0, evidenceReady: true,
     createFailure: false, unknownWrite: false, foundOrder: null, nativePaymentPatch: null, actualFeeMinor: null, pendingFeeLine: false };
+  f.refreshes = 0; f.quotePatch = null; f.quoteHook = null; f.refreshHook = null;
   t.after(async () => { try { await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); } finally { await pool.end(); } });
   await pool.query(`CREATE SCHEMA ${schema}`);
   for (const file of ['../migrations/000_auth.sql', '../migrations/001_entitlements.sql', '../../fee-service/migrations/001_fee_ledger.sql',
@@ -124,6 +125,16 @@ async function fixture(t, { legacy = false } = {}) {
   } };
   const onboarding = {
     configured: true,
+    connection: async (current, action) => {
+      assert.equal(action, 'refresh', 'Explicit revalidation permits only the existing saved-account GET refresh, never Connect.');
+      assert.equal(current.id, store); assert.equal(f.nativeLocked, false);
+      const saved = (await pool.query('SELECT * FROM mulch_sandbox_merchant_accounts WHERE store_id=$1', [store])).rows[0];
+      assert.equal(saved.account_id, child, 'Refresh cannot create a new child account.');
+      f.refreshes++;
+      if (f.refreshHook) await f.refreshHook();
+      await pool.query('UPDATE mulch_sandbox_merchant_accounts SET last_checked_at=clock_timestamp(),updated_at=clock_timestamp() WHERE store_id=$1', [store]);
+      return { state: 'card_test_eligible', productionEnabled: false };
+    },
     binding: async (current, client = pool) => {
       if (f.pauseProcessing) { f.paused++; throw error('synthetic_background_paused'); }
       assert.equal(current.id, store); assert.equal(current.owner_id, owner); assert.equal(current.shop_domain, SHOP);
@@ -153,7 +164,11 @@ async function fixture(t, { legacy = false } = {}) {
   const shopify = { status: async () => ({ connected: true, shopId: SHOP_ID, scopes: ['read_products', 'write_draft_orders', 'write_orders'] }),
     withSandboxCartAccess: nativeAccess, withSandboxOrderAccess: nativeAccess };
   const adapter = {
-    quote: async (context, input) => { assert.equal(context.shopId, SHOP_ID); f.quotes++; return nativeQuote(input); },
+    quote: async (context, input) => {
+      assert.equal(context.shopId, SHOP_ID); f.quotes++;
+      if (f.quoteHook) await f.quoteHook();
+      return { ...nativeQuote(input), ...(f.quotePatch || {}) };
+    },
     create: async (context, input) => {
       assert.equal(context.shopId, SHOP_ID); assert.deepEqual(Object.keys(input).sort(), ['checkoutId', 'quote']);
       const a = await f.attempt(input.checkoutId), fee = await f.fees.get(a);
@@ -190,12 +205,18 @@ async function fixture(t, { legacy = false } = {}) {
       assert.deepEqual(body.metadata, cartCheckoutMetadata({ ...a, fee }));
       f.posts.push({ body: options.body, key: options.headers['Idempotency-Key'], quoteId: a.quote_id, quoteHash: a.quote_hash });
       f.lastFee = fee;
-      if (f.createFailure) return new Response('{"error":{"message":"synthetic provider unavailable"}}', { status: 503 });
-      return Response.json({ id: `ch_${id.replaceAll('-', '')}`, account_id: child, mode: 'payment', currency: 'usd',
+      f.lastConfiguration = { id: `ch_${id.replaceAll('-', '')}`, account_id: child, mode: 'payment', currency: 'usd',
         metadata: body.metadata, redirect_url: body.redirect_url, purchase_url: `https://sandbox.whop.com/checkout/ch_${id.replaceAll('-', '')}`,
-        variant: { ...body.variant, id: `plan_${id.replaceAll('-', '')}` } });
+        variant: { ...body.variant, id: `plan_${id.replaceAll('-', '')}` } };
+      if (f.createFailure) return new Response('{"error":{"message":"synthetic provider unavailable"}}', { status: 503 });
+      return Response.json(f.lastConfiguration);
     }
     assert.equal(options.method, 'GET');
+    if (path.startsWith('/checkout_configurations?')) {
+      assert.equal(new URL(url).searchParams.get('account_id'), child);
+      f.recoveryReads = (f.recoveryReads || 0) + 1;
+      return Response.json({ data: f.recoveryRows ?? [f.lastConfiguration], page_info: { has_next_page: false } });
+    }
     const matched = /^\/payments\/(pay_[A-Za-z0-9]+)(\/fees)?$/.exec(path);
     assert.ok(matched, 'No unexpected native adapter operation or network fallback.');
     const a = (await pool.query('SELECT * FROM mulch_sandbox_cart_checkouts WHERE payment_id=$1', [matched[1]])).rows[0];
@@ -225,6 +246,27 @@ async function fixture(t, { legacy = false } = {}) {
     assert.equal(prepared.paymentPreparationStarted, true);
     return { draft: d, attempt: await f.attempt(d.id) };
   };
+  f.expiredPrepared = async ({ capMs = 7200000 } = {}) => {
+    // Seed a short-lived original synthetic draft, then run the actual fee/pay preparation.
+    // No immutable trigger is removed or bypassed; expiry/cap are set only on initial INSERT.
+    const id = randomUUID(), quoteId = await f.seedQuote(new Date(Date.now() + 350).toISOString());
+    const q = (await pool.query('SELECT quote_hash,expires_at FROM mulch_sandbox_cart_quotes WHERE id=$1', [quoteId])).rows[0];
+    const key = Buffer.from(env.MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY, 'base64'), iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(`mulch-sandbox-cart:v1:${SHOP}:${store}:${id}:cart`));
+    const bytes = Buffer.concat([cipher.update(JSON.stringify(cart()), 'utf8'), cipher.final()]);
+    const ciphertext = ['v1', iv.toString('base64'), cipher.getAuthTag().toString('base64'), bytes.toString('base64')].join('.');
+    const capability = createHmac('sha256', key).update(`mulch-sandbox-cart:buyer:v1:${store}:${id}`).digest('base64url');
+    await pool.query(`INSERT INTO mulch_sandbox_cart_checkouts(id,store_id,owner_id,request_id,request_hash,quote_id,quote_hash,
+      cart_input_ciphertext,buyer_token_hash,buyer_expires_at,account_id,payment_flow,order_data)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'merchant-v1',$12::jsonb)`,
+    [id,store,owner,randomUUID(),hash('synthetic-original-frozen-cart'),quoteId,q.quote_hash,ciphertext,hash(capability),
+      new Date(Date.now()+capMs).toISOString(),child,JSON.stringify({ retainedFixtureKey: 'untouched' })]);
+    const draft = { id, customerUrl: `/checkout/sandbox/${id}#token=${capability}` };
+    await f.service.pay(id, { token: capability, requestId: randomUUID() });
+    await wait(Math.max(0, q.expires_at.getTime() - Date.now() + 30));
+    return { draft, attempt: await f.attempt(id), originalExpiresAt: q.expires_at.toISOString() };
+  };
   f.event = async (a, changes = {}) => ({ id: randomUUID(), hash: hash(`synthetic-signed:${a.id}`), checkoutId: a.id,
     paymentId: `pay_${a.id.replaceAll('-', '')}`, accountId: child, checkoutConfigurationId: a.checkout_configuration_id,
     metadata: cartCheckoutMetadata({ ...a, fee: await f.fees.get(a) }), ...changes });
@@ -253,6 +295,167 @@ async function fixture(t, { legacy = false } = {}) {
 }
 
 test('isolated synthetic merchant-cart checkout contract', { skip: !enabled }, async t => {
+  await t.test('explicit same-full-hash renewal refreshes only existing evidence and preserves every frozen ID, quote row, fee and slot', async t => {
+    const f = await fixture(t), { draft: d, attempt: before, originalExpiresAt } = await f.expiredPrepared();
+    const fee = await f.fees.get(before), summary = await f.summary();
+    const quotes = (await f.pool.query('SELECT * FROM mulch_sandbox_cart_quotes ORDER BY id')).rows;
+    const view = await f.service.view(d.id, token(d));
+    assert.equal(view.state, 'checkout_ready'); assert.equal(view.paymentPreparationStarted, true);
+    assert.equal(view.canRevalidateQuote, true); assert.deepEqual(view.cart, cart()); assert.equal(view.quote.expiresAt, originalExpiresAt);
+    assert.equal(f.quotes, 0); assert.equal(f.refreshes, 0); assert.equal(f.posts.length, 1);
+    // Explicit refresh can recover stale evidence, but never grants production/KYC approval.
+    f.evidenceReady = false; f.refreshHook = async () => { f.evidenceReady = true; };
+    const checks = f.bindingChecks;
+    const renewed = await f.service.buyerQuote(d.id, { token: token(d), cart: cart() });
+    const after = await f.attempt(d.id), proof = after.order_data.sandboxQuoteRevalidation;
+    assert.equal(renewed.state, 'checkout_ready'); assert.equal(renewed.paymentId, undefined); assert.equal(renewed.order, undefined);
+    assert.equal(renewed.canRevalidateQuote, undefined); assert.equal(renewed.quote.id, before.quote_id);
+    assert.equal(renewed.quote.expiresAt, proof.expiresAt); assert.equal(proof.originalExpiresAt, originalExpiresAt);
+    assert.deepEqual(Object.keys(proof).sort(), ['version','quoteId','quoteHash','accountId','originalExpiresAt','checkedAt','expiresAt'].sort());
+    assert.equal(proof.version, 1); assert.equal(proof.quoteId, before.quote_id); assert.equal(proof.quoteHash, before.quote_hash); assert.equal(proof.accountId, before.account_id);
+    assert.ok(Date.parse(proof.checkedAt) >= Date.parse(originalExpiresAt));
+    assert.equal(Date.parse(proof.expiresAt) - Date.parse(proof.checkedAt), 600000);
+    assert.ok(Date.parse(proof.expiresAt) <= after.buyer_expires_at.getTime());
+    assert.match(renewed.message, /exact same full native quote hash/); assert.match(renewed.message, /no payment or TEST order is proved/);
+    assert.equal(after.order_data.retainedFixtureKey, 'untouched');
+    for (const key of Object.keys(before).filter(key => !['order_data','safe_message','updated_at'].includes(key))) assert.deepEqual(after[key], before[key], key);
+    assert.deepEqual((await f.pool.query('SELECT * FROM mulch_sandbox_cart_quotes ORDER BY id')).rows, quotes);
+    assert.deepEqual(await f.fees.get(after), fee); assert.deepEqual(await f.summary(), summary);
+    assert.equal(f.refreshes, 1); assert.equal(f.quotes, 1); assert.equal(f.bindingChecks - checks, 2);
+    await f.service.view(d.id, token(d)); await f.service.status(f.row); await f.restart().resumePending();
+    assert.equal(f.refreshes, 1); assert.equal(f.quotes, 1);
+    assert.deepEqual(await f.service.buyerQuote(d.id, { token: token(d), cart: cart() }), renewed);
+    assert.equal(f.refreshes, 1); assert.equal(f.quotes, 1); assert.deepEqual(await f.attempt(d.id), after);
+    await f.service.pay(d.id, { token: token(d), requestId: randomUUID() });
+    assert.equal(f.posts.length, 1); assert.equal(f.paymentReads, 0); assert.equal(f.feeReads, 0); assert.equal(f.writes, 0);
+    const merchant = (await f.pool.query('SELECT evidence FROM mulch_sandbox_merchant_accounts WHERE store_id=$1', [f.row.id])).rows[0];
+    assert.equal(merchant.evidence.verification_approved, false); await f.productionEmpty();
+  });
+
+  await t.test('changed original cart or full native private mapping blocks renewal without a replacement quote or POST', async t => {
+    const f = await fixture(t), { draft: d, attempt: before } = await f.expiredPrepared();
+    const fee = await f.fees.get(before);
+    for (const changed of [{ ...cart(), discountCodes: [] }, { ...cart(), lines: [{ variantId: VARIANT, quantity: 2 }] },
+      { ...cart(), shippingRateHandle: 'different-native-rate' }]) {
+      await assert.rejects(f.service.buyerQuote(d.id, { token: token(d), cart: changed }), { code: 'sandbox_cart_quote_revalidation_blocked' });
+    }
+    assert.equal(f.refreshes, 0); assert.equal(f.quotes, 0);
+    f.quotePatch = { _native: { offline: true, privateMapping: 'changed-private-mapping' } };
+    await assert.rejects(f.service.buyerQuote(d.id, { token: token(d), cart: cart() }), { code: 'sandbox_cart_quote_revalidation_blocked' });
+    assert.deepEqual(await f.attempt(d.id), before); assert.deepEqual(await f.fees.get(before), fee);
+    assert.equal(f.posts.length, 1); assert.equal(f.writes, 0); assert.equal(f.paymentReads, 0); await f.productionEmpty();
+  });
+
+  await t.test('renewal requires current paid owner, consent, saved child, card eligibility, full cap and available refresh', async t => {
+    for (const kind of ['paid','consent','child','card','cap','refresh']) {
+      const f = await fixture(t), { draft: d, attempt: before } = await f.expiredPrepared({ capMs: kind === 'cap' ? 600000 : 7200000 });
+      let expected;
+      if (kind === 'paid') { await f.pool.query("UPDATE mulch_entitlements SET verification_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [f.entitlement]); expected = 'not_found'; }
+      if (kind === 'consent') { await f.pool.query('DELETE FROM mulch_app_consents WHERE store_id=$1', [f.row.id]); expected = 'sandbox_cart_fee_consent_required'; }
+      if (kind === 'child') { await f.pool.query("UPDATE mulch_sandbox_merchant_accounts SET state='blocked' WHERE store_id=$1", [f.row.id]); expected = 'sandbox_cart_quote_revalidation_blocked'; }
+      if (kind === 'card') { f.evidenceReady = false; expected = 'sandbox_merchant_test_not_ready'; }
+      if (kind === 'cap') expected = 'sandbox_cart_quote_revalidation_cap';
+      if (kind === 'refresh') { f.onboarding.connection = undefined; expected = 'sandbox_cart_quote_revalidation_blocked'; }
+      await assert.rejects(f.service.buyerQuote(d.id, { token: token(d), cart: cart() }), { code: expected }, kind);
+      assert.deepEqual(await f.attempt(d.id), before); assert.equal(f.quotes, 0); assert.equal(f.posts.length, 1);
+      assert.equal(f.writes, 0); assert.equal((await f.summary()).capturedCount, 0); await f.productionEmpty();
+    }
+  });
+
+  await t.test('paid/consent/card/cap revocation after native quote and full-row concurrent changes cannot publish renewal', async t => {
+    for (const kind of ['paid','consent','card','cap','row','payment','slot']) {
+      const f = await fixture(t), { draft: d, attempt: before } = await f.expiredPrepared({ capMs: kind === 'cap' ? 600650 : 7200000 });
+      f.quoteHook = async () => {
+        if (kind === 'paid') await f.pool.query("UPDATE mulch_entitlements SET verification_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [f.entitlement]);
+        if (kind === 'consent') await f.pool.query('DELETE FROM mulch_app_consents WHERE store_id=$1', [f.row.id]);
+        if (kind === 'card') f.evidenceReady = false;
+        if (kind === 'cap') await wait(400);
+        if (kind === 'row') await f.pool.query("UPDATE mulch_sandbox_cart_checkouts SET safe_message='Concurrent fixture change' WHERE id=$1", [d.id]);
+        if (kind === 'payment') await f.pool.query("UPDATE mulch_sandbox_cart_checkouts SET payment_id='pay_offlineRace' WHERE id=$1", [d.id]);
+        if (kind === 'slot') await f.pool.query('UPDATE mulch_sandbox_cart_fee_stores SET pending_checkout_id=NULL WHERE store_id=$1', [f.row.id]);
+      };
+      const expected = { paid: 'not_found', consent: 'sandbox_cart_fee_consent_required', card: 'sandbox_merchant_test_not_ready',
+        cap: 'sandbox_cart_quote_revalidation_cap', row: 'sandbox_cart_quote_revalidation_blocked', payment: 'sandbox_cart_quote_revalidation_blocked',
+        slot: 'sandbox_cart_quote_revalidation_blocked' }[kind];
+      await assert.rejects(f.service.buyerQuote(d.id, { token: token(d), cart: cart() }), { code: expected }, kind);
+      const after = await f.attempt(d.id);
+      assert.deepEqual(after.order_data, before.order_data); assert.equal(after.quote_id, before.quote_id); assert.equal(after.quote_hash, before.quote_hash);
+      assert.equal(f.quotes, 1); assert.equal(f.posts.length, 1); assert.equal(f.writes, 0); assert.equal(f.paymentReads, 0); await f.productionEmpty();
+    }
+  });
+
+  await t.test('gap paidAt rejects in process AND actual fee capture; new window still requires native collection before TEST order', async t => {
+    const f = await fixture(t), { draft: d, attempt: original, originalExpiresAt } = await f.expiredPrepared();
+    await f.service.buyerQuote(d.id, { token: token(d), cart: cart() });
+    const renewed = await f.attempt(d.id), proof = renewed.order_data.sandboxQuoteRevalidation;
+    await f.deliver(renewed);
+    const current = await f.attempt(d.id), gap = new Date(Date.parse(originalExpiresAt)+1).toISOString();
+    assert.ok(Date.parse(gap) < Date.parse(proof.checkedAt));
+    f.nativePaymentPatch = { paid_at: gap };
+    const blocked = await f.service.process(d.id);
+    assert.equal(blocked.state, 'blocked'); assert.equal(f.feeReads, 1); assert.equal(f.writes, 0);
+    await assert.rejects(f.fees.capture({ ...current, order_data: { sandboxQuoteRevalidation: { ...proof, checkedAt: gap } } },
+      { id: current.payment_id, amount: '10.00', currencyCode: 'USD', paidAt: gap }, null), { code: 'sandbox_cart_fee_receipt_invalid' });
+    assert.equal((await f.summary()).capturedCount, 0); assert.equal((await f.summary()).pendingCheckoutId, d.id);
+    f.nativePaymentPatch = null;
+    const waiting = await f.service.process(d.id);
+    assert.equal(waiting.state, 'payment_verified'); assert.equal(waiting.order, undefined); assert.equal(f.writes, 0);
+    assert.ok(f.feeReads > 0); assert.equal((await f.summary()).capturedCount, 1); assert.equal((await f.summary()).collectedFeeMinor, '0');
+    assert.equal((await f.attempt(d.id)).order_write_started_at, null);
+    f.actualFeeMinor = '28';
+    const success = await f.service.process(d.id);
+    assert.equal(success.state, 'order_created'); assert.equal(success.order.test, true); assert.equal(f.writes, 1);
+    assert.equal((await f.summary()).collectedFeeMinor, '28'); assert.equal((await f.summary()).pendingCheckoutId, null);
+    const final = await f.attempt(d.id);
+    assert.deepEqual(final.order_data.sandboxQuoteRevalidation, proof); assert.equal(final.order_data.retainedFixtureKey, 'untouched');
+    const native = f.nativePayment(final);
+    assert.equal((await f.fees.capture(final, { id: final.payment_id, amount: '10.00', currencyCode: 'USD', paidAt: native.paid_at },
+      { amountMinor: '28', collectedAt: native.paid_at })).ready, true);
+    assert.equal(final.quote_id, original.quote_id); assert.equal(final.quote_hash, original.quote_hash); assert.equal(f.posts.length, 1);
+    assert.equal((await f.summary()).capturedCount, 1); await f.productionEmpty();
+  });
+
+  await t.test('write-once expired repeat retains the old interval for a delayed signed payment processed after its expiry', async t => {
+    const f = await fixture(t), { draft: d } = await f.expiredPrepared();
+    await f.service.buyerQuote(d.id, { token: token(d), cart: cart() });
+    const before = await f.attempt(d.id), proof = before.order_data.sandboxQuoteRevalidation;
+    await f.pool.query("UPDATE mulch_entitlements SET verification_expires_at=clock_timestamp()+interval '2 hours' WHERE id=$1", [f.entitlement]);
+    const realNow = Date.now;
+    // Only wall-clock passage is simulated; every native receipt, DB guard and actual fee
+    // transaction remains real. A native paidAt inside the old interval is not retroactive.
+    const paymentId = `pay_${d.id.replaceAll('-', '')}`;
+    f.nativePayment({ ...before, payment_id: paymentId });
+    Date.now = () => Date.parse(proof.expiresAt) + 1;
+    try {
+      const expired = await f.service.view(d.id, token(d));
+      assert.equal(expired.quote.expiresAt, proof.expiresAt); assert.equal(expired.canRevalidateQuote, undefined);
+      await assert.rejects(f.service.buyerQuote(d.id, { token: token(d), cart: cart() }), { code: 'sandbox_cart_quote_revalidation_blocked' });
+      assert.deepEqual(await f.attempt(d.id), before); assert.equal(f.refreshes, 1); assert.equal(f.quotes, 1);
+      await f.deliver(before); f.actualFeeMinor = '28';
+      const success = await f.service.process(d.id);
+      assert.equal(success.state, 'order_created'); assert.equal(success.order.test, true); assert.equal(f.writes, 1);
+      assert.deepEqual((await f.attempt(d.id)).order_data.sandboxQuoteRevalidation, proof);
+      assert.equal((await f.summary()).collectedFeeMinor, '28'); assert.equal((await f.summary()).capturedCount, 1);
+      assert.equal(f.posts.length, 1); assert.equal(f.refreshes, 1); await f.productionEmpty();
+    } finally { Date.now = realNow; }
+  });
+
+  await t.test('malformed DB interval and caller-supplied renewal claims never authorize late native payment', async t => {
+    const f = await fixture(t), { draft: d, attempt: before } = await f.expiredPrepared();
+    await assert.rejects(f.service.buyerQuote(d.id, { token: token(d), cart: cart(), checkedAt: new Date().toISOString() }), { code: 'sandbox_cart_input_invalid' });
+    await f.pool.query('UPDATE mulch_sandbox_cart_checkouts SET order_data=$2::jsonb WHERE id=$1', [d.id,
+      JSON.stringify({ retainedFixtureKey: 'untouched', sandboxQuoteRevalidation: { version: 1, expiresAt: new Date(Date.now()+600000).toISOString() } })]);
+    assert.equal((await f.service.view(d.id, token(d))).quote.expiresAt, (await f.pool.query('SELECT expires_at FROM mulch_sandbox_cart_quotes WHERE id=$1', [before.quote_id])).rows[0].expires_at.toISOString());
+    assert.equal((await f.service.view(d.id, token(d))).canRevalidateQuote, undefined);
+    await assert.rejects(f.service.buyerQuote(d.id, { token: token(d), cart: cart() }), { code: 'sandbox_cart_quote_revalidation_blocked' });
+    await f.deliver(await f.attempt(d.id));
+    const current = await f.attempt(d.id), paidAt = new Date().toISOString();
+    assert.equal((await f.service.process(d.id)).state, 'blocked');
+    await assert.rejects(f.fees.capture(current, { id: current.payment_id, amount: '10.00', currencyCode: 'USD', paidAt,
+      sandboxQuoteRevalidation: { ...before, checkedAt: paidAt } }, null), { code: 'sandbox_cart_fee_receipt_invalid' });
+    assert.equal(f.refreshes, 0); assert.equal(f.posts.length, 1); assert.equal(f.writes, 0); assert.equal((await f.summary()).capturedCount, 0); await f.productionEmpty();
+  });
+
   await t.test('new child draft is inert; native frozen tax-inclusive quote supplies the fee', async t => {
     const f = await fixture(t), requestId = randomUUID();
     assert.equal(f.service.merchantFlowEnabled, true);
@@ -278,7 +481,7 @@ test('isolated synthetic merchant-cart checkout contract', { skip: !enabled }, a
     await f.productionEmpty();
   });
 
-  await t.test('uncertain provider POST retains atomic fee/slot/payment marker and one frozen retry body', async t => {
+  await t.test('lost provider response retains frozen fee/slot/marker and recovers the existing checkout without a POST replay', async t => {
     const f = await fixture(t), d = await f.draft(), requestId = randomUUID();
     f.createFailure = true;
     await assert.rejects(f.service.pay(d.id, { token: token(d), requestId }), { code: 'sandbox_cart_provider_unavailable' });
@@ -286,13 +489,17 @@ test('isolated synthetic merchant-cart checkout contract', { skip: !enabled }, a
     assert.equal(before.state, 'creating'); assert.equal(before.pay_request_id, requestId); assert.ok(before.pay_started_at);
     assert.equal((await f.summary()).pendingCheckoutId, d.id); assert.equal(fee.ready, false);
     f.createFailure = false; const restarted = f.restart();
+    delete f.lastConfiguration.variant.application_fee_amount; // Actual native summary shape.
+    f.recoveryRows = []; const noMatch = await restarted.pay(d.id, { token: token(d), requestId: randomUUID() });
+    assert.equal(noMatch.state, 'creating'); assert.equal(f.posts.length, 1);
+    f.recoveryRows = [f.lastConfiguration];
     const result = await restarted.pay(d.id, { token: token(d), requestId: randomUUID() });
-    assert.equal(result.state, 'checkout_ready'); assert.deepEqual(f.posts[0], f.posts[1]);
+    assert.equal(result.state, 'checkout_ready'); assert.equal(f.posts.length, 1);
     const after = await f.attempt(d.id);
     assert.equal(after.pay_request_id, requestId); assert.deepEqual(after.pay_started_at, before.pay_started_at);
     assert.deepEqual(await f.fees.get(after), fee);
     assert.deepEqual(await restarted.pay(d.id, { token: token(d), requestId: randomUUID() }), result);
-    assert.equal(f.posts.length, 2); assert.equal(f.writes, 0);
+    assert.equal(f.posts.length, 1); assert.equal(f.writes, 0); assert.equal(f.paymentReads, 0);
     await f.productionEmpty();
   });
 

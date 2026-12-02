@@ -107,7 +107,11 @@ function validateCheckout(value, bound) {
   if ((variant.trial_period_days != null && variant.trial_period_days !== 0)
     || (variant.billing_period != null && variant.billing_period !== 0)
     || (variant.renewal_price != null && !exactDecimal(variant.renewal_price, 0n))) invalidCheckout('recurring or trial terms');
-  if (bound.fee && !exactDecimal(variant.application_fee_amount, BigInt(bound.fee.fee_minor))) invalidCheckout('application fee mismatch');
+  // Current API returns a VariantSummary, which omits the create-only fee input.
+  // Reject any conflicting supplied value; omission is never collection proof.
+  // Actual native payment-fees settlement remains mandatory before a TEST order.
+  if (bound.fee && Object.hasOwn(variant, 'application_fee_amount')
+    && !exactDecimal(variant.application_fee_amount, BigInt(bound.fee.fee_minor))) invalidCheckout('application fee mismatch');
   // Native payment-mode checkouts may return null here; variant.currency above
   // remains the mandatory price currency. Reject any non-null conflicting value.
   if (value.currency != null && value.currency !== 'usd') invalidCheckout('checkout currency mismatch');
@@ -237,7 +241,8 @@ export function createSandboxCartWhop(config, fetcher = fetch) {
   async function request(method, path, body, idempotency, deadline = Date.now() + 14000) {
     if (!((method === 'POST' && path === '/checkout_configurations')
       || (method === 'GET' && /^\/payments\/pay_[A-Za-z0-9]+$/.test(path))
-      || (settings.merchantFeesEnabled && method === 'GET' && /^\/payments\/pay_[A-Za-z0-9]+\/fees$/.test(path)))) throw new TypeError('Unexpected sandbox cart API operation.');
+      || (settings.merchantFeesEnabled && method === 'GET' && /^\/payments\/pay_[A-Za-z0-9]+\/fees$/.test(path))
+      || (settings.merchantFeesEnabled && method === 'GET' && /^\/checkout_configurations\?account_id=biz_[A-Za-z0-9]+&created_after=[A-Za-z0-9%.+-]+&first=100$/.test(path)))) throw new TypeError('Unexpected sandbox cart API operation.');
     if (!Number.isFinite(deadline) || deadline <= Date.now()) fail('sandbox_cart_provider_unavailable', 'The sandbox cart verification deadline has expired. No live fallback was used.', 503);
     const signal = AbortSignal.timeout(Math.max(1, Math.min(10000, Math.floor(deadline - Date.now()))));
     try {
@@ -277,6 +282,40 @@ export function createSandboxCartWhop(config, fetcher = fetch) {
     const prefix = bound.fee ? 'mulch-sandbox-merchant-cart' : 'mulch-sandbox-cart';
     return validateCheckout(await request('POST', '/checkout_configurations', body, `${prefix}:${bound.id}:v1`), bound);
   }
+  async function recover(attempt, deadline = Date.now() + 14000) {
+    const bound = bind(attempt);
+    const started = new Date(attempt.pay_started_at).getTime();
+    if (!bound.fee || attempt.pay_started_at == null || !Number.isFinite(started) || started > Date.now()
+      || typeof attempt.pay_request_id !== 'string' || !UUID.test(attempt.pay_request_id)) {
+      fail('sandbox_cart_checkout_recovery_unverified', 'Only an already-started immutable merchant-child checkout can be recovered.', 409);
+    }
+    // One bounded complete page, with a small clock-skew margin. Any truncation
+    // stops recovery; it never authorizes a POST fallback or manufactured uniqueness.
+    const params = new URLSearchParams({ account_id: bound.account_id,
+      created_after: new Date(started - 60000).toISOString(), first: '100' });
+    const page = await request('GET', `/checkout_configurations?${params}`, null, null, deadline);
+    if (!page || !Array.isArray(page.data) || page.data.length > 100 || page.page_info?.has_next_page !== false) {
+      fail('sandbox_cart_checkout_recovery_unverified', 'The bounded child checkout listing was not complete. No checkout was replaced or created.', 502);
+    }
+    const ids = new Set(), matches = [];
+    for (const row of page.data) {
+      if (!row || row.account_id !== bound.account_id || !/^ch_[A-Za-z0-9]+$/.test(row.id || '') || ids.has(row.id)
+        || !row.metadata || typeof row.metadata !== 'object' || Array.isArray(row.metadata)
+        || Object.getPrototypeOf(row.metadata) !== Object.prototype) {
+        fail('sandbox_cart_checkout_recovery_unverified', 'The child checkout listing contained unverifiable bindings. No POST was sent.', 502);
+      }
+      ids.add(row.id);
+      if (row.metadata.mulch_checkout_id === bound.id && !matchingCartMetadata(row.metadata, bound)) {
+        fail('sandbox_cart_checkout_recovery_unverified', 'An existing checkout conflicts with this frozen cart metadata. No POST was sent.', 409);
+      }
+      if (matchingCartMetadata(row.metadata, bound)) matches.push(row);
+    }
+    if (matches.length > 1) fail('sandbox_cart_checkout_recovery_unverified', 'Multiple native checkouts match this cart. No checkout was selected or created.', 409);
+    if (!matches.length) return null;
+    // Count full metadata matches BEFORE offer validation: a bad matching row
+    // cannot be discarded to manufacture a single valid candidate.
+    return validateCheckout(matches[0], bound);
+  }
   async function payment(attempt, deadline) {
     const bound = bind(attempt, true);
     const proof = verifyPayment(await request('GET', `/payments/${bound.payment_id}`, null, null, deadline), bound);
@@ -306,5 +345,5 @@ export function createSandboxCartWhop(config, fetcher = fetch) {
     }
     return { ...proof, applicationFee: { amountMinor: amountMinor.toString(), collectedAt: new Date(collectedAt).toISOString() } };
   }
-  return Object.freeze({ create, payment });
+  return Object.freeze({ create, payment, recover });
 }

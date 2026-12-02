@@ -45,6 +45,7 @@ export interface SandboxCartView {
   id: string; state: string; quote: SandboxCartQuote | null; cart?: SandboxCartQuoteInput; purchaseUrl?: string;
   order?: { id: string; test: boolean; total: string; currencyCode: string }; message?: string;
   paymentId?: string; paymentPreparationStarted?: boolean;
+  canRevalidateQuote?: boolean;
 }
 export interface SandboxCartCreated extends SandboxCartView { customerUrl: string; quote: SandboxCartQuote }
 
@@ -143,6 +144,10 @@ export function isSandboxCartView(value: unknown, expectedId: string): value is 
     && (view.cart === undefined || isSandboxCartInput(view.cart))
     && (view.paymentPreparationStarted === undefined || typeof view.paymentPreparationStarted === 'boolean')
     && (view.paymentId === undefined || (typeof view.paymentId === 'string' && !!view.paymentId))
+    && (view.canRevalidateQuote === undefined || typeof view.canRevalidateQuote === 'boolean')
+    && (view.canRevalidateQuote !== true || (view.state === 'checkout_ready' && view.paymentPreparationStarted === true
+      && isSandboxCartInput(view.cart) && view.paymentId === undefined && view.order === undefined
+      && safeSandboxCheckoutUrl(view.purchaseUrl) !== null))
     && (view.order === undefined || (!!view.order && typeof view.order.id === 'string'
       && typeof view.order.test === 'boolean' && typeof view.order.total === 'string' && typeof view.order.currencyCode === 'string'));
 }
@@ -236,6 +241,10 @@ const requestBlockers: Readonly<Record<string, string>> = Object.freeze({
   sandbox_cart_fee_quote_invalid: 'The immutable native quote did not pass fee validation. Stop retries; no alternate price or checkout will be used.',
   sandbox_cart_snapshot_invalid: 'The encrypted immutable cart or quote could not be verified. Stop retries and have the merchant review this existing attempt.',
   sandbox_cart_provider_unavailable: 'Whop payment preparation is unconfirmed. Keep this existing checkout and request identity; the merchant must review its status before another retry.',
+  sandbox_cart_checkout_recovery_unverified: 'Read-only recovery could not verify one unique matching child checkout. No new checkout or payment was created. Keep this existing cart for review.',
+  sandbox_cart_checkout_invalid: 'The existing native checkout did not match the frozen one-time cart offer. No alternate checkout or payment will be used.',
+  sandbox_cart_quote_revalidation_blocked: 'The exact same frozen cart could not be revalidated, or its recorded payment window cannot be replaced. Payment remains blocked. No new checkout or fee was created; the merchant must review this existing attempt.',
+  sandbox_cart_quote_revalidation_cap: 'This private buyer session has less than the required ten minutes remaining. Its payment window was not extended. Keep this existing checkout for merchant review; do not start another purchase.',
   sandbox_cart_busy: 'This exact checkout is already being processed. Wait, then refresh its status; do not create another cart.',
   subscription_required: 'The merchant’s current paid membership could not be verified. The merchant must refresh membership verification; do not buy another subscription here.',
   sandbox_merchant_cart_unconfigured: 'The separate merchant-child sandbox checkout configuration is incomplete. No root-account or live-payment fallback is allowed.',

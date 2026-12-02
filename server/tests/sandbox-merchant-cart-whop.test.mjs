@@ -95,7 +95,7 @@ test('merchant direct charge POST uses child, inline fee, positive-tax exact gro
   const a = attempt(); a.buyer_token = 'offline-private-buyer-token'; a.email = 'private@example.test';
   a.return_url = 'https://evil.test/?secret=buyer';
   const { adapter, calls } = mock({ a });
-  assert.deepEqual(Object.keys(adapter).sort(), ['create', 'payment']); assert.equal(Object.isFrozen(adapter), true);
+  assert.deepEqual(Object.keys(adapter).sort(), ['create', 'payment', 'recover']); assert.equal(Object.isFrozen(adapter), true);
   assert.deepEqual(await adapter.create(a), { id: a.checkout_configuration_id, variantId: a.variant_id, purchaseUrl: checkout(a).purchase_url });
   assert.equal(calls.length, 1);
   const { url, options } = calls[0];
@@ -214,7 +214,7 @@ test('checkout rejects returned root/production/foreign child, cross-flow metada
     root: v => { v.account_id = ROOT; }, production: v => { v.account_id = PRODUCTION; },
     'foreign child': v => { v.account_id = 'biz_otherChild'; }, 'variant child': v => { v.variant.account_id = ROOT; },
     'old flow': v => { v.metadata.mulch_flow = SANDBOX_CART_FLOW; }, 'wrong fee metadata': v => { v.metadata.mulch_fee_minor = '1'; },
-    'pretax price': v => { v.variant.initial_price = 16; }, 'missing inline fee': v => { delete v.variant.application_fee_amount; },
+    'pretax price': v => { v.variant.initial_price = 16; }, 'explicit null inline fee': v => { v.variant.application_fee_amount = null; },
     'wrong inline fee': v => { v.variant.application_fee_amount = 0.01; }, 'rounded inline fee': v => { v.variant.application_fee_amount = 0.49000000000000005; },
     'foreign currency': v => { v.variant.currency = 'eur'; }, 'subscription': v => { v.variant.billing_type = 'renewal'; },
     'trial': v => { v.variant.trial_period_days = 1; }, 'live URL': v => { v.purchase_url = `https://whop.com/checkout/${a.checkout_configuration_id}`; },
@@ -222,6 +222,38 @@ test('checkout rejects returned root/production/foreign child, cross-flow metada
   for (const [name, change] of Object.entries(changes)) await t.test(name, async () => {
     const offer = checkout(a); change(offer); await assert.rejects(mock({ a, offer }).adapter.create(a));
   });
+});
+
+test('documented VariantSummary omission is accepted but conflicting supplied fees still fail', async () => {
+  const a = attempt(), offer = checkout(a); delete offer.variant.application_fee_amount;
+  assert.deepEqual(await mock({ a, offer }).adapter.create(a), { id: a.checkout_configuration_id, variantId: a.variant_id, purchaseUrl: offer.purchase_url });
+});
+
+test('started merchant checkout recovery is child-scoped GET only with exact frozen metadata', async () => {
+  const a = attempt(), offer = checkout(a); delete offer.variant.application_fee_amount;
+  a.pay_started_at = new Date(Date.now() - 1000); a.pay_request_id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const { adapter, calls } = mock({ a, responseFor: () => feePage([offer]) });
+  assert.deepEqual(await adapter.recover(a), { id: a.checkout_configuration_id, variantId: a.variant_id, purchaseUrl: offer.purchase_url });
+  assert.equal(calls.length, 1); const { url, options } = calls[0];
+  assert.equal(new URL(url).pathname, '/api/v1/checkout_configurations');
+  assert.equal(new URL(url).searchParams.get('account_id'), CHILD); assert.equal(new URL(url).searchParams.get('first'), '100');
+  assert.equal(options.method, 'GET'); assert.equal(options.body, undefined); assert.equal(options.headers['Idempotency-Key'], undefined);
+  assert.equal(options.headers['Api-Version-Date'], '2026-11-25');
+});
+
+test('read-only recovery rejects ambiguity, incomplete listings, conflicting metadata and supplied fees', async () => {
+  const a = attempt(); a.pay_started_at = new Date(Date.now() - 1000); a.pay_request_id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const good = checkout(a), second = { ...good, id: 'ch_secondOffline' };
+  const badFee = checkout(a); badFee.variant.application_fee_amount = 0.01;
+  const conflict = checkout(a); conflict.metadata.mulch_fee_minor = '1';
+  for (const page of [{ data: [good], page_info: { has_next_page: true } }, { data: [good] },
+    feePage([good, second]), feePage([good, good]), feePage([badFee]), feePage([conflict]),
+    feePage([{ ...good, account_id: ROOT }]), feePage([{ ...good, metadata: null }])]) {
+    const { adapter, calls } = mock({ a, responseFor: () => page });
+    await assert.rejects(adapter.recover(a)); assert.equal(calls.length, 1); assert.equal(calls[0].options.method, 'GET');
+  }
+  const empty = mock({ a, responseFor: () => feePage([]) }); assert.equal(await empty.adapter.recover(a), null);
+  assert.equal(empty.calls.length, 1); assert.equal(empty.calls[0].options.method, 'GET');
 });
 
 test('merchant payment verifies exact child gross first, then GETs fee evidence under the unchanged version pin', async () => {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { POLICY_VERSION, feeFor, minor as integerMinor } from '@mulch/merchant-fees/src/policy.js';
 import { fail, uuid } from './security.js';
 import { requireSandboxMerchantCardEvidence } from './sandbox-merchant-onboarding.js';
+import { sandboxCartPaymentInValidity } from './sandbox-cart-validity.js';
 
 const ROOT = 'biz_ErfFBxmtTYn871';
 const PRODUCTION = 'biz_9mMz04b8KEJcd7';
@@ -222,9 +223,10 @@ export function createSandboxCartFees({ pool, models } = {}) {
       const fee = (await client.query('SELECT * FROM mulch_sandbox_cart_fees WHERE checkout_id=$1 FOR UPDATE', [a.id])).rows[0];
       if (!fee) fail('sandbox_cart_fee_missing', 'No isolated child-cart fee reservation exists.', 409);
       exact(a, fee);
-      const quoteRow = (await client.query('SELECT expires_at FROM mulch_sandbox_cart_quotes WHERE id=$1', [fee.quote_id])).rows[0];
-      if (cart.payment_id !== payment.id || payment.amount !== fee.gross_minor || payment.paidAt > Date.now() || !cart.pay_started_at || !quoteRow
-        || payment.paidAt < new Date(cart.pay_started_at).getTime() || payment.paidAt > new Date(quoteRow.expires_at).getTime()
+      const quoteRow = (await client.query(`SELECT * FROM mulch_sandbox_cart_quotes WHERE id=$1 AND store_id=$2 AND owner_id=$3
+        AND quote_hash=$4 AND redacted_at IS NULL FOR SHARE`, [fee.quote_id,cart.store_id,cart.owner_id,cart.quote_hash])).rows[0];
+      if (cart.payment_id !== payment.id || payment.amount !== fee.gross_minor
+        || !sandboxCartPaymentInValidity(cart, quoteRow, payment.paidAt)
         || (fee.payment_id !== null && (fee.payment_id !== payment.id || new Date(fee.paid_at).getTime() !== payment.paidAt))) {
         fail('sandbox_cart_fee_receipt_invalid', 'The payment receipt differs from the immutable sandbox cart, gross, or validity window.', 409);
       }

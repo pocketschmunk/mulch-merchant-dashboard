@@ -257,9 +257,10 @@ export function SandboxCartBuilder(props: BuilderProps) {
 }
 
 export function SandboxCartCustomerPanel({ view, hasToken, error = '', notice = '', busy = false, pollStopped = false,
-  quoteDirty = false, canRetryPay = false, paymentTarget = '_blank', onPaymentOpen, onRefresh, onPay, children }: {
+  quoteDirty = false, canRetryPay = false, paymentTarget = '_blank', onPaymentOpen, onRefresh, onPay, onRecover, onRevalidate, children }: {
   view: SandboxCartView | null; hasToken: boolean; error?: string; notice?: string; busy?: boolean;
   pollStopped?: boolean; quoteDirty?: boolean; canRetryPay?: boolean; onRefresh?: () => void; onPay?: () => void; children?: ReactNode;
+  onRecover?: () => void; onRevalidate?: () => void;
   paymentTarget?: '_self' | '_blank'; onPaymentOpen?: () => '_self' | '_blank';
 }) {
   const uncertain = sandboxCartUncertain(view?.state);
@@ -282,12 +283,19 @@ export function SandboxCartCustomerPanel({ view, hasToken, error = '', notice = 
           {view.message && <Notice>{view.message}</Notice>}
           {uncertain && <Notice error>Order outcome uncertain. Read-only status review only. Do not replace this checkout, pay again or create another order. The merchant must review the existing server evidence.</Notice>}
           {!confirmed && (!view.quote?.ready || quoteDirty) && <Notice>The native quote is not ready. Test-store write_draft_orders permission, a destination or a native shipping selection may still be required. Payment is disabled.</Notice>}
-          {!view.order && view.quote?.ready && !quoteDirty && !sandboxCartQuoteUsable(view.quote) && <Notice>The quote expired. No new payment can be prepared. Refresh this existing checkout for server status.</Notice>}
+          {!view.order && view.quote?.ready && !quoteDirty && !sandboxCartQuoteUsable(view.quote) && <Notice>The quote expired. Payment stays disabled.
+            {view.canRevalidateQuote === true ? ' Use Revalidate same cart quote to check the exact unchanged cart with Shopify. The existing Whop checkout and fee are preserved.'
+              : view.state === 'creating' && view.paymentPreparationStarted === true ? ' Recover the existing Whop link first. Recovery alone does not renew the quote or prove payment.'
+                : ' Refresh this existing checkout for server status.'}</Notice>}
           {paymentUrl ? <><a className="button primary" href={paymentUrl} target={paymentTarget} rel="noopener noreferrer" referrerPolicy="no-referrer"
             onClick={event => { if (onPaymentOpen) event.currentTarget.target = onPaymentOpen(); }}>Open fake Whop payment</a>
             <p className="fine-print">{paymentTarget === '_self' ? 'Whop opens in this tab so its return page can recover your private checkout status. Keep this tab open. Payment is confirmed only by the server.' : 'Whop opens in a separate tab because this tab cannot safely retain its private checkout. Keep this original Mulch tab open, then return here and refresh status after paying. Do not pay again from Whop’s return tab.'}</p></>
             : !view.order && <button type="button" className="button primary" disabled={busy || !canPay || !onPay} onClick={onPay}>{canRetryPay ? 'Retry same fake payment request' : 'Get fake payment link'}</button>}
           {view.purchaseUrl && !paymentUrl && canPay && <Notice>No safe fake Whop payment link was returned. No alternate checkout will be opened.</Notice>}
+          {view.state === 'creating' && view.paymentPreparationStarted === true && !view.paymentId && !view.order && onRecover &&
+            <button type="button" className="button" disabled={busy || !hasToken} onClick={onRecover}>Recover existing Whop link</button>}
+          {view.state === 'checkout_ready' && view.canRevalidateQuote === true && view.cart && !view.paymentId && !view.order && onRevalidate &&
+            <button type="button" className="button" disabled={busy || !hasToken} onClick={onRevalidate}>Revalidate same cart quote</button>}
           {sandboxCartShouldPoll(view.state) && <Notice>Waiting for server payment verification and automatic TEST-order processing. Only read-only status refreshes run here, at most every 5 seconds for up to 2 minutes. Returning from Whop does not prove payment.</Notice>}
           {pollStopped && !view.order && <Notice>Automatic status refresh has stopped. The server webhook may still finish processing. Use Refresh checkout status to read this same checkout; do not start a replacement.</Notice>}
           {view.order ? <Notice error={!view.order.test || view.state !== 'order_created'}>
@@ -465,8 +473,27 @@ function SandboxCartCustomerController({ id }: { id: string }) {
     finally { if (version === generation.current) { pending.current = false; setBusy(false); } }
   }
 
+  async function recoverExisting(revalidate = false) {
+    const token = captured.current?.token;
+    const permitted = revalidate ? view?.canRevalidateQuote === true && !!view.cart
+      : view?.state === 'creating' && view.paymentPreparationStarted === true && !view.paymentId && !view.order;
+    if (!token || pending.current || !permitted) return;
+    pending.current = true; const version = generation.current;
+    setBusy(true); setError('');
+    try {
+      const next = await requestSandboxCartBuyer(id, revalidate ? 'quote' : 'reconcile', token, undefined,
+        revalidate ? view?.cart : undefined);
+      if (version === generation.current) {
+        setView(next);
+        if (next.state === 'checkout_ready') { setPayUnconfirmed(false); setQuoteDirty(false); }
+      }
+    } catch (err) { if (version === generation.current) setError(describeError(err)); }
+    finally { if (version === generation.current) { pending.current = false; setBusy(false); } }
+  }
+
   return <SandboxCartCustomerPanel view={view} hasToken={!!capture?.token} notice={capture?.token ? capture.message : undefined} error={error}
     busy={busy} quoteDirty={quoteDirty} canRetryPay={payUnconfirmed} pollStopped={pollStopped} onRefresh={() => void refresh()} onPay={() => void pay()}
+    onRecover={() => void recoverExisting()} onRevalidate={() => void recoverExisting(true)}
     paymentTarget={capture?.persistent ? '_self' : '_blank'} onPaymentOpen={() => {
       let storage: Storage | undefined;
       try { storage = window.sessionStorage; } catch { /* Preserve the original tab when storage is denied. */ }

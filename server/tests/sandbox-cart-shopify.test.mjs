@@ -385,3 +385,29 @@ test('installed SDK HTTP/version/body-size failures are safe and never retried; 
     await assert.rejects(twice.catalog(context()), code('sandbox_shopify_unavailable')); assert.equal(fetched, 1);
   });
 });
+
+test('only the exact owner-approved address repair can recognize edited:true, with unchanged frozen quote and full native proof', async () => {
+  const checkoutId = 'efdd3434-9db6-4daf-9b7d-6210ff61b795';
+  const q = { version: 1, currencyCode: 'USD', ready: true, taxesIncluded: false, subtotal: '24.95', shipping: '8.00', tax: '0.00', total: '32.95', totalDiscounts: '0.00',
+    lines: [{ variantId: 'gid://shopify/ProductVariant/68681679339771', productId: 'gid://shopify/Product/15498152968443', title: 'Selling Plans Ski Wax', quantity: 1, originalUnitPrice: '24.95', discountedTotal: '24.95', requiresShipping: true, taxable: true, taxLines: [] }],
+    shippingLine: { handle: 'eyJhbGciOiJIUzI1NiJ9.eyJ0aXRsZSI6IlN0YW5kYXJkIiwiY29kZSI6IlN0YW5kYXJkIiwic291cmNlIjoic2hvcGlmeSIsInByaWNlIjoiOC4wIiwiY3VycmVuY3kiOiJVU0QiLCJwcmljZV9wcmVzZW50bWVudCI6IjguMCIsImN1cnJlbmN5X3ByZXNlbnRtZW50IjoiVVNEIiwiZXN0aW1hdGVkX2RlbGl2ZXJ5X3RpbWVfcmFuZ2UiOm51bGwsImdyb3VwX2lkIjpudWxsfQ.BGvp0AdEsM9pzOE8-yLliZB9DReAtg3Hi-MmftQObZ8', title: 'Standard', code: 'Standard', source: 'shopify', originalPrice: '8.00', discountedPrice: '8.00', taxLines: [] },
+    shippingOptions: [
+      { handle: 'eyJhbGciOiJIUzI1NiJ9.eyJ0aXRsZSI6IlN0YW5kYXJkIiwiY29kZSI6IlN0YW5kYXJkIiwic291cmNlIjoic2hvcGlmeSIsInByaWNlIjoiOC4wIiwiY3VycmVuY3kiOiJVU0QiLCJwcmljZV9wcmVzZW50bWVudCI6IjguMCIsImN1cnJlbmN5X3ByZXNlbnRtZW50IjoiVVNEIiwiZXN0aW1hdGVkX2RlbGl2ZXJ5X3RpbWVfcmFuZ2UiOm51bGwsImdyb3VwX2lkIjpudWxsfQ.BGvp0AdEsM9pzOE8-yLliZB9DReAtg3Hi-MmftQObZ8', title: 'Standard', price: '8.00' },
+      { handle: 'eyJhbGciOiJIUzI1NiJ9.eyJ0aXRsZSI6IkV4cHJlc3MiLCJjb2RlIjoiRXhwcmVzcyIsInNvdXJjZSI6InNob3BpZnkiLCJwcmljZSI6IjE1LjAiLCJjdXJyZW5jeSI6IlVTRCIsInByaWNlX3ByZXNlbnRtZW50IjoiMTUuMCIsImN1cnJlbmN5X3ByZXNlbnRtZW50IjoiVVNEIiwiZXN0aW1hdGVkX2RlbGl2ZXJ5X3RpbWVfcmFuZ2UiOm51bGwsImdyb3VwX2lkIjpudWxsfQ.oNP6diprjxAFqZDRrubkm5XADIZbvAlyLopDvNChzD0', title: 'Express', price: '15.00' } ],
+    taxLines: [], discountCodes: [], destination: { ...DEST }, _native: { apiVersion: '2026-10', discount: null } };
+  const node = orderFromQuote(q, { id: 'gid://shopify/Order/19079357989115', sourceIdentifier: sandboxCartCheckoutReference(checkoutId), tags: ['mulch-whop-sandbox-cart', sandboxCartCheckoutOrderTag(checkoutId)], edited: true });
+  const good = harness({ lookupNodes: [node] });
+  assert.equal((await good.adapter.reconcile(context(), { checkoutId, quote: q })).id, node.id);
+  assert.equal(count(good, CREATE), 0);
+  for (const change of [n => { n.id = 'gid://shopify/Order/999'; }, n => { n.shippingAddress = null; }, n => { n.shippingAddress.lastName = 'Different name'; },
+    n => { n.currentTotalPriceSet = money('33.95'); }, n => { n.lineItems.nodes[0].quantity = 2; }, n => { n.transactions[0].test = false; }, n => { n.refunds = [{ id: 'gid://shopify/Refund/1' }]; }]) {
+    const changed = structuredClone(node); change(changed);
+    const blocked = harness({ lookupNodes: [changed] });
+    await assert.rejects(blocked.adapter.reconcile(context(), { checkoutId, quote: q }), code('sandbox_shopify_conflict'));
+    assert.equal(count(blocked, CREATE), 0);
+  }
+  const changedQuote = structuredClone(q); changedQuote.shippingOptions[1].handle = 'different-native-rate';
+  await assert.rejects(harness({ lookupNodes: [node] }).adapter.reconcile(context(), { checkoutId, quote: changedQuote }), code('sandbox_shopify_conflict'));
+  const generic = harness(); const genericQuote = await getQuote(generic);
+  await assert.rejects(harness({ lookupNodes: [orderFromQuote(genericQuote, { edited: true })] }).adapter.reconcile(context(), { checkoutId: CHECKOUT, quote: genericQuote }), code('sandbox_shopify_conflict'));
+});

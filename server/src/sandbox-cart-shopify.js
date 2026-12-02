@@ -113,7 +113,7 @@ const PRODUCT = 'id title status publishedAt isGiftCard tags requiresSellingPlan
 const VARIANT = `id title price taxable requiresComponents inventoryPolicy sellableOnlineQuantity
   inventoryItem { tracked requiresShipping } product { ${PRODUCT} }`;
 export const SANDBOX_CART_IDENTITY_QUERY = `query MulchSandboxCartIdentity { shop { id myshopifyDomain currencyCode } currentAppInstallation { accessScopes { handle } } }`;
-export const SANDBOX_CART_CATALOG_QUERY = `query MulchSandboxCartCatalog { productVariants(first: 50, query: "product_status:ACTIVE published_status:online_store_channel") { nodes { ${VARIANT} } pageInfo { hasNextPage } } }`;
+export const SANDBOX_CART_CATALOG_QUERY = `query MulchSandboxCartCatalog { productVariants(first: 50, query: "published_status:published") { nodes { ${VARIANT} } pageInfo { hasNextPage } } }`;
 export const SANDBOX_CART_VARIANTS_QUERY = `query MulchSandboxCartVariants($ids: [ID!]!) { nodes(ids: $ids) { ... on ProductVariant { ${VARIANT} } } }`;
 const SHIPPING = `title code source shippingRateHandle isRemoved originalPriceSet { ${B} } discountedPriceSet { ${B} } taxLines { ${T} }`;
 export const SANDBOX_CART_CALCULATE_MUTATION = `mutation MulchSandboxCartCalculate($input: DraftOrderInput!) {

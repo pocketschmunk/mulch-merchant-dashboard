@@ -122,6 +122,8 @@ test('strict context/cart/ref bounds fail before transport, and references are s
 });
 
 test('catalog uses active published native variants and strips provider extras; policy exclusions are not public', async () => {
+  assert.match(CATALOG, /productVariants\(first: 50, query: "published_status:published"\)/);
+  assert.equal(CATALOG.includes('product_status:'), false);
   const variants = [variant({ privateExtra: 'do-not-leak' }), variant({ id: 'gid://shopify/ProductVariant/102', product: { ...variant().product, isGiftCard: true } }),
     variant({ id: 'gid://shopify/ProductVariant/103', product: { ...variant().product, tags: ['gift-card'] } }),
     variant({ id: 'gid://shopify/ProductVariant/104', product: { ...variant().product, status: 'DRAFT' } }),

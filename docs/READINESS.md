@@ -8,6 +8,8 @@ Later owner authorization established the separate Free Render sandbox and sandb
 
 Merchant Standard/Premium SaaS billing now has existing-membership Whop management links on both the paid Plan & billing page and the locked recovery gate. Paid-store access dates come from the server's durable current entitlement, not predicted renewal invoices. Published prices are not represented as provider-verified charges. Failed/nonactive/current-period-unpaid evidence locks the affected store; successful verified payment can restore the same binding using visible 60-second/return checks. Both existing sandbox plans report automatic collection, but future native renewal execution has not been tested. See [Merchant billing recovery](MERCHANT-BILLING-RECOVERY.md).
 
+Settings → Setup check now separates paid merchant setup and existing last-30-day sandbox capture/actual collected-fee/Shopify TEST-order evidence from still-blocked production launch. Fixed internal links open the relevant settings, and stale or foreign-store reads cannot display current proof. The read reuses database evidence without a provider refresh or activation. See [Setup checks](SETUP-CHECKS.md).
+
 Production merchant distribution/payment approval, real customer tax/discount outcomes, upsells, pixels/CAPI, recurring customer subscriptions, renewals and operational cancellation/portal/recovery engines remain unfinished. Refund implementation, funding, troubleshooting and support outreach are explicitly deferred by the owner. No live-payment activation is implied by this reporting change.
 
 ## Source-backed account and configuration workflows
@@ -30,4 +32,4 @@ Source tests use isolated PostgreSQL, loopback HTTP and mocked native provider/e
 
 ## Owner-controlled live activation
 
-Live merchant fee collection still requires all four independent gates: LIVE_PAYMENT_ACTIVATION_APPROVED, TAX_INCLUSIVE_SANDBOX_VERIFIED, ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE and BUYER_FEES_DISABLED_VERIFIED. No gate was activated in this task. Nothing was deployed, hosted by Manus, pushed to GitHub, connected to a real merchant account or charged. The existing Shopify landing/seller checkout assets and prior ZIPs remain separate and unchanged until the owner chooses to replace them.
+Live merchant fee collection still requires all four independent gates: LIVE_PAYMENT_ACTIVATION_APPROVED, TAX_INCLUSIVE_SANDBOX_VERIFIED, ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE and BUYER_FEES_DISABLED_VERIFIED. No gate was activated in this continuation. The separately authorized Free Render sandbox and sandbox Git branch are described above; production launch is not implied. Nothing is hosted by Manus, and no real buyer charge is performed. The existing Shopify landing/seller checkout assets and prior ZIPs remain separate and unchanged until the owner chooses to replace them.

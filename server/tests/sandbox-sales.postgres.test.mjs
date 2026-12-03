@@ -150,13 +150,29 @@ async function fixture(t) {
     attempt: async cartId => (await pool.query('SELECT * FROM mulch_sandbox_cart_checkouts WHERE id=$1', [cartId])).rows[0] };
 }
 
-async function withApi(f, work, { enabled = true, paid = true, userId = f.owner } = {}) {
+async function withApi(f, work, { enabled = true, paid = true, userId = f.owner, afterFacts } = {}) {
   const statements = [];
+  let merchantFactsReady;
+  const merchantFacts = new Promise(resolve => { merchantFactsReady = resolve; });
+  let factsHook = afterFacts;
   const pool = {
-    async query(sql, values) { statements.push(sql); return f.pool.query(sql, values); },
+    async query(sql, values) {
+      statements.push(sql);
+      const result = await f.pool.query(sql, values);
+      if (sql.startsWith('SELECT * FROM mulch_sandbox_merchant_accounts WHERE')) merchantFactsReady();
+      return result;
+    },
     async connect() {
       const client = await f.pool.connect();
-      return { async query(sql, values) { statements.push(sql); return client.query(sql, values); }, release() { client.release(); } };
+      return { async query(sql, values) {
+        statements.push(sql);
+        const result = await client.query(sql, values);
+        if (sql === 'COMMIT' && factsHook) {
+          await merchantFacts;
+          const hook = factsHook; factsHook = null; await hook();
+        }
+        return result;
+      }, release() { client.release(); } };
     },
   };
   const originalFetch = globalThis.fetch;
@@ -181,7 +197,8 @@ async function withApi(f, work, { enabled = true, paid = true, userId = f.owner 
       const response = await fetch(`${base}${path}`, { method, headers: {
         ...(authenticated ? { 'x-test-auth': 'yes' } : {}), Origin: SANDBOX_ORIGIN, 'X-CSRF-Token': CSRF,
       } });
-      return { status: response.status, data: await response.json() };
+      const text = await response.text();
+      return { status: response.status, headers: response.headers, data: text ? JSON.parse(text) : null };
     };
     await work(request, statements);
     assert.equal(networkCalls, requests, 'Only explicit localhost API requests occurred; no provider refreshes.');
@@ -410,29 +427,89 @@ test('isolated PostgreSQL sandbox sales report contract', { skip: !enabled }, as
   });
 
   await t.test('actual enabled API returns the owned report/bootstrap and enforces authentication, paid access, owner, period and GET-only gates', async t => {
-    const f = await fixture(t); await f.cart({ captured: true, actual: '92', state: 'order_created' });
+    const f = await fixture(t), c = await f.cart({ captured: true, actual: '92', state: 'order_created' });
     const path = `/api/stores/${f.row.id}/sandbox-sales`;
+    const setupPath = `/api/stores/${f.row.id}/setup-check`;
     await withApi(f, async (request, statements) => {
       let response = await request(path); assert.equal(response.status, 200); contract(response.data);
       assert.equal(response.data.summary.capturedGrossMinor, '3295'); assert.equal(response.data.summary.testOrderCount, 1);
       response = await request(`${path}?period=7d`); assert.equal(response.status, 200); assert.equal(response.data.period, '7d');
       response = await request(`/api/stores/${f.row.id}/bootstrap`); assert.equal(response.status, 200);
       contract(response.data.sandboxSales); assert.equal(response.data.sandboxSales.summary.testOrderCount, 1);
+      response = await request(setupPath); assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.deepEqual(Object.keys(response.data).sort(), ['checks', 'storeId']);
+      assert.equal(response.data.storeId, f.row.id);
+      const sandboxChecks = response.data.checks.filter(item => item.id.startsWith('sandbox-'));
+      assert.deepEqual(sandboxChecks.map(item => [item.id, item.status]), [
+        ['sandbox-capture', 'verified'], ['sandbox-fees', 'verified'], ['sandbox-order', 'verified'],
+      ]);
+      for (const item of response.data.checks) assert.deepEqual(Object.keys(item).sort(), ['detail', 'id', 'label', 'status']);
+      for (const id of ['payments', 'review', 'runtime', 'ai-mcp']) assert.equal(response.data.checks.find(item => item.id === id).status, 'blocked');
+      const serialized = JSON.stringify(response.data);
+      assert.doesNotMatch(serialized, /SECRET_|ciphertext|buyer_token|customer|"items"|"summary"|"native"|paymentId|shopifyOrderId|account_id/);
+      for (const privateValue of [f.owner, f.child, c.id, c.quoteId, c.paymentId, c.orderId]) assert.equal(serialized.includes(privateValue), false);
       for (const query of ['period=bad', 'period=', 'period=7d&period=30d', 'period=7d&extra=1', 'customer=SECRET']) {
         response = await request(`${path}?${query}`); assert.equal(response.status, 400);
       }
       for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) assert.equal((await request(path, { method })).status, 404);
+      for (const query of ['period=30d', 'period=7d', 'period=', 'period=30d&period=30d', 'storeId=foreign', 'customer=SECRET', 'extra=1']) {
+        const reports = statements.filter(sql => sql.startsWith('WITH scoped AS')).length;
+        response = await request(`${setupPath}?${query}`); assert.equal(response.status, 400);
+        assert.equal(response.data.error, 'invalid_input'); assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.equal(statements.filter(sql => sql.startsWith('WITH scoped AS')).length, reports);
+      }
+      for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']) assert.equal((await request(setupPath, { method })).status, 404);
       const count = statements.length;
       assert.equal((await request(path, { authenticated: false })).status, 401); assert.equal(statements.length, count);
+      response = await request(setupPath, { authenticated: false }); assert.equal(response.status, 401);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store'); assert.equal(statements.length, count);
       assert.equal((await request(`/api/stores/${randomUUID()}/sandbox-sales`)).status, 404);
+      assert.equal((await request(`/api/stores/${randomUUID()}/setup-check`)).status, 404);
       assert.equal((await request(`${path}/extra`)).status, 404);
+      assert.equal((await request(`${setupPath}/extra`)).status, 404);
       assert.equal((await request(`/api/stores/${f.row.id}/analytics`)).data.analytics.revenueMinor, '0');
       assert.deepEqual((await request(`/api/stores/${f.row.id}/orders`)).data.items, []);
     });
     await withApi(f, async (request, statements) => {
       assert.equal((await request(path)).status, 402); assert.equal(statements.length, 0);
+      const response = await request(setupPath); assert.equal(response.status, 402);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store'); assert.equal(statements.length, 0);
     }, { paid: false });
-    await withApi(f, async request => { assert.equal((await request(path)).status, 404); }, { userId: f.foreignOwner });
+    await withApi(f, async (request, statements) => {
+      assert.equal((await request(path)).status, 404);
+      const response = await request(setupPath); assert.equal(response.status, 404);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(Object.hasOwn(response.data, 'checks'), false);
+      assert.equal(statements.some(sql => sql.startsWith('WITH scoped AS')), false);
+    }, { userId: f.foreignOwner });
+    await f.pool.query("UPDATE mulch_entitlements SET verification_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [f.entitlement]);
+    await withApi(f, async (request, statements) => {
+      const response = await request(setupPath); assert.equal(response.status, 404);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(Object.hasOwn(response.data, 'checks'), false);
+      assert.equal(statements.some(sql => sql.startsWith('WITH scoped AS')), false);
+    });
+  });
+
+  await t.test('setup-check rechecks both current lease deadlines after successful sandbox facts before responding', async t => {
+    for (const deadline of ['verification_expires_at', 'paid_until']) await t.test(deadline, async t => {
+      const f = await fixture(t); await f.cart({ captured: true, actual: '92', state: 'order_created' });
+      let factsRead = false;
+      await withApi(f, async (request, statements) => {
+        const response = await request(`/api/stores/${f.row.id}/setup-check`);
+        assert.equal(factsRead, true); assert.equal(response.status, 404);
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.deepEqual(Object.keys(response.data).sort(), ['error', 'message']);
+        assert.equal(response.data.error, 'not_found');
+        assert.doesNotMatch(JSON.stringify(response.data), /SECRET_|sandbox-capture|sandbox-fees|sandbox-order|checks|storeId/);
+        assert.equal(statements.filter(sql => sql.startsWith('WITH scoped AS')).length, 1);
+        assert.match(statements.at(-1), /^SELECT s\.\*/);
+      }, { afterFacts: async () => {
+        factsRead = true;
+        await f.pool.query(`UPDATE mulch_entitlements SET ${deadline}=clock_timestamp()-interval '1 second' WHERE id=$1`, [f.entitlement]);
+      } });
+    });
   });
 
   await t.test('production-off API omits optional report and never queries sandbox sales tables', async t => {
@@ -442,6 +519,10 @@ test('isolated PostgreSQL sandbox sales report contract', { skip: !enabled }, as
       const bootstrap = await request(`/api/stores/${f.row.id}/bootstrap`); assert.equal(bootstrap.status, 200);
       assert.equal(Object.hasOwn(bootstrap.data, 'sandboxSales'), false);
       assert.equal(bootstrap.data.analytics.revenueMinor, '0');
+      const setup = await request(`/api/stores/${f.row.id}/setup-check`); assert.equal(setup.status, 200);
+      assert.equal(setup.data.storeId, f.row.id); assert.equal(setup.headers.get('cache-control'), 'private, no-store');
+      assert.equal(setup.data.checks.some(item => item.id.startsWith('sandbox-')), false);
+      for (const id of ['payments', 'review', 'runtime']) assert.equal(setup.data.checks.find(item => item.id === id).status, 'blocked');
       assert.deepEqual((await request(`/api/stores/${f.row.id}/orders`)).data.items, []);
       for (const sql of statements) assert.doesNotMatch(sql, /mulch_sandbox_(cart|merchant)/);
     }, { enabled: false });

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Analytics, Bootstrap, Check, Order, Store } from '../types';
+import type { Analytics, Bootstrap, Order, Store } from '../types';
 import type { Requester } from '../lib/api';
 import { describeError, storePath } from '../lib/api';
 import { createMerchantOnboardingController, initialMerchantOnboardingState, isSandboxMerchantEnvironment, merchantEnvironment, merchantStateLabel, merchantVerificationLabel, readSandboxMerchantEvidence, safeSandboxMerchantUrl } from '../lib/merchant-onboarding';
@@ -32,12 +32,7 @@ export function Records({ storeId, api, endpoint, title, description }: { storeI
   useEffect(() => { let active = true; setItems(null); setError(''); api<{ items: Record<string, unknown>[] }>(storePath(storeId, endpoint)).then(response => { if (active) setItems(response.items); }).catch(err => { if (active) setError(describeError(err)); }); return () => { active = false; }; }, [api, storeId, endpoint]);
   return <Panel title={title}>{error ? <Notice error>{error}</Notice> : items === null ? <Loading text="Loading server records…" /> : !items.length ? <Empty title={`No ${title.toLowerCase()} yet`}>{description} No synthetic records are included.</Empty> : endpoint === 'orders' ? <OrderTable items={items as unknown as Order[]} /> : <div className="table-scroll"><table><thead><tr><th>Record</th><th>Status</th><th>Recorded amount</th><th>Created</th></tr></thead><tbody>{items.map((item, index) => <tr key={String(item.id ?? index)}><td>{String(item.id ?? 'Unidentified record')}</td><td>{typeof item.status === 'string' ? item.status : 'Not reported'}</td><td>{typeof item.totalMinor === 'string' ? money(item.totalMinor) : typeof item.amountMinor === 'string' ? money(item.amountMinor) : 'Not reported'}</td><td>{typeof item.createdAt === 'string' ? item.createdAt : 'Not reported'}</td></tr>)}</tbody></table></div>}</Panel>;
 }
-export function SetupCheck({ storeId, api }: { storeId: string; api: Requester }) {
-  const [checks, setChecks] = useState<Check[] | null>(null); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
-  async function refresh() { setBusy(true); setError(''); try { const response = await api<{ checks: Check[] }>(storePath(storeId, 'setup-check')); setChecks(response.checks); } catch (err) { setError(describeError(err)); } finally { setBusy(false); } }
-  useEffect(() => { let active = true; api<{ checks: Check[] }>(storePath(storeId, 'setup-check')).then(response => { if (active) setChecks(response.checks); }).catch(err => { if (active) setError(describeError(err)); }); return () => { active = false; }; }, [api, storeId]);
-  return <Panel title="Server readiness evidence" action={<button className="button small" onClick={refresh} disabled={busy}>Refresh checks</button>}><p className="muted">Read-only checks do not contact payment providers or activate anything.</p>{error && <Notice error>{error}</Notice>}{checks ? checks.map(check => <div className="data-row" key={check.id}><div><strong>{check.label}</strong><p className="muted">{check.detail}</p></div><Badge tone={check.status === 'verified' ? 'good' : 'warn'}>{check.status}</Badge></div>) : !error && <Loading />}</Panel>;
-}
+export { SetupCheck } from './SetupCheck';
 
 export function MerchantPaymentEvidence({ status }: { status: MerchantEvidence }) {
   const approved = status.verificationApproved && status.state === 'verified';

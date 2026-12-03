@@ -24,10 +24,55 @@ export function capabilities(plan, store) {
   data.subscriptions = plan === 'premium' ? { available: true } : { available: false, reason: 'An active paid Premium plan is required.' };
   return data;
 }
-export function setupChecks(store, fees) {
+
+const SANDBOX_SCOPE = 'Historical last-30-days sandbox USD fake-money proof only; not KYC, live activation, fulfillment, payouts, tax or discount verification. Refunds remain deferred.';
+function sandboxProofChecks(store, sales) {
+  // Only the internal owned report supplies proof, never settings or report items.
+  // Its current implementation is restricted to this separate Shopify TEST shop.
+  if (store.shopDomain !== 'mulch-integration-test.myshopify.com' || sales?.environment !== 'sandbox'
+    || sales.currencyCode !== 'USD' || sales.period !== '30d') return [];
+  const summary = sales.summary;
+  if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return [];
+  const counts = ['capturedCount', 'testOrderCount', 'pendingCount', 'reviewCount'];
+  const cents = ['capturedGrossMinor', 'expectedFeeMinor', 'collectedFeeMinor'];
+  if (!counts.every(key => Number.isSafeInteger(summary[key]) && summary[key] >= 0)
+    || !cents.every(key => typeof summary[key] === 'string' && /^(0|[1-9][0-9]*)$/.test(summary[key]))) return [];
+  const { capturedCount, testOrderCount, pendingCount, reviewCount, expectedFeeMinor, collectedFeeMinor } = summary;
+  if (!Number.isSafeInteger(capturedCount + pendingCount) || testOrderCount > capturedCount
+    || reviewCount > capturedCount + pendingCount
+    || (capturedCount === 0 && cents.some(key => summary[key] !== '0'))) return [];
+
+  const partial = pendingCount > 0 ? ' Additional preparations remain pending; this is not proof that every attempt completed.' : '';
+  const check = (id, label, status, detail) => ({ id, label, status, detail: `${detail} ${SANDBOX_SCOPE}` });
+  if (reviewCount > 0) return [
+    check('sandbox-capture', 'Sandbox payment capture', 'blocked', 'Sandbox history requires review; do not treat recorded captures as clean setup proof.'),
+    check('sandbox-fees', 'Sandbox fee collection', 'blocked', 'Sandbox history requires reconciliation; requested fees are not collected-fee proof.'),
+    check('sandbox-order', 'Sandbox Shopify TEST order', 'blocked', 'Sandbox history requires review; stored TEST-order claims are not clean setup proof or live write-back approval.'),
+  ];
+  const captured = capturedCount > 0;
+  const prepared = captured || pendingCount > 0;
+  const collected = captured && expectedFeeMinor !== '0' && collectedFeeMinor !== '0' && expectedFeeMinor === collectedFeeMinor;
+  const mismatch = captured && collectedFeeMinor !== '0' && expectedFeeMinor !== collectedFeeMinor;
   return [
-    { id: 'plan', label: 'Paid Mulch plan', status: 'verified', detail: `An active paid ${store.plan === 'premium' ? 'Premium' : 'Standard'} membership is bound to this store; its proof is checked on every request.` },
-    { id: 'shopify', label: 'Shopify ownership', status: store.readiness.shopify === 'verified' ? 'verified' : 'blocked', detail: store.readiness.shopify === 'verified' ? 'Provider shop identity and read-only authorization are verified. Product/order snapshots are visible in Store & Shopify; this does not verify payment processing or order write-back.' : 'A saved shop domain is not ownership proof. Complete Shopify authorization from Store & Shopify.' },
+    check('sandbox-capture', 'Sandbox payment capture', captured ? 'verified' : prepared ? 'configured' : 'missing', captured
+      ? `At least one owned sandbox payment capture is recorded.${partial}`
+      : prepared ? 'Sandbox preparations are pending; no owned payment capture is recorded.' : 'No owned sandbox payment capture is recorded in the last 30 days.'),
+    check('sandbox-fees', 'Sandbox fee collection', mismatch ? 'blocked' : collected ? 'verified' : prepared ? 'configured' : 'missing', mismatch
+      ? 'Actual collected sandbox fees do not exactly match expected integer cents; reconciliation is required.'
+      : collected ? `Positive actual collected sandbox fees exactly match expected integer cents for recorded captures.${partial}`
+      : !captured ? 'No captured payment supports fee collection; a requested fee alone is not collected proof.'
+      : expectedFeeMinor === '0' ? 'No positive expected sandbox fee is recorded; zero fees do not prove collection.'
+      : 'Sandbox capture is recorded but actual fee collection is pending or missing; requested fees alone are not collected proof.'),
+    check('sandbox-order', 'Sandbox Shopify TEST order', testOrderCount > 0 ? 'verified' : prepared ? 'configured' : 'missing', testOrderCount > 0
+      ? `At least one separate sandbox Shopify TEST order has stored native proof; this is not live order write-back.${testOrderCount < capturedCount ? ' TEST-order proof is partial; other captured payments have no completed TEST order.' : ''}${partial}`
+      : prepared ? 'Separate sandbox Shopify TEST-order proof is pending or missing; no completed TEST order is verified.' : 'No separate sandbox Shopify TEST-order proof is recorded in the last 30 days.'),
+  ];
+}
+
+export function setupChecks(store, fees, sales) {
+  return [
+    { id: 'plan', label: 'Paid Mulch plan', status: 'verified', detail: `An active paid ${store.plan === 'premium' ? 'Premium' : 'Standard'} membership is bound to this store. The server enforces its current verification lease on each request; this is not a fresh provider call on every request.` },
+    { id: 'shopify', label: 'Shopify ownership', status: store.readiness.shopify === 'verified' ? 'verified' : 'blocked', detail: store.readiness.shopify === 'verified' ? 'Provider shop identity and read-only authorization are verified. Product/order snapshots are visible in Store & Shopify; this does not verify payment processing or live order write-back. Separate sandbox TEST-order proof may be shown below.' : 'A saved shop domain is not ownership proof. Complete Shopify authorization from Store & Shopify.' },
     { id: 'country', label: 'Merchant country', status: 'configured', detail: store.paymentConnection?.environment === 'sandbox'
       ? 'Declared store country is separate from provider account configuration and verified business identity. Sandbox country matching is not KYC or live-payment approval.'
       : 'Country is saved; provider identity/country verification has not been implemented.' },
@@ -38,6 +83,7 @@ export function setupChecks(store, fees) {
     { id: 'review', label: 'Store review', status: 'blocked', detail: 'Verified store-review runtime is not configured. Saved/operator flags cannot approve a store.' },
     { id: 'ledger', label: 'Fee reconciliation', status: fees.reviewRequired || fees.unresolvedAttemptId ? 'blocked' : 'configured', detail: fees.reviewRequired || fees.unresolvedAttemptId ? 'An existing fee-ledger command needs reconciliation; do not create a replacement charge.' : 'Fee policy is shared with the tested ledger. No live fee collection is implied.' },
     { id: 'runtime', label: 'Checkout and fulfillment runtime', status: 'blocked', detail: NOT_READY },
-    { id: 'ai-mcp', label: 'AI & MCP', status: 'blocked', detail: 'Unverified feature scope; no AI or MCP service is activated.' }
+    { id: 'ai-mcp', label: 'AI & MCP', status: 'blocked', detail: 'Unverified feature scope; no AI or MCP service is activated.' },
+    ...sandboxProofChecks(store, sales),
   ];
 }

@@ -258,8 +258,14 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         case 'recovery': premium(row.plan); return send(res, 200, { items: [], metrics: {} });
         case 'fees': return send(res, 200, await models.fees.summary(storeId));
         case 'setup-check': {
-          const [store, fees] = await Promise.all([models.publicStore(row), models.fees.summary(storeId)]);
-          return send(res, 200, { checks: setupChecks(store, fees) });
+          if ([...url.searchParams.keys()].length) fail('invalid_input', 'Setup check does not accept query parameters.');
+          const [store, fees, sales] = await Promise.all([
+            models.publicStore(row), models.fees.summary(storeId), sandboxSales.enabled ? sandboxSales.report(row) : null,
+          ]);
+          const checks = setupChecks(store, fees, sales);
+          // Fact assembly may outlive the paid proof; never return a stale lease.
+          await models.storeRow(session.user.id, row.id);
+          return send(res, 200, { storeId: row.id, checks });
         }
         case 'billing': return send(res, 200, models.billing(row));
         case 'ai-mcp': return send(res, 200, { configured: false, verified: false, message: 'AI & MCP scope is unverified. No AI service, MCP credential or live automation is configured.' });

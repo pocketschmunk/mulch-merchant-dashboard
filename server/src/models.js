@@ -215,7 +215,8 @@ export class Models {
     return result.rows.map(item => ({ id: item.id, orderReference: item.order_reference, status: item.status, grossMinor: item.gross_minor, refundedMinor: item.refunded_minor, paidAt: date(item.counted_at), source: 'verified-fee-ledger', shopifyFulfillmentVerified: false }));
   }
   billing(row) {
-    return { plan: row.plan, planStatus: 'active', plans: PLANS, features: {
+    return { storeId: row.id, paidAccessUntil: date(row.paid_until), verificationExpiresAt: date(row.verification_expires_at),
+      plan: row.plan, planStatus: 'active', plans: PLANS, features: {
       oneTimeCheckoutConfiguration: true, analytics: true, shippingConfiguration: true,
       customerSubscriptions: row.plan === 'premium', customerPortal: row.plan === 'premium',
       paymentRecovery: row.plan === 'premium', recurringAnalytics: row.plan === 'premium',

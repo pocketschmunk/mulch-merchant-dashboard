@@ -22,6 +22,14 @@ Signed-in purchase-gate and dashboard screens recheck access on the existing 60-
 
 Whop controls its recovery retries, customer notifications and required bank authentication. Its current documentation describes a five-day retry window and cancellation if still unpaid afterward. Do not assume a card update reinstates an already canceled subscription. Mulch does not send a retry/charge request or alter Whop's retry/grace settings in this change.
 
+## Manage billing before a failure
+
+Settings → Plan & billing now exposes the same official existing-membership management entry point to paid Standard and Premium merchants. It supports buyer-authenticated payment-method updates, invoice/history viewing and cancellation in Whop; these are not new Mulch mutation endpoints. The merchant must select the correct existing membership if they have several. Whop displays the cancellation effective date. Mulch follows verified native membership status and paid evidence; no immediate-versus-end-of-period cancellation policy is invented by this screen.
+
+The existing paid-owned billing GET adds only `storeId`, `paidAccessUntil` and `verificationExpiresAt`, from the actual selected store and durable entitlement. The client checks exact store/plan/status and current paid and verification boundaries, drops unused provider fields, suppresses old-store responses and fails closed on unavailable or expired evidence. The summary tracks the store metadata already refreshed by the existing access checks; it does not add another billing scheduler. Refresh payment verification remains an explicit action and never creates a charge.
+
+Published $150/$250 plan prices are labeled as published prices, **not provider-verified invoice or renewal amounts**. The previously misleading provider-verified price label is removed. Actual invoices, saved billing details and effective cancellation dates remain in Whop. Paid-access expiry is not presented as the next invoice date or a prediction that renewal will succeed. Existing provider prices/settings remain unchanged.
+
 ## Delivery boundaries
 
 This source change targets the existing sandbox branch and Free Render sandbox only. No credentials, scopes, hooks, provider subscriptions, recurring collection settings, merchant-customer payment flags, database schemas, accepted sandbox carts/orders, Shopify landing or production services are changed. Refund work remains deferred. Future shopper subscription engines remain unfinished and separate.

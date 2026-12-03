@@ -152,6 +152,8 @@ test('merchant Standard/Premium billing recovery: real source gates and durable 
           assert.equal(result.data.error, status === 402 ? 'subscription_required' : 'not_found');
           assert.equal(JSON.stringify(result.data).includes(resource.id), false);
         }
+        const billing = await request(`/api/stores/${store.id}/billing`);
+        assert.equal(billing.status, status, 'Suspended, failed, or otherwise non-active stores cannot read billing');
         const mutation = await request(`/api/stores/${store.id}/resources/general/${resource.id}`, {
           method: 'DELETE'
         });
@@ -174,7 +176,18 @@ test('merchant Standard/Premium billing recovery: real source gates and durable 
         const resources = await request(`/api/stores/${store.id}/resources/general`);
         assert.equal(resources.status, 200);
         assert.deepEqual(resources.data.items, [resource]);
-        assert.equal((await models.storeRow(user.id, store.id)).entitlement_id, entitlementId);
+        const billing = await request(`/api/stores/${store.id}/billing`);
+        assert.equal(billing.status, 200);
+        const current = await models.storeRow(user.id, store.id);
+        assert.equal(current.entitlement_id, entitlementId);
+        assert.equal(billing.data.storeId, store.id);
+        assert.equal(billing.data.paidAccessUntil, iso(current.paid_until));
+        assert.equal(billing.data.verificationExpiresAt, iso(current.verification_expires_at));
+        assert.equal(billing.data.plan, plan);
+        assert.equal(billing.data.planStatus, 'active');
+        assert.ok(Array.isArray(billing.data.plans));
+        assert.ok(billing.data.features);
+        assert.doesNotMatch(JSON.stringify(billing.data), /invoice|card|provider/i);
         assert.deepEqual(identity(await row()), immutableEntitlement);
         assert.deepEqual(await dataSnapshot(), retainedData);
       };
@@ -336,7 +349,16 @@ test('merchant Standard/Premium billing recovery: real source gates and durable 
           const resources = await request(`/api/stores/${secondStore.id}/resources/general`);
           assert.equal(resources.status, 200);
           assert.deepEqual(resources.data.items, [secondResource]);
-          assert.equal((await models.storeRow(user.id, secondStore.id)).entitlement_id, secondEntitlementId);
+          const secondBilling = await request(`/api/stores/${secondStore.id}/billing`);
+          assert.equal(secondBilling.status, 200);
+          const secondCurrent = await models.storeRow(user.id, secondStore.id);
+          assert.equal(secondCurrent.entitlement_id, secondEntitlementId);
+          assert.equal(secondBilling.data.storeId, secondStore.id);
+          assert.equal(secondBilling.data.paidAccessUntil, iso(secondCurrent.paid_until));
+          assert.equal(secondBilling.data.verificationExpiresAt, iso(secondCurrent.verification_expires_at));
+          assert.equal(secondBilling.data.plan, secondPlan);
+          assert.equal(secondBilling.data.planStatus, 'active');
+          assert.doesNotMatch(JSON.stringify(secondBilling.data), /invoice|card|provider/i);
           assert.deepEqual(await dataSnapshot(), retainedData);
         });
       });

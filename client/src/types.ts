@@ -31,7 +31,20 @@ export interface Analytics {
 }
 export interface FeeSummary { lifetimeGrossMinor: string; earnedBasisPoints: number; expectedFeeMinor: string; collectedFeeMinor: string; refundedMinor: string; unresolvedAttemptId: string | null; reviewRequired: boolean }
 export interface Capability { available: boolean; reason?: string }
-export interface Bootstrap { store: Store; user: User; resources: Record<string, Resource[]>; analytics: Analytics; fees: FeeSummary; capabilities: Record<string, Capability> }
+export interface SandboxSale {
+  id: string; createdAt: string; state: string; paymentId: string | null; paidAt: string | null;
+  grossMinor: string | null; expectedFeeMinor: string | null; collectedFeeMinor: string | null; basisPoints: number | null;
+  feeStatus: 'not_requested' | 'awaiting_payment' | 'pending' | 'collected' | 'review_required';
+  shopifyOrderId: string | null; shopifyOrderName: string | null;
+  orderStatus: 'not_created' | 'pending' | 'created' | 'review_required'; reviewRequired: boolean;
+}
+export interface SandboxSalesReport {
+  environment: 'sandbox'; currencyCode: 'USD'; period: '7d' | '30d' | '90d' | '365d'; generatedAt: string;
+  summary: { capturedCount: number; testOrderCount: number; pendingCount: number; reviewCount: number;
+    capturedGrossMinor: string; expectedFeeMinor: string; collectedFeeMinor: string };
+  items: SandboxSale[]; hasMore: boolean;
+}
+export interface Bootstrap { store: Store; user: User; resources: Record<string, Resource[]>; analytics: Analytics; fees: FeeSummary; capabilities: Record<string, Capability>; sandboxSales?: SandboxSalesReport | null }
 export interface Check { id: string; label: string; status: 'missing' | 'configured' | 'verified' | 'blocked'; detail: string }
 export interface Block { id: string; type: string; title: string; body: string; visible: boolean }
 export interface Design { accent: string; background: string; logoUrl: string; heading: string; language: string; blocks: Block[] }

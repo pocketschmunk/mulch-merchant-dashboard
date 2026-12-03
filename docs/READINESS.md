@@ -2,6 +2,12 @@
 
 The release reproduces the reference's functional navigation and intended Standard/Premium allocation with original Mulch branding. It is a portable source build, **not proof of a live replacement checkout platform**. Only paid verified accounts can access the dashboard. A screen, saved draft, provider status request or passing local test is not a completed live merchant integration.
 
+## Current isolated sandbox continuation
+
+Later owner authorization established the separate Free Render sandbox and sandbox Git branch. Native merchant-child fake payment, actual application-fee collection and matching Shopify TEST order have been verified there. The new merchant-visible sandbox sales report reads that existing durable evidence on Home, Analytics Overview and Orders; it does not merge sandbox values into live revenue, production fee tiers, spendable funds or MRR. See [Sandbox sales](SANDBOX-SALES.md) for its exact scope. Earlier source-only/no-deployment wording below describes the original release phase, not the subsequent authorized sandbox work.
+
+Production merchant distribution/payment approval, real customer tax/discount outcomes, upsells, pixels/CAPI, recurring customer subscriptions, renewals and operational cancellation/portal/recovery engines remain unfinished. Refund implementation, funding, troubleshooting and support outreach are explicitly deferred by the owner. No live-payment activation is implied by this reporting change.
+
 ## Source-backed account and configuration workflows
 
 Mulch email/password account creation, verification, password reset, server sessions and payment-access gates are implemented as server code with isolated tests. Resend delivery requires the owner's verified sender and key. Paid access requires the owner's configured Whop read-only seller key and actual sandbox/native verification. Unpaid accounts have only the purchase/verification gate. Standard and Premium are paid plan entitlements; no free dashboard or public demo exists.

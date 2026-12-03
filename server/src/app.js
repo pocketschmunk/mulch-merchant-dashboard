@@ -11,6 +11,7 @@ import { sandboxCustomerEnabled, sandboxWhopConfiguration, SANDBOX_FLOW } from '
 import { createSandboxCartCheckout } from './sandbox-cart-checkout.js';
 import { SANDBOX_CART_FLOW, SANDBOX_MERCHANT_CART_FLOW } from './sandbox-cart-whop.js';
 import { createSandboxMerchantOnboarding } from './sandbox-merchant-onboarding.js';
+import { createSandboxSales } from './sandbox-sales.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -40,6 +41,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   if (merchantOnboarding.configured) models.fees.sandboxMerchantOnboarding = merchantOnboarding;
   const sandboxCheckout = sandboxCustomerEnabled(env) ? createSandboxCustomerCheckout({ pool, env, models, shopify, entitlements }) : null;
   const sandboxCart = sandboxCustomerEnabled(env) ? suppliedSandboxCart ?? createSandboxCartCheckout({ pool, env, models, shopify, entitlements, merchantOnboarding }) : null;
+  const sandboxSales = createSandboxSales({ pool, models, enabled: sandboxCart?.merchantFlowEnabled === true && merchantOnboarding.configured === true });
   if (onSandboxReady !== undefined && typeof onSandboxReady !== 'function') throw new TypeError('The internal sandbox hook must be a function.');
   if (onSandboxCartReady !== undefined && typeof onSandboxCartReady !== 'function') throw new TypeError('The internal cart hook must be a function.');
   if (onSandboxMerchantReady !== undefined && typeof onSandboxMerchantReady !== 'function') throw new TypeError('The internal merchant hook must be a function.');
@@ -238,8 +240,13 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (req.method !== 'GET') fail('not_found', 'API route not found.', 404);
       switch (section) {
         case 'bootstrap': {
-          const [store, resources, analytics, fees] = await Promise.all([models.publicStore(row), models.resourcesForBootstrap(row), models.analytics(row), models.fees.summary(storeId)]);
-          return send(res, 200, { store, user: publicUser(session.user), resources, analytics, fees, capabilities: capabilities(row.plan, store) });
+          const [store, resources, analytics, fees, sales] = await Promise.all([models.publicStore(row), models.resourcesForBootstrap(row), models.analytics(row), models.fees.summary(storeId), sandboxSales.report(row)]);
+          return send(res, 200, { store, user: publicUser(session.user), resources, analytics, fees, capabilities: capabilities(row.plan, store), ...(sales ? { sandboxSales: sales } : {}) });
+        }
+        case 'sandbox-sales': {
+          if (!sandboxSales.enabled) fail('not_found', 'API route not found.', 404);
+          if ([...url.searchParams.keys()].some(key => key !== 'period') || url.searchParams.getAll('period').length > 1) fail('invalid_input', 'Only one analytics period query is supported.');
+          return send(res, 200, await sandboxSales.report(row, url.searchParams.get('period') ?? '30d'));
         }
         case 'analytics': {
           for (const key of url.searchParams.keys()) if (key !== 'period') fail('invalid_input', 'Only the analytics period query is supported.');

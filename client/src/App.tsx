@@ -13,6 +13,7 @@ import { DashboardPage } from './pages/Dashboard';
 import { SandboxCartCustomer } from './pages/SandboxCartCheckout';
 import { sandboxBilling } from './lib/billing-links';
 import { currentStoreBootstrap } from './lib/store-refresh';
+import { shouldRecheckMerchantAccess } from './lib/merchant-billing';
 export function App() {
   const path = usePath();
   return sandboxBilling && /^\/checkout\/sandbox\/[0-9a-f-]{36}$/.test(path) ? <SandboxCartCustomer /> : <MerchantApp />;
@@ -76,9 +77,9 @@ function MerchantApp() {
   async function refreshAccess() { if (session?.authenticated) await applySession(session, true); }
   // Current server leases are checked regularly and on return to the page. Uncertainty removes all private data.
   useEffect(() => {
-    if (!session?.authenticated || gate !== 'dashboard') return;
+    if (!session?.authenticated || !shouldRecheckMerchantAccess(session.authenticated, gate)) return;
     const poll = async () => {
-      if (pollPending.current) return;
+      if (pollPending.current || !shouldRecheckMerchantAccess(session.authenticated, gate, document.visibilityState === 'visible')) return;
       pollPending.current = true;
       let version = generation.current;
       try {

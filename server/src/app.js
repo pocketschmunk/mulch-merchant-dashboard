@@ -6,6 +6,7 @@ import { PLANS, TIERS } from './fees.js';
 import { capabilities, setupChecks } from './readiness.js';
 import { securityHeaders, serveStatic } from './static.js';
 import { createShopify } from './shopify.js';
+import { createMerchantOnboarding } from './merchant-onboarding.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -26,11 +27,12 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
   models.shopify = shopify;
+  const merchantOnboarding = suppliedMerchantOnboarding ?? createMerchantOnboarding({ pool, env, models, shopify, entitlements });
   const server = createServer(async (req, res) => {
     securityHeaders(res, env);
     try {
@@ -40,7 +42,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (req.method !== 'GET') fail('not_found', 'API route not found.', 404);
         // Provider signature verification is independent of browser Origin/CSRF.
         // This route never creates a session or bypasses the purchased-store gate.
-        shopify.validateCallback(url);
+        await shopify.validateCallback(url);
         const session = await auth.session(req);
         if (!session?.user) fail('unauthenticated', 'Return to Mulch and sign in before authorizing this store.', 401);
         const access = await entitlements.refresh(session.user);
@@ -90,6 +92,21 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'merchant-onboarding' && !resourceId && !action) {
+        if (req.method === 'GET' && !part) {
+          if (url.search) fail('invalid_input', 'Merchant onboarding status accepts no query parameters.');
+          return send(res, 200, await merchantOnboarding.status(row));
+        }
+        if (req.method === 'GET' && ['return', 'refresh'].includes(part)) {
+          if (url.searchParams.size !== 1 || !url.searchParams.has('state')) fail('invalid_input', 'A single bound onboarding return state is required.');
+          const freshAccess = await entitlements.refresh(session.user);
+          if (freshAccess?.hasAccess !== true) fail('subscription_required', 'Current paid access is required before acknowledging merchant onboarding.', 402);
+          await merchantOnboarding.callback(session, row, { state: url.searchParams.get('state') });
+          res.writeHead(303, { Location: '/dashboard/settings/payments', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
+          return res.end();
+        }
+        fail('not_found', 'API route not found.', 404);
+      }
       if (section === 'onboarding' && !resourceId && !action) {
         if (req.method === 'GET' && !part) return send(res, 200, await models.onboarding(row));
         if (req.method === 'POST' && part === 'correct-domain') return send(res, 200, { store: await models.correctStoreDomain(session.user, storeId, await readBody(req)) });
@@ -121,14 +138,20 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (section === 'connections' && !resourceId && !action && req.method === 'POST') {
         const body = await readBody(req);
         if (part === 'shopify') {
-          object(body, ['shopDomain'], ['shopDomain']);
+          const merchantApps = env.SHOPIFY_MERCHANT_APPS_ENABLED === 'yes';
+          object(body, merchantApps ? ['shopDomain', 'clientId', 'clientSecret'] : ['shopDomain'], ['shopDomain']);
+          if (merchantApps && Object.hasOwn(body, 'clientId') !== Object.hasOwn(body, 'clientSecret')) fail('invalid_input', 'Supply both Client ID and Client Secret, or omit both to reconnect the saved app.');
           const { domain } = await import('./security.js');
+          if (merchantApps && body.shopDomain !== row.shop_domain) fail('invalid_input', 'Connect only the canonical shop domain bound to this store.');
           if (domain(body.shopDomain) !== row.shop_domain) fail('invalid_input', 'Connect only the shop domain bound to this store.');
-          return send(res, 200, await shopify.begin(session, row));
+          return send(res, 200, await shopify.begin(session, row, ...(merchantApps ? [body] : [])));
         }
         if (part === 'payments') {
-          object(body, ['action'], ['action']);
+          const merchantEnabled = env.MULCH_MERCHANT_WHOP_ONBOARDING_ENABLED === 'yes';
+          object(body, merchantEnabled ? ['action', 'country'] : ['action'], ['action']);
           if (!['connect', 'refresh', 'payouts'].includes(body.action)) fail('invalid_input', 'Payment action must be connect, refresh or payouts.');
+          if (Object.hasOwn(body, 'country') && (body.action !== 'connect' || typeof body.country !== 'string' || !/^[A-Z]{2}$/.test(body.country))) fail('invalid_input', 'An uppercase country declaration is allowed only on Connect.');
+          if (merchantEnabled) return send(res, 200, await merchantOnboarding.connection(session, row, body.action, body.country));
           return send(res, 200, await models.fees.connection(row, body.action));
         }
       }

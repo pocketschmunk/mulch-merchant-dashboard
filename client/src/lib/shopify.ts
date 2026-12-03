@@ -5,6 +5,36 @@ import { describeError, storePath } from './api';
 export const SHOPIFY_DISPLAY_LIMIT = 50;
 type ShopifyStore = Pick<Store, 'id' | 'shopDomain'>;
 
+export interface ShopifyAppCredentials { clientId: string; clientSecret: string }
+
+// Saved public IDs are display-only: reuse is requested by omitting BOTH fields.
+export function shopifyCredentialPair(fields: ShopifyAppCredentials, saved = false): ShopifyAppCredentials | undefined {
+  const clientId = fields.clientId.trim(), clientSecret = fields.clientSecret;
+  if (!clientId && !clientSecret.trim() && saved) return undefined;
+  if (!clientId || !clientSecret.trim()) throw new Error('Enter both the Client ID and Client Secret, or leave both blank to reuse a saved app. A first connection requires both.');
+  return { clientId, clientSecret };
+}
+
+export function shopifyAuthorizationCredentials(status: ShopifyStatus | null, shopDomain: string, fields: ShopifyAppCredentials): ShopifyAppCredentials | undefined {
+  if (!status || status.shopDomain !== shopDomain) throw new Error('Refresh Shopify status for the selected store before connecting.');
+  if (status.merchantApp?.enabled === true && !status.merchantApp.ready) {
+    throw new Error('Merchant-created Shopify apps are unavailable until the server confirms credential infrastructure and database migration readiness.');
+  }
+  if (!status.configured || status.status === 'redacted') throw new Error('Shopify authorization is unavailable for this store.');
+  // An absent/disabled extension keeps the existing TEST connector body unchanged.
+  return status.merchantApp?.enabled === true ? shopifyCredentialPair(fields, status.merchantApp.saved) : undefined;
+}
+
+export function canConnectShopify(status: ShopifyStatus | null, shopDomain: string, fields: ShopifyAppCredentials, busy = false): boolean {
+  if (busy) return false;
+  try { shopifyAuthorizationCredentials(status, shopDomain, fields); return true; } catch { return false; }
+}
+
+export interface ShopifyOperationScope { version: number; active: boolean; pending: boolean }
+export function isCurrentShopifyOperation(current: ShopifyOperationScope, captured: ShopifyOperationScope, version: number): boolean {
+  return current === captured && captured.active && captured.version === version;
+}
+
 // This is deliberately stricter than the generic payment-provider URL helper.
 // Supply the browser's current origin, or an explicit trusted origin in SSR tests.
 export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expectedOrigin: string): string | null {
@@ -36,14 +66,17 @@ export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expected
 
 export function canSyncShopify(status: ShopifyStatus | null, busy = false): boolean {
   return !!status && status.configured && status.connected && status.status === 'connected' && !busy &&
+    !(status.merchantApp?.enabled === true && !status.merchantApp.ready) &&
     !['running', 'syncing', 'in_progress', 'pending', 'queued'].includes(status.sync.state);
 }
 
-export async function startShopifyAuthorization(api: Requester, store: ShopifyStore, csrf: string, expectedOrigin: string): Promise<string> {
-  const response = await api<{ url?: unknown; state?: string }>(storePath(store.id, 'connections/shopify'), {
-    method: 'POST', csrf, body: { shopDomain: store.shopDomain },
+export async function startShopifyAuthorization(api: Requester, store: ShopifyStore, csrf: string, expectedOrigin: string, credentials?: ShopifyAppCredentials): Promise<string> {
+  const { id, shopDomain } = store;
+  const pair = credentials ? shopifyCredentialPair(credentials, true) : undefined;
+  const response = await api<{ url?: unknown; state?: string }>(storePath(id, 'connections/shopify'), {
+    method: 'POST', csrf, body: { shopDomain, ...pair },
   });
-  const safe = safeShopifyOAuthUrl(response.url, store.shopDomain, expectedOrigin);
+  const safe = safeShopifyOAuthUrl(response.url, shopDomain, expectedOrigin);
   if (response.state !== 'authorization_pending' || !safe) {
     throw new Error('The server did not return a valid Shopify authorization URL for this store. No redirect was opened.');
   }

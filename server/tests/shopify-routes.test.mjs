@@ -90,3 +90,47 @@ test('OAuth callback uses only a fixed local redirect and signed webhooks do not
   }, f);
   assert.deepEqual(f.calls, ['validate', 'callback', 'webhook']);
 });
+
+test('merchant credential route accepts only paired credentials for a CSRF-protected paid-owned canonical domain', async () => {
+  const f = fixtures(); const received = [];
+  f.shopify.begin = async (session, store, input) => { assert.equal(session.user.id, USER.id); assert.equal(store.id, storeId); received.push(input); return { state: 'authorization_pending', url: `https://${shopDomain}/admin/oauth/authorize` }; };
+  const credentials = { shopDomain, clientId: 'fixture-client-111111', clientSecret: 'fixture-private-secret-111111' };
+  await withServer(async request => {
+    const route = `/api/stores/${storeId}/connections/shopify`;
+    for (const body of [{ shopDomain, clientId: credentials.clientId }, { shopDomain, clientSecret: credentials.clientSecret }, { ...credentials, ownerId: USER.id }, { ...credentials, storeId }, { ...credentials, shopDomain: shopDomain.toUpperCase() }, { ...credentials, shopDomain: ` ${shopDomain}` }]) assert.equal((await request(route, { method: 'POST', body })).status, 400);
+    assert.equal((await request(route, { method: 'POST', body: credentials, csrf: null })).status, 403);
+    assert.equal((await request(route, { method: 'POST', body: credentials, authenticated: false })).status, 401);
+    const submitted = await request(route, { method: 'POST', body: credentials });
+    assert.equal(submitted.status, 200); assert.equal(JSON.stringify(submitted.data).includes('fixture-private-secret'), false);
+    assert.equal((await request(route, { method: 'POST', body: { shopDomain } })).status, 200);
+  }, { ...f, env: { SHOPIFY_MERCHANT_APPS_ENABLED: 'yes' } });
+  assert.deepEqual(received, [credentials, { shopDomain }]);
+  const off = fixtures();
+  await withServer(async request => { assert.equal((await request(`/api/stores/${storeId}/connections/shopify`, { method: 'POST', body: credentials })).status, 400); }, off);
+  assert.deepEqual(off.calls, []);
+  const unpaid = fixtures();
+  await withServer(async request => { assert.equal((await request(`/api/stores/${storeId}/connections/shopify`, { method: 'POST', body: credentials })).status, 402); }, { ...unpaid, env: { SHOPIFY_MERCHANT_APPS_ENABLED: 'yes' }, entitlements: fakeEntitlements(false) });
+  assert.deepEqual(unpaid.calls, []);
+});
+
+test('merchant callback awaits asynchronous structural validation before loading session or invoking exchange', async () => {
+  const f = fixtures();
+  f.shopify.validateCallback = async () => { await Promise.resolve(); fail('shopify_callback_invalid', 'Invalid callback.', 400); };
+  await withServer(async request => { assert.equal((await request('/api/shopify/callback?hmac=invalid', { authenticated: false })).status, 400); }, { ...f, env: { SHOPIFY_MERCHANT_APPS_ENABLED: 'yes' } });
+  assert.deepEqual(f.calls, []);
+});
+
+test('actual merchant adapter keeps paid status route usable with absent schema and rejects begin honestly with 503', async () => {
+  const { randomBytes } = await import('node:crypto');
+  const pool = { query: async (sql, args) => {
+    if (/SELECT s\.\*/.test(sql)) return { rows: args[0] === USER.id && args[2] === storeId ? [row] : [] };
+    throw Object.assign(new Error('Missing fixture schema, never expose SQL'), { code: '42P01' });
+  }, connect: async () => { throw new Error('Unavailable merchant schema must not connect'); } };
+  await withServer(async request => {
+    const status = await request(`/api/stores/${storeId}/shopify/status`);
+    assert.equal(status.status, 200); assert.equal(status.data.merchantApp.ready, false); assert.equal(status.data.connected, false);
+    const begin = await request(`/api/stores/${storeId}/connections/shopify`, { method: 'POST', body: { shopDomain, clientId: 'fixture-client-id-1111', clientSecret: 'fixture-private-secret-1111' } });
+    assert.equal(begin.status, 503); assert.equal(begin.data.error, 'shopify_merchant_apps_unavailable');
+    assert.equal(JSON.stringify(begin.data).includes('fixture-private'), false);
+  }, { pool, env: { SHOPIFY_MERCHANT_APPS_ENABLED: 'yes', SHOPIFY_SYNC_ENABLED: 'yes', SHOPIFY_ALLOWED_SHOPS: 'paid-owned', MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY: randomBytes(32).toString('base64') } });
+});

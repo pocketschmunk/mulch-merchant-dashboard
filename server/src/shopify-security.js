@@ -7,13 +7,15 @@ export const TEST_SHOP = 'mulch-integration-test.myshopify.com';
 export const digest = value => createHash('sha256').update(value).digest('hex');
 export const opaque = () => randomBytes(32).toString('base64url');
 export const validOpaque = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value) && Buffer.from(value, 'base64url').toString('base64url') === value;
-export function exactShop(value) {
-  if (typeof value !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(value) || value !== TEST_SHOP) {
+export const canonicalShop = value => typeof value === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(value);
+export function exactShop(value, config = {}) {
+  if (!canonicalShop(value) || (!(config.merchantApps && config.paidOwned) && value !== TEST_SHOP)) {
     fail('shopify_shop_invalid', 'This Shopify shop is not allowed.', 400);
   }
   return value;
 }
 export function shopifyConfiguration(env = {}) {
+  if (env.SHOPIFY_MERCHANT_APPS_ENABLED === 'yes') return merchantConfiguration(env);
   try {
     const origin = new URL(env.APP_ORIGIN);
     if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash || origin.origin !== env.APP_ORIGIN) return { configured: false };
@@ -29,6 +31,21 @@ export function shopifyConfiguration(env = {}) {
     return { configured: true, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks`, clientId, secret, key };
   } catch { return { configured: false }; }
 }
+function merchantConfiguration(env) {
+  const disabled = { configured: false, merchantApps: true };
+  try {
+    const origin = new URL(env.APP_ORIGIN);
+    if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash || origin.origin !== env.APP_ORIGIN) return disabled;
+    const base = { ...disabled, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks` };
+    const allowed = env.SHOPIFY_ALLOWED_SHOPS ?? TEST_SHOP;
+    if (env.SHOPIFY_SYNC_ENABLED !== 'yes' || ![TEST_SHOP, 'paid-owned'].includes(allowed)) return base;
+    const encoded = env.MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY;
+    if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return base;
+    const key = Buffer.from(encoded, 'base64');
+    if (key.length !== 32 || key.toString('base64') !== encoded || key.equals(Buffer.alloc(32))) return base;
+    return { ...base, configured: true, paidOwned: allowed === 'paid-owned', key };
+  } catch { return disabled; }
+}
 export function requireConfigured(config) {
   if (!config.configured) fail('shopify_not_configured', 'Shopify Store Sync is not configured. No connection is implied.', 503);
 }
@@ -37,6 +54,14 @@ export function requireConfigured(config) {
 // sorted alphabetically, URLSearchParams encoding with spaces as %20. Reject
 // duplicates first: do not normalize arrays or let first/last-value parsers differ.
 export function validateOAuth(url, config, now = Date.now()) {
+  return oauthFields(url, config, now, true);
+}
+// Merchant callbacks are structurally checked before authentication; a secret is
+// resolved only from the initiating session's opaque state, never a public ID.
+export function parseOAuth(url, config, now = Date.now()) {
+  return oauthFields(url, config, now, false);
+}
+function oauthFields(url, config, now, verify) {
   requireConfigured(config);
   const bad = () => fail('shopify_callback_invalid', 'The Shopify authorization callback is invalid or expired.', 400);
   if (!(url instanceof URL) || url.pathname !== '/api/shopify/callback' || url.hash || url.search.length > 4096 || /%(?![0-9a-fA-F]{2})/.test(url.search)) bad();
@@ -50,11 +75,13 @@ export function validateOAuth(url, config, now = Date.now()) {
   const hmac = fields.get('hmac');
   if (!/^[0-9a-f]{64}$/.test(hmac)) bad();
   const ordered = new URLSearchParams([...fields].filter(([key]) => key !== 'hmac').sort(([a], [b]) => a.localeCompare(b)));
-  const calculated = createHmac('sha256', config.secret).update(ordered.toString().replaceAll('+', '%20')).digest();
-  if (!timingSafeEqual(calculated, Buffer.from(hmac, 'hex'))) bad();
+  if (verify) {
+    const calculated = createHmac('sha256', config.secret).update(ordered.toString().replaceAll('+', '%20')).digest();
+    if (!timingSafeEqual(calculated, Buffer.from(hmac, 'hex'))) bad();
+  }
   const timestamp = fields.get('timestamp');
   if (!/^[1-9][0-9]{9}$/.test(timestamp) || Math.abs(now - Number(timestamp) * 1000) > 300000) bad();
-  exactShop(fields.get('shop'));
+  exactShop(fields.get('shop'), config);
   if (!validOpaque(fields.get('state')) || !/^[A-Za-z0-9_-]{1,512}$/.test(fields.get('code'))) bad();
   if (fields.has('host')) {
     const host = fields.get('host');
@@ -113,7 +140,7 @@ export async function signedWebhook(req, config) {
   if (!/^[A-Za-z0-9+/]{43}=$/.test(signature)) bad();
   const supplied = Buffer.from(signature, 'base64');
   if (supplied.length !== 32 || supplied.toString('base64') !== signature) bad();
-  const shop = exactShop(req.headers[names[1]]);
+  const shop = exactShop(req.headers[names[1]], config);
   const topic = req.headers[names[2]];
   if (!['app/uninstalled', 'customers/data_request', 'customers/redact', 'shop/redact'].includes(topic)) fail('shopify_webhook_topic_invalid', 'Webhook topic is not supported.', 400);
   const id = req.headers[names[3]];
@@ -129,8 +156,17 @@ export async function signedWebhook(req, config) {
     chunks.push(bytes);
   }
   const body = Buffer.concat(chunks);
-  const calculated = createHmac('sha256', config.secret).update(body).digest();
-  if (!timingSafeEqual(calculated, supplied)) bad();
+  // Merchant receipts bind the exact authenticated bytes and delivery headers to
+  // the active app generation. After terminal secret erasure, only an identical
+  // already-verified delivery may be acknowledged, never a new privacy action.
+  const proof = config.merchantApps && config.webhookBinding ? createHmac('sha256', config.key)
+    .update(JSON.stringify(['mulch-shopify:merchant-webhook-receipt:v1', config.webhookBinding, shop, topic, id, signature])).update(body).digest() : null;
+  if (config.redactedReplayHash) {
+    if (!proof || !/^[0-9a-f]{64}$/.test(config.redactedReplayHash) || !timingSafeEqual(proof, Buffer.from(config.redactedReplayHash, 'hex'))) bad();
+  } else {
+    const calculated = createHmac('sha256', config.secret).update(body).digest();
+    if (!timingSafeEqual(calculated, supplied)) bad();
+  }
   // The HMAC signs the body, not the delivery headers. Corroborate the topic's
   // identity and retain only validated obligation IDs, never the raw payload,
   // customer ID, email, phone, name or other customer-profile fields.
@@ -148,5 +184,5 @@ export async function signedWebhook(req, config) {
   }
   if (topic === 'customers/redact') privacy = { orderIds: privacyOrderIds(payload.orders_to_redact) };
   const shopId = topic === 'app/uninstalled' ? payload.id : payload.shop_id;
-  return { shop, topic, id, shopId: `gid://shopify/Shop/${privacyResourceId(shopId)}`, ...privacy };
+  return { shop, topic, id, shopId: `gid://shopify/Shop/${privacyResourceId(shopId)}`, ...privacy, ...(proof ? { receiptHash: proof.toString('hex') } : {}) };
 }

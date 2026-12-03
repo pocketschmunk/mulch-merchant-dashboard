@@ -1,11 +1,12 @@
 import { createHmac, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
 import { fail } from './security.js';
-import { TEST_SHOP } from './shopify-security.js';
+import { exactShop } from './shopify-security.js';
 
 export const PRIVACY_SOURCE = 'shopify-read-only';
 export const PRIVACY_MAX_EXPORT_BYTES = 1024 * 1024;
 const unavailable = () => fail('shopify_privacy_unavailable', 'Shopify privacy action could not be durably completed. Retry the delivery.', 503);
+const allowedShop = (shop, config) => { try { exactShop(shop, config); return true; } catch { return false; } };
 const gid = (value, kind) => typeof value === 'string' && new RegExp(`^gid://shopify/${kind}/[1-9][0-9]{0,31}$`).test(value);
 const text = (value, limit) => typeof value === 'string' && value.length <= limit && !/[\u0000-\u001f\u007f]/.test(value);
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
@@ -26,13 +27,15 @@ export function privacyOrder(record) {
     currentTotalPrice: money(record.currentTotalPrice, record.currencyCode), currentSubtotalPrice: money(record.currentSubtotalPrice, record.currencyCode),
     currentTotalTax: money(record.currentTotalTax, record.currencyCode), source: PRIVACY_SOURCE, mulchPaymentVerified: false, shopifyFulfillmentVerified: false };
 }
-function exportBinding(binding) {
-  if (binding.shop_domain !== TEST_SHOP || !gid(binding.shop_id, 'Shop') || !(binding.store_id === null || uuid(binding.store_id))
+// Crypto helpers remain TEST-only by default. Only a trusted caller carrying
+// explicit merchant-app/paid-owned configuration can expand their domain gate.
+function exportBinding(binding, config) {
+  if (!allowedShop(binding.shop_domain, config) || !gid(binding.shop_id, 'Shop') || !(binding.store_id === null || uuid(binding.store_id))
     || typeof binding.request_id !== 'string' || !/^[1-9][0-9]{0,31}$/.test(binding.request_id)) unavailable();
   return { source: PRIVACY_SOURCE, shopDomain: binding.shop_domain, shopId: binding.shop_id, storeId: binding.store_id, requestId: binding.request_id };
 }
-function validateExport(value, binding) {
-  const expected = exportBinding(binding);
+function validateExport(value, binding, config) {
+  const expected = exportBinding(binding, config);
   if (!value || Object.entries(expected).some(([key, item]) => value[key] !== item) || !Array.isArray(value.orders) || value.orders.length > 1000
     || !(value.snapshotId === null || uuid(value.snapshotId)) || !['never', 'running', 'completed', 'partial', 'error'].includes(value.snapshotState)
     || typeof value.truncated !== 'boolean') unavailable();
@@ -40,19 +43,19 @@ function validateExport(value, binding) {
   if (new Set(orders.map(order => order.id)).size !== orders.length) unavailable();
   return { ...expected, snapshotId: value.snapshotId, snapshotState: value.snapshotState, truncated: value.truncated, orders };
 }
-function aad(binding) {
-  const bound = exportBinding(binding);
+function aad(binding, config) {
+  const bound = exportBinding(binding, config);
   return Buffer.from(JSON.stringify(['mulch-shopify:privacy-export:v1', bound.source, bound.shopDomain, bound.shopId, bound.storeId, bound.requestId]));
 }
-export function encryptPrivacyExport(key, value, binding) {
-  const plaintext = Buffer.from(JSON.stringify(validateExport(value, binding)));
+export function encryptPrivacyExport(key, value, binding, config) {
+  const plaintext = Buffer.from(JSON.stringify(validateExport(value, binding, config)));
   if (plaintext.length > PRIVACY_MAX_EXPORT_BYTES) unavailable();
   const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(aad(binding));
+  cipher.setAAD(aad(binding, config));
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   return ['privacy-v1', iv.toString('base64'), cipher.getAuthTag().toString('base64'), ciphertext.toString('base64')].join('.');
 }
-export function decryptPrivacyExport(key, encoded, binding) {
+export function decryptPrivacyExport(key, encoded, binding, config) {
   try {
     // Privacy exports intentionally have their own 1 MiB limit and AAD. Never
     // weaken/reuse the token decryptor's independent 4,096-byte credential cap.
@@ -65,19 +68,19 @@ export function decryptPrivacyExport(key, encoded, binding) {
       return bytes;
     });
     if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0 || ciphertext.length > PRIVACY_MAX_EXPORT_BYTES) throw new Error();
-    const decipher = createDecipheriv('aes-256-gcm', key, iv); decipher.setAAD(aad(binding)); decipher.setAuthTag(tag);
+    const decipher = createDecipheriv('aes-256-gcm', key, iv); decipher.setAAD(aad(binding, config)); decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     if (plaintext.length > PRIVACY_MAX_EXPORT_BYTES) throw new Error();
-    return validateExport(JSON.parse(plaintext.toString('utf8')), binding);
+    return validateExport(JSON.parse(plaintext.toString('utf8')), binding, config);
   } catch { unavailable(); }
 }
-export function suppressionHash(key, shop, storeId, orderId) {
-  if (shop !== TEST_SHOP || !uuid(storeId) || !gid(orderId, 'Order')) unavailable();
+export function suppressionHash(key, shop, storeId, orderId, config) {
+  if (!allowedShop(shop, config) || !uuid(storeId) || !gid(orderId, 'Order')) unavailable();
   return createHmac('sha256', key).update(JSON.stringify(['mulch-shopify:privacy-suppression:v1', shop, storeId, orderId])).digest('hex');
 }
 export async function filterSuppressedOrders(client, config, current, records) {
   if (!records.length) return records;
-  const hashes = records.map(record => suppressionHash(config.key, current.shop_domain, current.store_id, record.id));
+  const hashes = records.map(record => suppressionHash(config.key, current.shop_domain, current.store_id, record.id, config));
   const result = await client.query('SELECT order_hash FROM mulch_shopify_order_suppressions WHERE store_id=$1 AND order_hash=ANY($2::text[])', [current.store_id, hashes]);
   const suppressed = new Set(result.rows.map(row => row.order_hash));
   return records.filter((_record, index) => !suppressed.has(hashes[index]));
@@ -99,19 +102,19 @@ export async function queuePrivacyRequest(client, config, event, bound) {
     const result = await client.query(`SELECT data FROM mulch_shopify_orders WHERE store_id=$1 AND snapshot_id=$2 AND id=ANY($3::text[]) ORDER BY id`, [current.store_id, current.snapshot_id, event.orderIds]);
     orders = result.rows.map(row => privacyOrder(row.data));
   }
-  const value = { ...exportBinding(binding), snapshotId: current?.snapshot_id || null, snapshotState: current?.sync_state || 'never', truncated: current?.truncated === true, orders };
+  const value = { ...exportBinding(binding, config), snapshotId: current?.snapshot_id || null, snapshotState: current?.sync_state || 'never', truncated: current?.truncated === true, orders };
   const purged = current?.status === 'redacted';
   await client.query(`INSERT INTO mulch_shopify_privacy_requests(id,webhook_id,shop_domain,shop_id,store_id,request_id,requested_order_ids,export_ciphertext,export_order_count,purged_at,request_hash)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $10 THEN clock_timestamp() ELSE NULL END,$11)`,
   [randomUUID(), event.id, event.shop, event.shopId, binding.store_id, event.requestId, purged ? [] : event.orderIds,
-    purged ? null : encryptPrivacyExport(config.key, value, binding), orders.length, purged, requestHash]);
+    purged ? null : encryptPrivacyExport(config.key, value, binding, config), orders.length, purged, requestHash]);
   return true;
 }
 export async function redactCustomerOrders(client, config, event, bound, deadline) {
   // Without a verified permanent Shop identity, no store can be safely selected.
   // Refuse rather than record an erasure receipt and silently discard obligations.
   if (!bound?.shop_id || bound.shop_id !== event.shopId) unavailable();
-  const hashes = event.orderIds.map(id => suppressionHash(config.key, event.shop, bound.store_id, id));
+  const hashes = event.orderIds.map(id => suppressionHash(config.key, event.shop, bound.store_id, id, config));
   if (hashes.length && bound.status !== 'redacted') await client.query(`INSERT INTO mulch_shopify_order_suppressions(store_id,order_hash)
     SELECT $1,unnest($2::text[]) ON CONFLICT DO NOTHING`, [bound.store_id, hashes]);
   await client.query('DELETE FROM mulch_shopify_orders WHERE store_id=$1 AND id=ANY($2::text[])', [bound.store_id, event.orderIds]);
@@ -128,10 +131,10 @@ export async function redactCustomerOrders(client, config, event, bound, deadlin
       if (Date.now() >= deadline) unavailable();
       cursor = request.id;
       if (!request.requested_order_ids.some(id => erased.has(id))) continue;
-      const value = decryptPrivacyExport(config.key, request.export_ciphertext, request);
+      const value = decryptPrivacyExport(config.key, request.export_ciphertext, request, config);
       value.orders = value.orders.filter(order => !erased.has(order.id));
       await client.query(`UPDATE mulch_shopify_privacy_requests SET requested_order_ids=$2,export_ciphertext=$3,export_order_count=$4 WHERE id=$1`,
-      [request.id, request.requested_order_ids.filter(id => !erased.has(id)), encryptPrivacyExport(config.key, value, request), value.orders.length]);
+      [request.id, request.requested_order_ids.filter(id => !erased.has(id)), encryptPrivacyExport(config.key, value, request, config), value.orders.length]);
     }
   }
 }

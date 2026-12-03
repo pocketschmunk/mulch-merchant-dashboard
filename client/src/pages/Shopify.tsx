@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ShopifyOrder, ShopifyProduct, ShopifyStatus, Store } from '../types';
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
-import { canSyncShopify, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, shopifyAmount, startShopifyAuthorization, syncShopifyView } from '../lib/shopify';
-import type { ShopifyView } from '../lib/shopify';
-import { Badge, Empty, Loading, Metric, Notice, Panel } from '../components/UI';
+import { canConnectShopify, canSyncShopify, isCurrentShopifyOperation, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, shopifyAmount, shopifyAuthorizationCredentials, startShopifyAuthorization, syncShopifyView } from '../lib/shopify';
+import type { ShopifyAppCredentials, ShopifyOperationScope, ShopifyView } from '../lib/shopify';
+import { Badge, Empty, Field, Loading, Metric, Notice, Panel } from '../components/UI';
 
 type Operation = 'loading' | 'syncing' | 'connecting' | null;
 
@@ -31,13 +31,39 @@ export function ShopifyOrdersTable({ items }: { items: ShopifyOrder[] }) {
   </table></div>;
 }
 
+export function ShopifyMerchantAppGuide({ app }: { app: NonNullable<ShopifyStatus['merchantApp']> }) {
+  return <div className="stack">
+    <h3>Create this store’s Shopify app</h3>
+    <p className="muted">Each merchant creates their own app in their store’s organization. This is not a shared Mulch App Store app.</p>
+    <ol>
+      <li>Open this store’s Shopify Admin and its <strong>Dev Dashboard</strong>.</li>
+      <li>Select <strong>Create app → Start from Dev Dashboard</strong>. Name it <strong>Mulch Store Sync</strong>.</li>
+      <li>Create a version. Set <strong>App URL</strong> to the Mulch Render application origin below, and turn <strong>Embedded app OFF</strong>.</li>
+      <li>Set the access scopes to <strong>read_products</strong> and <strong>read_orders</strong> only. The existing read-only adapter uses Shopify API <strong>2026-10</strong>.</li>
+      <li>Add the <strong>callback / redirect URL</strong> below, then <strong>Release</strong> the version.</li>
+      <li>Return to Mulch, confirm the bound shop domain, enter the app’s Client ID and Client Secret, and select <strong>Connect Shopify</strong>. Approve Shopify OAuth for this same store in this tab.</li>
+    </ol>
+    <div className="form-grid">
+      <Field label="App URL" hint="Server-provided Mulch application origin. Select and copy exactly into Shopify; do not use your shop domain.">
+        <input readOnly autoComplete="off" value={app.applicationUrl} placeholder="Application URL unavailable" onFocus={event => event.currentTarget.select()} />
+      </Field>
+      <Field label="Callback / redirect URL" hint="Server-provided callback. Select and copy exactly into the released app version.">
+        <input readOnly autoComplete="off" value={app.callbackUrl} placeholder="Callback URL unavailable" onFocus={event => event.currentTarget.select()} />
+      </Field>
+    </div>
+    <p className="fine-print">This connector does not automatically install storefront scripts, write production orders or activate customer payments. Authorization does not enable native Shopify checkout.</p>
+  </div>;
+}
+
 // A presentational surface supports fixture-only SSR tests without API/provider calls.
-export function ShopifyPanel({ shopDomain, view, operation = null, error = '', message = '', onConnect, onRefresh, onSync }: {
+export function ShopifyPanel({ shopDomain, view, operation = null, error = '', message = '', clientId = '', clientSecret = '', onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
   shopDomain: string; view: ShopifyView | null; operation?: Operation; error?: string; message?: string;
+  clientId?: string; clientSecret?: string; onClientId?: (value: string) => void; onClientSecret?: (value: string) => void;
   onConnect?: () => void; onRefresh?: () => void; onSync?: () => void;
 }) {
   const status = view?.status ?? null;
   const busy = operation !== null;
+  const app = status?.merchantApp?.enabled === true ? status.merchantApp : null;
   const revoked = status && ['revoked', 'uninstalled', 'reauthorization_required'].includes(status.status);
   const redacted = status?.status === 'redacted';
   const partial = status?.sync.state === 'partial' || status?.sync.truncated === true;
@@ -56,15 +82,36 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           <div className="data-row"><span>Shopify API version</span><span>{status.apiVersion || 'Not reported'}</span></div>
           <div className="data-row"><span>Order import window</span><span>Last {status.orderWindowDays} days · no older-order access requested</span></div>
         </div>
-        {!status.configured && <Notice>Shopify authorization is not configured on the server. Connection and sync are unavailable; no ownership has been verified.</Notice>}
+        {app && !app.ready ? <Notice error>Merchant-created Shopify apps are unavailable: the server has not confirmed required credential infrastructure and database migration readiness. Contact Mulch support before connecting. Credentials cannot be submitted.</Notice>
+          : !status.configured && <Notice>Shopify authorization is not configured on the server. Connection and sync are unavailable; no ownership has been verified.</Notice>}
         {revoked && <Notice error>Shopify access has expired, been revoked or the app was uninstalled. Reconnect before requesting another sync.</Notice>}
         {redacted && <Notice error>This Shopify connection was redacted. Authorization and sync are disabled for this binding.</Notice>}
         {status.status === 'authorization_pending' && <Notice>Authorization is pending. Only a fresh server status after the authenticated callback can confirm connection.</Notice>}
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
-      <div className="row wrap">
-        <button className="button primary" disabled={busy || !status?.configured || redacted} onClick={onConnect}>{operation === 'connecting' ? 'Opening Shopify authorization…' : revoked || status?.connected ? 'Reconnect Shopify' : 'Connect Shopify'}</button>
-        <button className="button" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>
-      </div>
+      {app && <ShopifyMerchantAppGuide app={app} />}
+      <form className="form-stack" method="post" autoComplete="off" onSubmit={event => { event.preventDefault(); onConnect?.(); }}>
+        {app && <>
+          <Field label="Bound Shopify shop domain" hint="Read-only here. Initial unused-store typo recovery is a separate action; this form cannot rebind your store.">
+            <input readOnly autoComplete="off" value={shopDomain} />
+          </Field>
+          {app.saved ? <>
+            <div className="data-row"><span>Saved app Client ID (public)</span><strong>{app.clientId || 'Not reported'}</strong></div>
+            <Notice>Reconnect using the saved app by leaving both credential fields blank. To replace credentials, enter both fields below. The saved Client Secret is never returned or refilled.</Notice>
+          </> : <Notice>A first connection requires both your app’s Client ID and Client Secret.</Notice>}
+          <div className="form-grid">
+            <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint="Use the Client ID from this store’s app. Saved IDs are not inserted into this input.">
+              <input name="clientId" autoComplete="off" spellCheck={false} disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientSecret.trim()} value={clientId} onChange={event => onClientId?.(event.target.value)} />
+            </Field>
+            <Field label={app.saved ? 'Replacement Client Secret' : 'Client Secret'} hint="Sent only in the CSRF-protected request body. Typed credentials are cleared on submission or store change, not saved in browser storage.">
+              <input name="clientSecret" type="password" autoComplete="off" spellCheck={false} disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientId.trim()} value={clientSecret} onChange={event => onClientSecret?.(event.target.value)} />
+            </Field>
+          </div>
+        </>}
+        <div className="row wrap">
+          <button type="submit" className="button primary" disabled={!canConnectShopify(status, shopDomain, { clientId, clientSecret }, busy)}>{operation === 'connecting' ? 'Opening Shopify authorization…' : revoked || status?.connected ? 'Reconnect Shopify' : 'Connect Shopify'}</button>
+          <button type="button" className="button" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>
+        </div>
+      </form>
       <p className="fine-print">Continue in this tab to this store’s Shopify authorization screen. A submitted domain or OAuth return query is not proof of connection. Sync is explicit and bounded; nothing runs on a schedule.</p>
     </Panel>
     {status && <Panel title="Read-only sync evidence">
@@ -102,45 +149,71 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
 }
 
 export function ShopifyIntegration({ store, csrf, api }: { store: Store; csrf: string; api: Requester }) {
-  const [view, setView] = useState<ShopifyView | null>(null);
-  const [operation, setOperation] = useState<Operation>('loading');
-  const [error, setError] = useState('');
-  const [message, setMessage] = useState('');
-  const generation = useRef(0), pending = useRef(false);
+  const key = JSON.stringify([store.id, store.shopDomain, csrf]);
+  const scope = useRef({ key, api, version: 0, pending: false, active: false });
+  // Invalidate during render as well as effect cleanup: an old response must not
+  // redirect in the gap between a new store binding and the next effect.
+  if (scope.current.key !== key || scope.current.api !== api) {
+    scope.current.active = false; scope.current.version++;
+    scope.current = { key, api, version: 0, pending: false, active: false };
+  }
+  const [screen, setScreen] = useState<{ scope: ShopifyOperationScope; view: ShopifyView | null; operation: Operation; error: string; message: string }>({
+    scope: scope.current, view: null, operation: 'loading', error: '', message: '',
+  });
+  const [draft, setDraft] = useState<{ scope: ShopifyOperationScope; fields: ShopifyAppCredentials } | null>(null);
+  const { view, operation, error, message } = screen.scope === scope.current ? screen : { view: null, operation: 'loading' as Operation, error: '', message: '' };
+  const fields = draft?.scope === scope.current ? draft.fields : { clientId: '', clientSecret: '' };
 
   const refresh = useCallback(async (sync = false, current: ShopifyStatus | null = null) => {
-    if (pending.current) return;
-    pending.current = true;
-    const version = ++generation.current;
-    setOperation(sync ? 'syncing' : 'loading'); setError(''); setMessage(''); setView(null);
+    const captured = scope.current;
+    if (!captured.active || captured.pending || captured.key !== key || captured.api !== api) return;
+    captured.pending = true;
+    const version = ++captured.version;
+    const isCurrent = () => isCurrentShopifyOperation(scope.current, captured, version);
+    setScreen({ scope: captured, view: null, operation: sync ? 'syncing' : 'loading', error: '', message: '' });
     try {
-      const isCurrent = () => version === generation.current;
       const next = sync ? await syncShopifyView(api, store, csrf, current, isCurrent) : await loadShopifyView(api, store, undefined, isCurrent);
-      if (version === generation.current) setView(next);
-    } catch (err) { if (version === generation.current) setError(describeError(err)); }
-    finally { if (version === generation.current) { pending.current = false; setOperation(null); } }
-  }, [api, store.id, store.shopDomain, csrf]);
+      if (isCurrent()) setScreen(previous => ({ ...previous, view: next }));
+    } catch (err) { if (isCurrent()) setScreen(previous => ({ ...previous, error: describeError(err) })); }
+    finally { if (isCurrent()) { captured.pending = false; setScreen(previous => ({ ...previous, operation: null })); } }
+  }, [api, key]);
 
   useEffect(() => {
+    const captured = scope.current;
+    captured.active = true; setDraft(null);
     void refresh();
-    return () => { generation.current++; pending.current = false; };
+    return () => { captured.active = false; captured.version++; captured.pending = false; setDraft(null); };
   }, [refresh]);
 
   async function connect() {
-    if (pending.current || !view?.status.configured) return;
-    pending.current = true;
-    const version = ++generation.current;
-    setOperation('connecting'); setError(''); setMessage('');
+    const captured = scope.current;
+    if (!captured.active || captured.pending || captured.key !== key || captured.api !== api || !view) return;
+    const submitted = { ...fields }; // Capture request-only values, then clear the controlled inputs immediately.
+    setDraft(null);
+    captured.pending = true;
+    const version = ++captured.version;
+    const isCurrent = () => isCurrentShopifyOperation(scope.current, captured, version);
+    setScreen(previous => ({ ...previous, operation: 'connecting', error: '', message: '' }));
     try {
+      const credentials = shopifyAuthorizationCredentials(view.status, store.shopDomain, submitted);
       if (typeof window === 'undefined') throw new Error('Shopify authorization must continue in your browser.');
-      const url = await startShopifyAuthorization(api, store, csrf, window.location.origin);
-      if (version !== generation.current) return;
-      setMessage('Authorization is pending. Shopify will confirm permissions; connection is not yet verified.');
+      const url = await startShopifyAuthorization(api, store, csrf, window.location.origin, credentials);
+      if (!isCurrent()) return;
+      setScreen(previous => ({ ...previous, message: 'Authorization is pending. Shopify will confirm permissions; connection is not yet verified.' }));
       window.location.assign(url); // Same-tab OAuth only; never a cart, payment or native checkout URL.
-    } catch (err) { if (version === generation.current) setError(describeError(err)); }
-    finally { if (version === generation.current) { pending.current = false; setOperation(null); } }
+    } catch (err) { if (isCurrent()) setScreen(previous => ({ ...previous, error: describeError(err) })); }
+    finally {
+      submitted.clientId = ''; submitted.clientSecret = '';
+      if (isCurrent()) { captured.pending = false; setScreen(previous => ({ ...previous, operation: null })); }
+    }
+  }
+
+  function editCredential(field: keyof ShopifyAppCredentials, value: string) {
+    if (!scope.current.active || scope.current.pending) return;
+    setDraft({ scope: scope.current, fields: { ...fields, [field]: value } });
   }
 
   return <ShopifyPanel shopDomain={store.shopDomain} view={view} operation={operation} error={error} message={message}
+    clientId={fields.clientId} clientSecret={fields.clientSecret} onClientId={value => editCredential('clientId', value)} onClientSecret={value => editCredential('clientSecret', value)}
     onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />;
 }

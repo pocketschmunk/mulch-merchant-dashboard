@@ -58,7 +58,7 @@ async function boundedResponse(response, limit, signal) {
 }
 export function createProvider(config, transport) {
   async function oauth(shop, parameters, deadline) {
-    exactShop(shop);
+    exactShop(shop, config);
     const body = { client_id: config.clientId, client_secret: config.secret, ...parameters };
     for (let attempt = 0; attempt < 2; attempt++) {
       const signal = AbortSignal.timeout(Math.min(7000, remaining(deadline)));
@@ -86,7 +86,7 @@ export function createProvider(config, transport) {
     providerFail();
   }
   async function graphql(shop, accessToken, query, variables, deadline) {
-    exactShop(shop);
+    exactShop(shop, config);
     const signal = AbortSignal.timeout(Math.min(7000, remaining(deadline)));
     try {
       if (transport?.graphql) return await transport.graphql({ shop, accessToken, query, variables, apiVersion: API_VERSION, signal });

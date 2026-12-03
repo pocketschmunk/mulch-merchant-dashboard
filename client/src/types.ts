@@ -40,6 +40,10 @@ export interface Order {
 export interface ShopifyStatus {
   configured: boolean; connected: boolean; status: string; shopDomain: string; shopId?: string;
   apiVersion: string; scopes: string[]; orderWindowDays: 60;
+  merchantApp?: {
+    enabled: boolean; ready: boolean; saved: boolean; clientId?: string;
+    applicationUrl: string; callbackUrl: string; scopes: string[];
+  };
   sync: { state: string; lastSyncedAt: string | null; products: number; orders: number; truncated?: boolean; message?: string };
 }
 export interface ShopifyProduct {

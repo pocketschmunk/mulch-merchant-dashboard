@@ -21,7 +21,7 @@ MULCH_MERCHANT_WHOP_PARENT_ACCOUNT_ID=biz_9mMz04b8KEJcd7
 MULCH_MERCHANT_WHOP_API_KEY=<new dedicated server-only Account API key>
 ```
 
-The key must belong to the confirmed Mulch parent account. Use a new Account API key, not the seller-subscription read key, an unrelated account, a sandbox key or an existing customer checkout credential. Current account creation needs `company:create_child`; verification reads need `identity:read`; account reads need appropriate account visibility and the account basic-read scope. Hosted links require an API key whose company owns the submerchant. The supported Legacy account-link reference lists no separate named link scope, so this guide does not invent one or claim permissions were natively checked. No API key is present in this package. [3] [4] [5]
+The key must belong to the confirmed Mulch parent account. Create a new custom Account API key with `company:create_child`, `company:basic:read`, `company:balance:read` and `identity:read`, not an Admin key, seller-subscription read key, unrelated account, sandbox key or existing customer checkout credential. Balance read is required for the account capabilities, payment controls and required actions used by readiness checks; it does not authorize moving funds. Hosted links require an API key whose company owns the submerchant. The supported Legacy account-link reference lists no separate named link scope, so this guide does not invent one or claim every permission was natively checked. No API key is present in this package. [3] [4] [5] [7]
 
 The production API origin is fixed to `https://api.whop.com/api/v1`. Account creation/retrieval use `Api-Version-Date: 2026-12-01`; verifications use `2026-11-30`; hosted links use `2026-11-25`. Account links are the documented supported Legacy-only resource, with exactly `account_onboarding` or `payouts_portal`; account and verification operations use the Current API. Hosted redirect URLs must be unexpired and on exact `https://whop.com`, with no sandbox or arbitrary-host fallback. [3] [4] [5] [6]
 
@@ -41,3 +41,4 @@ Live customer collection remains separately disabled: every public onboarding re
 [4]: https://docs.whop.com/api-reference/verifications/list-verifications "Current Whop verification pagination and identity-read permission"
 [5]: https://docs.whop.com/api-reference/legacy/account-links/create-account-link "Supported hosted onboarding and payouts account links"
 [6]: https://docs.whop.com/api-reference/stability "Whop Current and supported Legacy-only API resources"
+[7]: https://docs.whop.com/api-reference/accounts/retrieve-account "Account capability, payment control and required-action visibility requires company-balance-read"

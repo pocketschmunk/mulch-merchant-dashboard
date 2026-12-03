@@ -173,8 +173,9 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         case 'recovery': premium(row.plan); return send(res, 200, { items: [], metrics: {} });
         case 'fees': return send(res, 200, await models.fees.summary(storeId));
         case 'setup-check': {
-          const [store, fees] = await Promise.all([models.publicStore(row), models.fees.summary(storeId)]);
-          return send(res, 200, { checks: setupChecks(store, fees) });
+          // Status is a saved DB-only read, not Connect, native proof or refresh.
+          const [store, fees, merchantStatus] = await Promise.all([models.publicStore(row), models.fees.summary(storeId), merchantOnboarding.status(row)]);
+          return send(res, 200, { checks: setupChecks(store, fees, merchantStatus) });
         }
         case 'billing': return send(res, 200, models.billing(row));
         case 'ai-mcp': return send(res, 200, { configured: false, verified: false, message: 'AI & MCP scope is unverified. No AI service, MCP credential or live automation is configured.' });

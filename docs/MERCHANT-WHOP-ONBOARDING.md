@@ -10,7 +10,9 @@ A return to Mulch acknowledges navigation only. Refresh verification explicitly 
 
 ## Server requirements and rollout
 
-The source is disabled by default. It needs the existing production dashboard authentication, genuine paid-store records, connected Shopify adapter and explicit additive `server/migrations/005_merchant_whop_onboarding.sql`. The installer is `node tools/migrate-merchant-whop.mjs`, requiring the approved protected database environment and `APPLY_MULCH_MERCHANT_WHOP_SCHEMA=yes`. It verifies the existing dashboard and Shopify schema 3 first; it is not a normal startup command and has not been run against a live database. Merchant-created Shopify apps additionally need their own explicit schema 4 and settings documented in [Merchant-created Shopify apps](MERCHANT-CREATED-SHOPIFY-APPS.md).
+The source remains disabled by default for unconfigured installations. The confirmed production merchant dashboard deployed the reviewed onboarding source on December 3, 2026, explicitly installed and verified additive schemas 4 and 5, installed the dedicated parent-bound key and enabled both merchant modes. Normal startup was restored to `node server/src/start.js`; the temporary migration approval was revoked. No merchant account, hosted link, KYC submission, charge or payout was created during that rollout.
+
+Merchant use still requires genuine paid-store records and fresh native Shopify ownership. The schema-5 installer is `node tools/migrate-merchant-whop.mjs`, requiring the approved protected database environment and `APPLY_MULCH_MERCHANT_WHOP_SCHEMA=yes`. It verifies the existing dashboard and Shopify schema 3 first; it is not a normal startup command. Do not repeat the completed production migration merely to connect a merchant. Merchant-created Shopify app schema 4 and configuration are documented in [Merchant-created Shopify apps](MERCHANT-CREATED-SHOPIFY-APPS.md).
 
 Reviewed runtime variables are:
 
@@ -32,6 +34,8 @@ Before account creation, the server saves an immutable request and stable idempo
 Provider operations run only after fresh native Shopify identity and current durable verified paid ownership, with bounded locks/deadlines and a final paid/session recheck. Verification records and owners are read completely within bounded pagination. Actual relevant verification country, rather than the configured account country alone, supports country approval. Unknown or missing payment capabilities/actions remain unavailable; no raw profiles, documents, bank data, credentials or provider errors are exposed in the dashboard. Hashed, expiring, single-use return state binds the store, owner, session and purpose; returning cannot mark KYC approved.
 
 Live customer collection remains separately disabled: every public onboarding result has `readyForPayments:false`. Identity verification, account capability, store review, fee-policy consent and owner-approved live checkout are distinct. This package does not install the storefront interception script, port the production shopper order writer, renew shopper subscriptions, publish a theme or change the separate Mulch subscription checkout. It does not alter Mulch’s prices, cascading fees, no-Shop-Pay policy or cancellation-only/refund-contact policy.
+
+Settings → Setup check reports saved local infrastructure, account and verification evidence separately from blocked customer collection. Refresh checks performs no native onboarding action; use Refresh verification explicitly in Payments settings. A successful parent-key identity read proves the exact parent, not every child-account or hosted-link permission.
 
 ## References
 

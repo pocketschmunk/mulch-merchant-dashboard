@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { domain, country, text, uuid, object, integer, fail } from './security.js';
 import { KINDS, PREMIUM_KINDS, kind, premium, requiresPremium, validateConfig } from './validation.js';
 import { FeeAdapter, POLICY_VERSION, PLANS } from './fees.js';
+import { storeOnboardingState } from './store-onboarding.js';
 
 const ACTIVE = `e.active=true AND e.status='active' AND e.verification_expires_at>clock_timestamp() AND e.paid_until>clock_timestamp()`;
 const STORE_SQL = `SELECT s.*, e.id AS entitlement_id, e.plan, e.verification_expires_at, e.paid_until,
@@ -75,6 +76,47 @@ export class Models {
       return storeId;
     });
     return this.publicStore(await this.storeRow(user.id, id));
+  }
+  async onboarding(row) {
+    return this.transaction(async client => {
+      const current = await this.storeRow(row.owner_id, row.id, client, true);
+      const state = await storeOnboardingState(client, current);
+      await this.storeRow(row.owner_id, row.id, client);
+      return state;
+    });
+  }
+  async correctStoreDomain(user, storeId, input) {
+    object(input, ['expectedShopDomain', 'shopDomain', 'confirmed'], ['expectedShopDomain', 'shopDomain', 'confirmed']);
+    const expected = domain(input.expectedShopDomain); const next = domain(input.shopDomain);
+    if (input.confirmed !== true || expected === next) fail('invalid_input', 'Explicitly confirm a different corrected myshopify.com domain.');
+    try {
+      await this.transaction(async client => {
+        // Same row locks as Shopify authorization, resource saves and consent.
+        // A stale authorization must fail its existing exact-domain recheck.
+        const row = await this.storeRow(user.id, storeId, client, true);
+        if (row.shop_domain !== expected) fail('store_domain_changed', 'The store domain changed. Reload before correcting it.', 409);
+        const state = await storeOnboardingState(client, row);
+        if (!state.canCorrectDomain) fail('store_domain_locked', state.message, state.reason === 'schema_unavailable' ? 503 : 409);
+        // Permanent provider-domain bindings remain reserved, even if an older
+        // inconsistent app row no longer names that domain. Never move a tombstone.
+        const reserved = await client.query(`SELECT 1 FROM mulch_shopify_connections WHERE shop_domain=$1
+          UNION ALL SELECT 1 FROM mulch_fee_stores WHERE shop_domain=$1 LIMIT 1`, [next]);
+        if (reserved.rows.length) fail('store_domain_unavailable', 'That domain is unavailable. No store or membership was changed.', 409);
+        const changed = await client.query(`UPDATE mulch_app_stores SET shop_domain=$1,updated_at=clock_timestamp() WHERE id=$2
+          AND EXISTS(SELECT 1 FROM mulch_entitlements e WHERE e.store_id=$2 AND e.user_id=$3 AND ${ACTIVE}) RETURNING id`, [next, row.id, user.id]);
+        if (!changed.rows.length) fail('subscription_required', 'Refresh current paid membership verification before correcting the domain.', 402);
+        await this.audit(client, row.id, user.id, 'store.domain_corrected');
+        // Audit/SQL waits must not let the lease or paid period expire before
+        // commit. Recheck the same locked entitlement without extending either.
+        const verified = await client.query(`SELECT 1 FROM mulch_entitlements e
+          WHERE e.id=$1 AND e.store_id=$2 AND e.user_id=$3 AND ${ACTIVE}`, [row.entitlement_id, row.id, user.id]);
+        if (!verified.rows.length) fail('subscription_required', 'Refresh current paid membership verification before correcting the domain.', 402);
+      });
+    } catch (error) {
+      if (error.code === '23505') fail('store_domain_unavailable', 'That domain is unavailable. No store or membership was changed.', 409);
+      throw error;
+    }
+    return this.publicStore(await this.storeRow(user.id, storeId));
   }
   async consent(user, storeId, input) {
     object(input, ['policyVersion', 'accepted'], ['policyVersion', 'accepted']);
@@ -182,7 +224,8 @@ export class Models {
     return result.rows.map(item => ({ id: item.id, orderReference: item.order_reference, status: item.status, grossMinor: item.gross_minor, refundedMinor: item.refunded_minor, paidAt: date(item.counted_at), source: 'verified-fee-ledger', shopifyFulfillmentVerified: false }));
   }
   billing(row) {
-    return { plan: row.plan, planStatus: 'active', plans: PLANS, features: {
+    return { storeId: row.id, paidAccessUntil: date(row.paid_until), verificationExpiresAt: date(row.verification_expires_at),
+      plan: row.plan, planStatus: 'active', plans: PLANS, features: {
       oneTimeCheckoutConfiguration: true, analytics: true, shippingConfiguration: true,
       customerSubscriptions: row.plan === 'premium', customerPortal: row.plan === 'premium',
       paymentRecovery: row.plan === 'premium', recurringAnalytics: row.plan === 'premium',

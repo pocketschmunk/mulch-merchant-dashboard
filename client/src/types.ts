@@ -7,6 +7,9 @@ export interface PublicConfig {
 }
 export interface Session { authenticated: boolean; user?: User; csrfToken?: string; authMode?: 'email' }
 export interface PurchasePlan { code: Plan; name: string; amountMinor: number; checkoutUrl: string }
+export interface MerchantBillingSnapshot {
+  storeId: string; plan: Plan; planStatus: 'active'; paidAccessUntil: string; verificationExpiresAt: string;
+}
 export interface Entitlement { id: string; plan: Plan; status: string; storeId: string | null }
 export interface Access { hasAccess: boolean; entitlements: Entitlement[]; plans: PurchasePlan[]; verification: { configured: boolean; message: string } }
 export interface Store {

@@ -7,6 +7,7 @@ import { capabilities, setupChecks } from './readiness.js';
 import { securityHeaders, serveStatic } from './static.js';
 import { createShopify } from './shopify.js';
 import { createMerchantOnboarding } from './merchant-onboarding.js';
+import { createMerchantTransactionFees, transactionFeeError } from './merchant-transaction-fees.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -27,12 +28,14 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
   models.shopify = shopify;
   const merchantOnboarding = suppliedMerchantOnboarding ?? createMerchantOnboarding({ pool, env, models, shopify, entitlements });
+  const transactionFees = suppliedTransactionFees ?? createMerchantTransactionFees({ pool, models, shopify, merchantOnboarding,
+    checkout: transactionCheckout, review: storeReview, env });
   const server = createServer(async (req, res) => {
     securityHeaders(res, env);
     try {
@@ -92,6 +95,23 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'transaction-fees' && !resourceId && !action) {
+        if (url.search) fail('invalid_input', 'Transaction fee routes accept no query parameters.');
+        if (req.method === 'GET' && !part) return send(res, 200, await transactionFees.status(row));
+        if (req.method === 'POST' && part === 'charge') {
+          const body = await readBody(req);
+          object(body, ['checkoutId', 'confirmationToken'], ['checkoutId', 'confirmationToken']);
+          try { return send(res, 200, await transactionFees.charge(session, row, body)); }
+          catch (error) { transactionFeeError(error); }
+        }
+        if (req.method === 'POST' && part === 'reconcile') {
+          const body = await readBody(req);
+          object(body, ['attemptId'], ['attemptId']);
+          try { return send(res, 200, await transactionFees.reconcile(session, row, body)); }
+          catch (error) { transactionFeeError(error); }
+        }
+        fail('not_found', 'API route not found.', 404);
+      }
       if (section === 'merchant-onboarding' && !resourceId && !action) {
         if (req.method === 'GET' && !part) {
           if (url.search) fail('invalid_input', 'Merchant onboarding status accepts no query parameters.');

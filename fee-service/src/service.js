@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { feeFor, FeeError, major, moneyMinor, POLICY_VERSION } from './policy.js';
+import { feeFor, FeeError, major, moneyMinor, minor, POLICY_VERSION } from './policy.js';
 import { publicAttempt } from './repository.js';
 const canonical = input => input && typeof input === 'object'
   ? (Array.isArray(input) ? input.map(canonical) : Object.fromEntries(Object.keys(input).sort().map(key => [key,canonical(input[key])]))) : input;
@@ -26,6 +26,7 @@ export class FeeService {
       readyForPayments:verified && !store.fee_review_required && store.access_verified && store.shopify_verified && store.store_review_approved && store.consent_policy_version === POLICY_VERSION && Boolean(store.consent_reference && store.product_id)};
   }
   async charge(storeId, key, input) {
+    const expected = this.validateExpectedCheckout(input);
     if (!input.confirmation_token) throw new FeeError('unsupported_saved_method','This release issues one-time confirmation-token purchases only. Controlled saved-method renewals need a separately verified integration.',409);
     const start = await this.repository.start(storeId,key,hash(input),input.order_reference);
     let attempt = start.attempt;
@@ -41,7 +42,8 @@ export class FeeService {
       const base = {
         account_id:store.account_id,
         variant:{product_id:store.product_id,currency:'usd',billing_type:'one_time',
-          initial_price:major(input.subtotal_minor),title:`Mulch order ${input.order_reference}`},
+          initial_price:major(input.subtotal_minor),title:`Mulch order ${input.order_reference}`.slice(0,30),
+          ...(expected?.overrideTaxType ? {override_tax_type:expected.overrideTaxType} : {})},
         ...(input.billing_address ? {address:input.billing_address} : {}),
         ...(input.shipping_address ? {shipping_address:input.shipping_address} : {}),
         presentment_currency:'usd'
@@ -49,13 +51,17 @@ export class FeeService {
       const first = await this.provider.quote(base,`${attempt.id}-quote-base`);
       this.verifyQuote(first,store.account_id);
       const grossMinor = moneyMinor(first.total).toString();
+      if (expected && (grossMinor !== expected.grossMinor || moneyMinor(first.tax_amount).toString() !== expected.taxMinor)) {
+        throw new FeeError('quote_unexpected_total', 'Provider quote does not match the expected checkout total or tax.', 409);
+      }
       const calculation = feeFor({lifetimeMinor:store.lifetime_minor,grossMinor,earnedBasisPoints:store.earned_basis_points});
       if (BigInt(calculation.feeMinor) >= BigInt(input.subtotal_minor)) throw new FeeError('fee_exceeds_variant_price', 'Fee must be less than the variant initial price.');
       const final = await this.provider.quote({ ...base,
         variant:{...base.variant,application_fee_amount:major(calculation.feeMinor)}
       }, `${attempt.id}-quote-fee`);
       this.verifyQuote(final,store.account_id);
-      if (moneyMinor(final.total).toString() !== grossMinor || moneyMinor(final.tax_amount) !== moneyMinor(first.tax_amount)) {
+      if (moneyMinor(final.total).toString() !== grossMinor || moneyMinor(final.tax_amount).toString() !== moneyMinor(first.tax_amount).toString()
+        || (expected && (moneyMinor(final.total).toString() !== expected.grossMinor || moneyMinor(final.tax_amount).toString() !== expected.taxMinor))) {
         throw new FeeError('quote_changed', 'Tax or customer total changed after adding the software fee. No charge was submitted.', 409);
       }
       const payment = {
@@ -72,6 +78,25 @@ export class FeeService {
       throw error;
     }
     return this.submit(attempt.id);
+  }
+  validateExpectedCheckout(input) {
+    const hasGross = input && Object.prototype.hasOwnProperty.call(input,'expected_gross_minor');
+    const hasTax = input && Object.prototype.hasOwnProperty.call(input,'expected_tax_minor');
+    const hasType = input && Object.prototype.hasOwnProperty.call(input,'override_tax_type');
+    if (!hasGross && !hasTax && !hasType) return null;
+    if (hasGross !== hasTax) throw new FeeError('invalid_expected_checkout', 'Expected gross and tax must be supplied together.');
+    if (hasType && !hasGross) throw new FeeError('invalid_expected_checkout', 'A tax override requires the paired authoritative checkout gross and tax.');
+    let grossMinor, taxMinor;
+    if (hasGross) {
+      try { grossMinor = minor(input.expected_gross_minor,'expected gross').toString(); taxMinor = minor(input.expected_tax_minor,'expected tax').toString(); }
+      catch (error) { throw new FeeError('invalid_expected_checkout', error.message); }
+      if (grossMinor === '0') throw new FeeError('invalid_expected_checkout', 'The authoritative checkout gross must be positive.');
+      if (BigInt(taxMinor) > BigInt(grossMinor)) throw new FeeError('invalid_expected_checkout', 'Expected tax cannot exceed expected gross.');
+    }
+    if (hasType && !['inclusive','exclusive'].includes(input.override_tax_type)) {
+      throw new FeeError('invalid_expected_checkout', 'override_tax_type must be inclusive or exclusive.');
+    }
+    return {grossMinor,taxMinor,overrideTaxType:hasType ? input.override_tax_type : undefined};
   }
   verifyQuote(quote, accountId) {
     if (!/^pq_[A-Za-z0-9]+$/.test(quote.id || '') || quote.account_id !== accountId || quote.currency !== 'usd') {

@@ -129,7 +129,8 @@ export function merchantEvidence(account, profiles, binding) {
     required_actions_present: actionsPresent, required_actions: actions,
     card_capability: ['active', 'inactive', 'pending'].includes(account.capabilities?.accept_card_payments) ? account.capabilities.accept_card_payments : 'unknown',
     payment_controls_present: controlsPresent, card_restricted: controlsPresent && controls.restricted_payment_methods.some(method => method.startsWith('card_')),
-    merchant_of_record_present: morPresent, merchant_of_record_pending: account.merchant_of_record === 'pending' };
+    merchant_of_record_present: morPresent, merchant_of_record_pending: account.merchant_of_record === 'pending',
+    merchant_of_record: ['account', 'whop'].includes(account.merchant_of_record) ? account.merchant_of_record : null };
 }
 
 function withAbort(promise, signal) {

@@ -2,6 +2,7 @@ import { Repository } from '@mulch/merchant-fees/src/repository.js';
 import { FeeService } from '@mulch/merchant-fees/src/service.js';
 import { WhopProvider } from '@mulch/merchant-fees/src/whop.js';
 import { POLICY_VERSION, TIERS, feeFor } from '@mulch/merchant-fees/src/policy.js';
+import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { fail } from './security.js';
 
 export { POLICY_VERSION, TIERS, feeFor };
@@ -14,9 +15,17 @@ const EMPTY = Object.freeze({ lifetimeGrossMinor: '0', earnedBasisPoints: 280, e
 export class FeeAdapter {
   constructor(pool, env) {
     this.pool = pool;
+    this.env = { ...env, PUBLIC_APP_ORIGIN: env.APP_ORIGIN };
     this.repository = new Repository(pool);
-    this.provider = new WhopProvider({ ...env, PUBLIC_APP_ORIGIN: env.APP_ORIGIN });
-    this.service = new FeeService({ repository: this.repository, provider: this.provider, env: { ...env, PUBLIC_APP_ORIGIN: env.APP_ORIGIN } });
+    this.provider = new WhopProvider(this.env);
+    this.service = new FeeService({ repository: this.repository, provider: this.provider, env: this.env });
+  }
+  paymentService(provider = this.provider) {
+    // Missing payment credentials or encryption fail only at an explicit charge;
+    // the existing paid dashboard can still boot with customer payments disabled.
+    this.provider.guard();
+    return new FeeService({ repository: this.repository, provider,
+      vault: new Vault(this.env.PAYLOAD_ENCRYPTION_KEY), env: this.env });
   }
   async summary(storeId) {
     const found = await this.pool.query('SELECT id FROM mulch_fee_stores WHERE id=$1', [storeId]);

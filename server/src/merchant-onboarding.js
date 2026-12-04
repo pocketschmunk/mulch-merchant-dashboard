@@ -115,7 +115,8 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
     if (result.rows.length !== 1 || new Date(user?.expires_at).getTime() <= Date.now()) fail('unauthenticated', errors.unauthenticated[1], 401);
     if (access && (!entitlements?.access || (await entitlements.access({ id: user.id, email: user.email }))?.hasAccess !== true))
       fail('subscription_required', errors.subscription_required[1], 402);
-    return { current: await paid(row, client, lock), email: user.email, sessionHash: hash(session.csrfToken) };
+    return { current: await paid(row, client, lock), email: user.email, sessionHash: hash(session.csrfToken),
+      sessionExpiresAt: new Date(user.expires_at).getTime() };
   }
   function assertBinding(binding, current, native) {
     if (!binding || binding.store_id !== current.id || binding.owner_id !== current.owner_id
@@ -182,6 +183,36 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
         catch { return publicStatus(true, true, { ...saved, state: 'blocked' }); }
       }
       return publicStatus(true, true, saved);
+    } catch (error) { throw safeError(error); }
+  }
+  // Internal fee bridge only. Requires the caller's current native Shopify scope;
+  // does not create, refresh, return raw provider evidence or activate payments.
+  async function paymentBinding(session, row, native) {
+    try {
+      await requireReady();
+      const { current, sessionExpiresAt } = await owned(session, row);
+      if (native?.shop !== current.shop_domain || !/^gid:\/\/shopify\/Shop\/[1-9][0-9]*$/.test(native?.shopId || '')
+        || !Number.isFinite(native.deadline) || native.deadline <= Date.now()) {
+        fail('merchant_whop_native_required', errors.merchant_whop_native_required[1], 409);
+      }
+      const saved = await get(current);
+      assertBinding(saved, current, native);
+      const state = publicStatus(true, true, saved);
+      const evidence = saved.evidence || {};
+      if (current.consent !== true || !state.verificationApproved || evidence.card_capability !== 'active'
+        || evidence.required_actions_present !== true || !Array.isArray(evidence.required_actions)
+        || evidence.required_actions.some(action => action?.blocks_card !== false)
+        || evidence.payment_controls_present !== true || evidence.card_restricted !== false
+        || evidence.merchant_of_record_present !== true || evidence.merchant_of_record_pending !== false
+        || !['account', 'whop'].includes(evidence.merchant_of_record)) {
+        fail('merchant_whop_not_verified', errors.merchant_whop_not_verified[1], 409);
+      }
+      const expiresAt = Math.min(native.deadline, new Date(saved.last_checked_at).getTime() + FRESH_MS,
+        new Date(current.verification_expires_at).getTime(), new Date(current.paid_until).getTime(), sessionExpiresAt);
+      remaining(expiresAt);
+      return Object.freeze({ storeId: current.id, ownerId: current.owner_id, shopDomain: saved.shop_domain,
+        shopId: saved.shop_id, parentAccountId: saved.parent_account_id, accountId: saved.account_id,
+        email: saved.email, registeredCountry: saved.country, expiresAt });
     } catch (error) { throw safeError(error); }
   }
   async function connection(session, row, action, selectedCountry) {
@@ -307,5 +338,5 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
       });
     } catch (error) { throw safeError(error); }
   }
-  return Object.freeze({ configured, status, connection, callback });
+  return Object.freeze({ configured, status, connection, callback, paymentBinding });
 }

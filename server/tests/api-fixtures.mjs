@@ -19,7 +19,8 @@ export function fakeEntitlements(hasAccess = true) {
 }
 export async function withServer(work, options = {}) {
   const pool = options.pool || { query: async () => ({ rows: [] }), connect: async () => { throw new Error('No fixture transaction expected'); } };
-  const server = createApp({ pool, env: { ...ENV, ...options.env }, auth: options.auth || fakeAuth(), entitlements: options.entitlements || fakeEntitlements(), shopify: options.shopify, merchantOnboarding: options.merchantOnboarding });
+  const server = createApp({ pool, env: { ...ENV, ...options.env }, auth: options.auth || fakeAuth(), entitlements: options.entitlements || fakeEntitlements(), shopify: options.shopify, merchantOnboarding: options.merchantOnboarding,
+    transactionCheckout: options.transactionCheckout, storeReview: options.storeReview, transactionFees: options.transactionFees });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const request = async (path, { method = 'GET', body, authenticated = true, csrf = CSRF, origin = ENV.APP_ORIGIN, headers = {} } = {}) => {

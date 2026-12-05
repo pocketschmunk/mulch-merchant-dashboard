@@ -149,6 +149,15 @@ export class Models {
     return grouped;
   }
   async references(client, storeId, resourceKind, config, plan) {
+    if (resourceKind === 'subscription-rule' && Object.hasOwn(config, 'priceMinor')) {
+      const product = await client.query(`SELECT p.id FROM mulch_shopify_products p
+        JOIN mulch_shopify_connections c ON c.store_id=p.store_id AND c.snapshot_id=p.snapshot_id
+        JOIN mulch_app_stores s ON s.id=c.store_id AND s.owner_id=c.owner_id AND s.shop_domain=c.shop_domain
+        WHERE c.store_id=$1 AND p.id=$2 AND c.status='connected' AND c.refresh_expires_at>clock_timestamp()
+          AND p.data->>'id'=p.id AND p.data->>'source'='shopify-read-only' AND p.data->>'status'='ACTIVE'`, [storeId, config.productId]);
+      if (product.rows.length !== 1) fail('subscription_product_unavailable', 'Select an ACTIVE product from this store’s current connected Shopify snapshot. Refresh Store & Shopify if it changed.', 409);
+      return;
+    }
     if (resourceKind !== 'experiment') return;
     const refs = await client.query("SELECT * FROM mulch_app_resources WHERE store_id=$1 AND kind='checkout-design' AND id=ANY($2::uuid[])", [storeId, [config.variantA, config.variantB]]);
     if (refs.rows.length !== 2) fail('not_found', 'Both experiment variants must be owned Mulch checkout designs.', 404);

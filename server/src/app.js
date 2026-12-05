@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { Models } from './models.js';
-import { object, readBody, send, fail, errorResponse } from './security.js';
+import { object, readBody, send, fail, uuid, errorResponse } from './security.js';
 import { premium } from './validation.js';
 import { PLANS, TIERS } from './fees.js';
 import { capabilities, setupChecks } from './readiness.js';
@@ -8,6 +8,7 @@ import { securityHeaders, serveStatic } from './static.js';
 import { createShopify } from './shopify.js';
 import { createMerchantOnboarding } from './merchant-onboarding.js';
 import { createMerchantTransactionFees, transactionFeeError } from './merchant-transaction-fees.js';
+import { createSubscriberSetup } from './subscriber-setup.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -28,7 +29,7 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees, subscriberSetup: suppliedSubscriberSetup }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
@@ -36,6 +37,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const merchantOnboarding = suppliedMerchantOnboarding ?? createMerchantOnboarding({ pool, env, models, shopify, entitlements });
   const transactionFees = suppliedTransactionFees ?? createMerchantTransactionFees({ pool, models, shopify, merchantOnboarding,
     checkout: transactionCheckout, review: storeReview, env });
+  const subscriberSetup = suppliedSubscriberSetup ?? createSubscriberSetup({ models, shopify, merchantOnboarding });
   const server = createServer(async (req, res) => {
     securityHeaders(res, env);
     try {
@@ -95,6 +97,21 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'subscriptions' && part === 'setup' && !action) {
+        premium(row.plan);
+        if (url.search) fail('invalid_input', 'Subscriber setup accepts no query parameters.');
+        if (req.method === 'GET' && !resourceId) return send(res, 200, await subscriberSetup.status(row));
+        if (req.method === 'POST' && !resourceId) {
+          const body = await readBody(req); object(body, ['title', 'config'], ['title', 'config']);
+          return send(res, 201, { item: await subscriberSetup.save(session, row, body) });
+        }
+        if (req.method === 'PUT' && resourceId) {
+          uuid(resourceId);
+          const body = await readBody(req); object(body, ['title', 'config', 'version'], ['title', 'config', 'version']);
+          return send(res, 200, { item: await subscriberSetup.save(session, row, body, resourceId) });
+        }
+        fail('not_found', 'API route not found.', 404);
+      }
       if (section === 'transaction-fees' && !resourceId && !action) {
         if (url.search) fail('invalid_input', 'Transaction fee routes accept no query parameters.');
         if (req.method === 'GET' && !part) return send(res, 200, await transactionFees.status(row));

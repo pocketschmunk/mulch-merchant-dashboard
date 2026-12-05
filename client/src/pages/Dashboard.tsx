@@ -10,6 +10,7 @@ import { ShopifyIntegration } from './Shopify';
 import { StoreCreator } from './Purchase';
 import { StoreOnboarding } from './StoreOnboarding';
 import { MerchantBillingPage } from './MerchantBilling';
+import { SubscriptionSetup } from './SubscriptionSetup';
 export const configKindsByRoute: Record<string, ResourceKind[]> = {
   'subscriptions/setup': ['subscription-rule'], 'subscriptions/portal': ['portal', 'cancel-flow'],
   'subscriptions/recovery': ['recovery'], 'checkout/design': ['checkout-design'], 'checkout/thank-you': ['thank-you'],
@@ -25,6 +26,7 @@ export const screenTypes: Record<string, string> = {
 export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onChanged, onCreated, onCorrected, onStore, refreshAccess }: { route: Route; bootstrap: Bootstrap; access: Access; stores: Store[]; csrf: string; api: Requester; onChanged: () => Promise<void>; onCreated: (store: Store) => Promise<void>; onCorrected?: (store: Store) => Promise<void>; onStore: (id: string) => void; refreshAccess: () => Promise<void> }) {
   const [creating, setCreating] = useState(false); const premium = isPremium(bootstrap.store); const storeId = bootstrap.store.id;
   if (route.premium && !premium) return <section className="upgrade-panel"><Badge tone="blue">PREMIUM FEATURE</Badge><h2>Recurring subscriptions belong on Premium.</h2><p>Standard is an active paid plan with all shared one-time checkout features. Customer subscriptions, subscriber portal, retention, payment recovery and subscription-specific reporting require Premium at $250 monthly per store.</p><p className="muted">This screen is locked; no Premium resource data is requested or editable. The backend independently enforces the same restriction.</p><a className="button primary" href="https://pay.mulchcheckout.com/?plan=premium" target="_blank" rel="noopener noreferrer">View Premium purchase ↗</a><p className="fine-print">Purchasing does not grant access from a return URL. Refresh server verification and confirm the bound membership’s plan.</p></section>;
+  if (route.path === 'subscriptions/setup') return <SubscriptionSetup key={storeId} storeId={storeId} csrf={csrf} api={api} onChanged={onChanged} />;
   const resources = configKindsByRoute[route.path];
   if (resources) return <div className="stack">{route.path === 'subscriptions/recovery' && <Records storeId={storeId} api={api} endpoint="recovery" title="Failed-renewal evidence" description="Recovery history appears only after verified renewals and failed-payment evidence." />}{resources.map(kind => <ResourceManager key={kind} kind={kind} storeId={storeId} csrf={csrf} api={api} premium={premium} designs={bootstrap.resources['checkout-design'] ?? []} onChanged={onChanged} />)}</div>;
   switch (route.path) {

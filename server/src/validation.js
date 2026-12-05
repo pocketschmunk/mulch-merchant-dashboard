@@ -123,9 +123,28 @@ export function validateConfig(resourceKind, input, plan) {
       if (pixelId && !/^[A-Za-z0-9_-]+$/.test(pixelId)) fail('invalid_input', 'Pixel IDs cannot contain scripts, URLs or credentials.');
       result = { provider: oneOf(input.provider, ['meta', 'google', 'tiktok', 'klaviyo'], 'Provider'), pixelId, enabled: bool(input.enabled, 'Enabled') }; break;
     }
-    case 'subscription-rule':
-      fields(input, ['name', 'cadence', 'discountPercent', 'trialDays', 'productId']);
-      result = { name: text(input.name, 'Subscription name', 100), cadence: oneOf(input.cadence, ['weekly', 'monthly', 'quarterly'], 'Cadence'), discountPercent: percent(input.discountPercent), trialDays: integer(input.trialDays, 'Trial days', 0, 90), productId: product(input.productId) }; break;
+    case 'subscription-rule': {
+      const legacy = ['name', 'cadence', 'discountPercent', 'trialDays', 'productId'];
+      const priceFields = ['priceMinor', 'currency', 'taxMode'];
+      object(input, [...legacy, ...priceFields], legacy);
+      result = { name: text(input.name, 'Subscription name', 100), cadence: oneOf(input.cadence, ['weekly', 'monthly', 'quarterly'], 'Cadence'), discountPercent: percent(input.discountPercent), trialDays: integer(input.trialDays, 'Trial days', 0, 90), productId: product(input.productId) };
+      if (priceFields.some(key => Object.hasOwn(input, key))) {
+        if (!priceFields.every(key => Object.hasOwn(input, key))) fail('invalid_input', 'Subscription price, currency and tax mode must be supplied together.');
+        if (typeof input.priceMinor !== 'string' || !/^[1-9][0-9]{2,8}$/.test(input.priceMinor)
+          || BigInt(input.priceMinor) < 100n || BigInt(input.priceMinor) > 100000000n) fail('invalid_input', 'Subscription price must be a canonical integer-cent string from 100 to 100000000.');
+        if (result.trialDays !== 0) fail('invalid_input', 'Priced subscriber setup supports no trial; trialDays must be zero.');
+        // Decimal parsing yields integer basis points, never a floating-point
+        // discount calculation. Half cents round up exactly in minor units.
+        const discount = String(result.discountPercent);
+        if (!/^(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,2})?$/.test(discount)) fail('invalid_input', 'Subscription discount must have at most two decimal places.');
+        const [whole, fraction = ''] = discount.split('.');
+        const basisPoints = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+        const renewalMinor = (BigInt(input.priceMinor) * (10000n - basisPoints) + 5000n) / 10000n;
+        if (renewalMinor < 100n) fail('invalid_input', 'The discounted subscription price must be at least 100 cents.');
+        result = { ...result, priceMinor: input.priceMinor, currency: oneOf(input.currency, ['usd'], 'Currency'), taxMode: oneOf(input.taxMode, ['inclusive', 'exclusive'], 'Tax mode') };
+      }
+      break;
+    }
     case 'portal':
       fields(input, ['allowPause', 'allowDeliveryChange', 'allowPaymentUpdate', 'allowCancel']);
       result = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, bool(value, key)])); break;

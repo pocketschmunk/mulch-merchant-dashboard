@@ -153,6 +153,15 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (req.method === 'GET' && part === 'status') return send(res, 200, await shopify.status(row));
         if (req.method === 'GET' && part === 'products') return send(res, 200, await shopify.products(row));
         if (req.method === 'GET' && part === 'orders') return send(res, 200, await shopify.orders(row));
+        if (['sales', 'sales-refresh'].includes(part)) {
+          if (url.search) fail('invalid_input', 'Shopify sales routes accept no query parameters.');
+          if (req.method === 'GET' && part === 'sales') return send(res, 200, await shopify.sales(row));
+          if (req.method === 'POST' && part === 'sales-refresh') {
+            object(await readBody(req), []);
+            return send(res, 200, await shopify.refreshSales(session, row));
+          }
+          fail('not_found', 'API route not found.', 404);
+        }
         if (req.method === 'POST' && part === 'sync') {
           object(await readBody(req), []);
           return send(res, 200, await shopify.sync(session, row));

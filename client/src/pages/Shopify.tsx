@@ -112,7 +112,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           <button type="button" className="button" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>
         </div>
       </form>
-      <p className="fine-print">Continue in this tab to this store’s Shopify authorization screen. A submitted domain or OAuth return query is not proof of connection. Sync is explicit and bounded; nothing runs on a schedule.</p>
+      <p className="fine-print">Continue in this tab to this store’s Shopify authorization screen. A submitted domain or OAuth return query is not proof of connection. Settings sync is explicit and bounded; dashboard sales views also refresh while visible. No unattended worker runs.</p>
     </Panel>
     {status && <Panel title="Read-only sync evidence">
       <div className="metrics compact">
@@ -124,7 +124,8 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
       {partial && <Notice>Partial sync: the bounded import did not establish a complete snapshot. Counts and rows may cover only part of the eligible records.</Notice>}
       {failed && <Notice error>Shopify sync failed. Previously saved snapshots, if shown, are not evidence of a successful current refresh.</Notice>}
       {status.sync.message && <Notice error={!!failed}>{status.sync.message}</Notice>}
-      <p className="muted">These snapshots do not contribute to collected revenue, paid-order counts or Mulch fees. No order writes, payment activation or fulfillment verification are performed.</p>
+      <p className="muted">These snapshots do not contribute to Mulch-verified collected revenue, paid-order counts or fees. Shopify-reported sales appear separately on Home and Analytics. No order writes, payment activation or fulfillment verification are performed.</p>
+      <a className="button small" href="/dashboard/analytics/orders">View Shopify sales and orders</a>
     </Panel>}
     <Panel title="Shopify products · read-only">
       {view?.productsError ? <Notice error>Product snapshots unavailable: {view.productsError}</Notice>
@@ -136,12 +137,12 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
         </> : <Empty title="Product snapshots not loaded">Connect Shopify to read this store’s saved snapshots. No provider import is performed by opening this screen.</Empty>}
     </Panel>
     <Panel title="Shopify orders · read-only">
-      <p className="muted">Provider-reported order totals and statuses are separate from the verified fee-ledger Orders screen. Shopify fulfillment status is not verified fulfillment. No customer names, emails, phones or addresses are requested or shown.</p>
+      <p className="muted">Provider-reported order totals and statuses are also available on Analytics → Orders, separately from Mulch-verified payments. Shopify fulfillment status is not verified fulfillment. No customer names, emails, phones or addresses are requested or shown.</p>
       {view?.ordersError ? <Notice error>Order snapshots unavailable: {view.ordersError}</Notice>
         : view?.orders ? <>
           {view.orders.truncated && <Notice>Order snapshot coverage is partial within the 60-day window.</Notice>}
           {view.orders.message && <Notice>{view.orders.message}</Notice>}
-          {view.orders.items.length > SHOPIFY_DISPLAY_LIMIT && <Notice>Showing the first {SHOPIFY_DISPLAY_LIMIT} saved order snapshots only.</Notice>}
+          {view.orders.items.length > SHOPIFY_DISPLAY_LIMIT && <Notice>Showing the first {SHOPIFY_DISPLAY_LIMIT} saved order snapshots here. Analytics → Orders provides pagination through every imported row.</Notice>}
           {view.orders.items.length ? <ShopifyOrdersTable items={view.orders.items} /> : <Empty title="No Shopify order snapshots">No saved orders were returned for the recent-order window. This is not payment evidence or a claim that the store has no orders. No synthetic orders are included.</Empty>}
         </> : <Empty title="Order snapshots not loaded">Connect Shopify to read this store’s saved recent-order snapshots. Existing verified fee-ledger records remain separate.</Empty>}
     </Panel>

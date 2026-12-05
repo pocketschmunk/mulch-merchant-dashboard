@@ -22,10 +22,23 @@ export function privacyOrder(record) {
     || !/^[A-Z]{3}$/.test(record.currencyCode) || !(record.displayFinancialStatus === null || text(record.displayFinancialStatus, 40))
     || !text(record.displayFulfillmentStatus, 40) || record.source !== PRIVACY_SOURCE
     || record.mulchPaymentVerified !== false || record.shopifyFulfillmentVerified !== false) unavailable();
+  const sales = {};
+  if (Object.hasOwn(record, 'test')) {
+    if (record.test !== null && typeof record.test !== 'boolean') unavailable();
+    sales.test = record.test;
+  }
+  if (Object.hasOwn(record, 'cancelledAt')) {
+    if (record.cancelledAt !== null && !date(record.cancelledAt)) unavailable();
+    sales.cancelledAt = record.cancelledAt;
+  }
+  for (const key of ['totalReceived', 'totalRefunded', 'currentShippingPrice', 'currentTotalDiscounts']) {
+    if (Object.hasOwn(record, key)) sales[key] = record[key] === null ? null : money(record[key], record.currencyCode);
+  }
   return { id: record.id, name: record.name, createdAt: record.createdAt, updatedAt: record.updatedAt, currencyCode: record.currencyCode,
     displayFinancialStatus: record.displayFinancialStatus, displayFulfillmentStatus: record.displayFulfillmentStatus,
     currentTotalPrice: money(record.currentTotalPrice, record.currencyCode), currentSubtotalPrice: money(record.currentSubtotalPrice, record.currencyCode),
-    currentTotalTax: money(record.currentTotalTax, record.currencyCode), source: PRIVACY_SOURCE, mulchPaymentVerified: false, shopifyFulfillmentVerified: false };
+    currentTotalTax: money(record.currentTotalTax, record.currencyCode), ...sales,
+    source: PRIVACY_SOURCE, mulchPaymentVerified: false, shopifyFulfillmentVerified: false };
 }
 // Crypto helpers remain TEST-only by default. Only a trusted caller carrying
 // explicit merchant-app/paid-owned configuration can expand their domain gate.

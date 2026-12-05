@@ -1,8 +1,8 @@
 import type { Route, Store, Session, Access } from '../types';
 export const routes: Route[] = [
   { path: '', title: 'Home', group: 'Home', description: 'Your money, when you need it' },
-  { path: 'analytics/overview', title: 'Overview', group: 'Analytics', description: 'Collected revenue and checkout performance.' },
-  { path: 'analytics/orders', title: 'Orders', group: 'Analytics', description: 'Verified fee-ledger payment evidence. Shopify imports stay in Store & Shopify.' },
+  { path: 'analytics/overview', title: 'Overview', group: 'Analytics', description: 'Shopify-reported sales and separate Mulch-verified payment activity.' },
+  { path: 'analytics/orders', title: 'Orders', group: 'Analytics', description: 'Imported Shopify orders and independently verified Mulch payments.' },
   { path: 'analytics/abandoned', title: 'Abandoned checkouts', group: 'Analytics', description: 'Where customers leave before payment.' },
   { path: 'subscriptions/setup', title: 'Setup', group: 'Subscriptions', description: 'Customer subscription rules, separate from your Mulch membership.', premium: true },
   { path: 'subscriptions/portal', title: 'Portal', group: 'Subscriptions', description: 'Customer self-service and cancellation preferences.', premium: true },

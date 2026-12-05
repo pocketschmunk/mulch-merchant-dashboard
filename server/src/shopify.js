@@ -4,6 +4,7 @@ import { API_VERSION, SCOPES, digest, opaque, validOpaque, exactShop, shopifyCon
 import { createProvider, SHOP_QUERY, tokenPair, shopIdentity, snapshot, remaining, providerFail, safeProviderError } from './shopify-provider.js';
 import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purgeShopPrivacy } from './shopify-privacy.js';
 import { createMerchantApps, merchantUse } from './shopify-merchant-apps.js';
+import { summarizeShopifySales } from './shopify-sales.js';
 
 const iso = value => value ? new Date(value).toISOString() : null;
 const safeMessages = new Set([
@@ -291,12 +292,19 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       return result;
     });
   }
-  async function sync(session, row) {
+  async function sync(session, row, minimumIntervalMs = 0) {
     await requireAvailable(); const shop = exactShop(row.shop_domain, config); const startedAt = Date.now();
     return locked(shop, async client => {
       await tx(client, () => authorized(client, session, row.id, shop, true));
       const current = await connection(client, row.id);
       if (!current || current.owner_id !== session.user.id || current.shop_domain !== shop || current.status !== 'connected') providerFail('shopify_reauthorization_required');
+      const age = Date.now() - new Date(current.last_synced_at).getTime();
+      // Only the internal dashboard refresh chooses a minimum interval. This
+      // cache check is inside the same lock and AFTER real paid/session checks.
+      // Explicit Settings sync retains its existing unconditional behavior.
+      if (minimumIntervalMs > 0 && current.last_synced_at && age >= 0 && age < minimumIntervalMs
+        && ['completed', 'partial'].includes(current.sync_state) && view(row, current).connected
+        && new Date(current.access_expires_at).getTime() > Date.now() + 45000) return view(row, current);
       const deadline = startedAt + 24000;
       await client.query("UPDATE mulch_shopify_connections SET sync_state='running',sync_started_at=clock_timestamp(),sync_message=NULL,updated_at=now() WHERE store_id=$1", [row.id]);
       try {
@@ -421,5 +429,8 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       } : {}) };
     });
   }
-  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, withVerifiedOwnership, products: row => list(row, 'products'), orders: row => list(row, 'orders'), webhook });
+  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, withVerifiedOwnership,
+    products: row => list(row, 'products'), orders: row => list(row, 'orders'),
+    sales: async row => summarizeShopifySales(await list(row, 'orders'), row.id),
+    refreshSales: (session, row) => sync(session, row, 60000), webhook });
 }

@@ -176,7 +176,9 @@ test('snapshot endpoint failure is honest and does not fabricate data or hide th
 test('completed sync renders provider identity, scopes, API/window/counts/time and explicitly separate order evidence', () => {
   const html = markup(view());
   for (const text of ['Connected', 'completed', '2026-10', 'read_products, read_orders', 'Last 60 days', '2026-11-28T20:00:00.000Z', 'Product snapshots', 'Order snapshots', 'Test-only product', '#INTERNAL-1001', 'EUR 123.45']) assert.ok(html.includes(text), text);
-  assert.match(html, /do not contribute to collected revenue/);
+  assert.match(html, /do not contribute to Mulch-verified collected revenue/);
+  assert.match(html, /Shopify-reported sales appear separately on Home and Analytics/);
+  assert.match(html, /href="\/dashboard\/analytics\/orders"/);
   assert.match(html, /No order writes, payment activation or fulfillment verification/);
   assert.match(html, /Shopify fulfillment status is not verified fulfillment/);
   assert.doesNotMatch(html, /<th>Captured gross|<th>Refunded|<th>Paid at|target="_blank"|Shop Pay|<a[^>]*href=.*(?:cart|checkout)/);
@@ -236,7 +238,8 @@ test('display is capped at 50 rows per snapshot table and reports the UI limit h
   assert.doesNotMatch(renderToStaticMarkup(<ShopifyProductsTable items={products} />), /INTERNAL-PRODUCT-50/);
   assert.doesNotMatch(renderToStaticMarkup(<ShopifyOrdersTable items={orders} />), /INTERNAL-ORDER-50/);
   const html = markup({ ...view(), products: { items: products }, orders: { items: orders } });
-  assert.match(html, /first 50 saved product snapshots only/); assert.match(html, /first 50 saved order snapshots only/);
+  assert.match(html, /first 50 saved product snapshots only/); assert.match(html, /first 50 saved order snapshots here/);
+  assert.match(html, /Analytics → Orders provides pagination through every imported row/);
 });
 
 test('Shopify decimal currency strings are not converted to USD fee-ledger minor units', () => {

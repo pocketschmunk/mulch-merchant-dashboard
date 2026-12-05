@@ -28,6 +28,7 @@ test('Shopify adapter PostgreSQL: explicitly authorized isolated DB and native m
   const session = { user: { id: userId }, csrfToken: opaque() }; const webhookIds = []; let failProducts = false; let failExchange = false; let failScope = false; let revoked = false;
   let oauthCalls = 0; let refreshCalls = 0; let productCap = false; let productPage = 0; let afterExchange; let duringProducts;
   let nullFinancialStatus = false;
+  let graphqlCalls = 0;
   const key = Buffer.from(fixture.MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY, 'base64');
   const shopData = () => ({ shop: { id: 'gid://shopify/Shop/123', myshopifyDomain: TEST_SHOP }, currentAppInstallation: { accessScopes: (failScope ? ['read_products'] : SCOPES).map(handle => ({ handle })) } });
   const transport = {
@@ -41,6 +42,7 @@ test('Shopify adapter PostgreSQL: explicitly authorized isolated DB and native m
     },
     graphql: async ({ shop, accessToken, query, variables, apiVersion }) => {
       assert.equal(shop, TEST_SHOP); assert.equal(apiVersion, '2026-10'); assert.equal(accessToken.startsWith('fixture-access-'), true);
+      graphqlCalls++;
       if (revoked) return { errors: { networkStatusCode: 401, message: 'fixture-private-access' } };
       if (query.includes('MulchShopIdentity')) return { data: shopData() };
       if (query.includes('MulchProducts')) {
@@ -51,6 +53,8 @@ test('Shopify adapter PostgreSQL: explicitly authorized isolated DB and native m
         return { data: { products: { nodes, pageInfo: { hasNextPage: productCap, endCursor: `cursor-${page}` } } } };
       }
       if (query.includes('MulchOrders')) return { data: { orders: { nodes: [{ id: 'gid://shopify/Order/456', name: '#fixture-1001', createdAt: new Date(Date.now() - 10000).toISOString(), updatedAt: new Date().toISOString(), currencyCode: 'USD', displayFinancialStatus: nullFinancialStatus ? null : 'PAID', displayFulfillmentStatus: 'UNFULFILLED', customer: { email: 'private@example.test' },
+        test: false, cancelledAt: null, totalReceivedSet: { shopMoney: { amount: '12.34', currencyCode: 'USD' } }, totalRefundedSet: { shopMoney: { amount: '0.00', currencyCode: 'USD' } },
+        currentShippingPriceSet: { shopMoney: { amount: '0.00', currencyCode: 'USD' } }, currentTotalDiscountsSet: { shopMoney: { amount: '0.00', currencyCode: 'USD' } },
         currentTotalPriceSet: { shopMoney: { amount: '12.34', currencyCode: 'USD' } }, currentSubtotalPriceSet: { shopMoney: { amount: '11.00', currencyCode: 'USD' } }, currentTotalTaxSet: { shopMoney: { amount: '1.34', currencyCode: 'USD' } } }], pageInfo: { hasNextPage: false, endCursor: null } } } };
       throw new Error('Unexpected GraphQL query');
     },
@@ -128,6 +132,23 @@ test('Shopify adapter PostgreSQL: explicitly authorized isolated DB and native m
       assert.equal(products.items[0].source, 'shopify-read-only'); assert.equal(orders.items[0].currentTotalPrice.amount, '12.34'); assert.equal('grossMinor' in orders.items[0], false);
       assert.equal(JSON.stringify(orders).includes('private@example.test'), false); assert.equal(JSON.stringify(products).includes('must-drop-private'), false);
       assert.equal((await pool.query('SELECT COUNT(*)::int AS count FROM mulch_fee_attempts WHERE store_id=$1', [storeId])).rows[0].count, 0);
+    });
+    await t.test('sales summary uses the published owned snapshot; 60-second refresh coalesces without provider I/O', async () => {
+      const before = graphqlCalls;
+      const sales = await adapter.sales(row);
+      assert.equal(sales.storeId, storeId); assert.equal(sales.source, 'shopify-read-only');
+      assert.equal(sales.coverage.fullHistory, false); assert.equal(sales.summary.liveOrders, 1);
+      assert.equal(sales.summary.currencies[0].received, '12.34'); assert.equal(sales.summary.currencies[0].netReceived, '12.34');
+      assert.equal((await adapter.refreshSales(session, row)).sync.state, 'completed');
+      assert.equal(graphqlCalls, before);
+      await pool.query('UPDATE mulch_entitlements SET active=false WHERE id=$1', [entitlementId]);
+      try { await assert.rejects(adapter.refreshSales(session, row), error => error.code === 'not_found'); }
+      finally { await pool.query('UPDATE mulch_entitlements SET active=true WHERE id=$1', [entitlementId]); }
+      await assert.rejects(adapter.refreshSales({ ...session, csrfToken: opaque() }, row), error => error.code === 'unauthenticated');
+      assert.equal(graphqlCalls, before);
+      await pool.query("UPDATE mulch_shopify_connections SET last_synced_at=now()-interval '61 seconds' WHERE store_id=$1", [storeId]);
+      assert.equal((await adapter.refreshSales(session, row)).sync.state, 'completed');
+      assert.equal(graphqlCalls > before, true);
     });
     await t.test('schema-valid null financial status publishes genuine product/order snapshot', async () => {
       nullFinancialStatus = true;

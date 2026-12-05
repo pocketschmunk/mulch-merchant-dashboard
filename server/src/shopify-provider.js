@@ -14,10 +14,14 @@ export const PRODUCTS_QUERY = `query MulchProducts($after: String) {
 }`;
 export const ORDERS_QUERY = `query MulchOrders($after: String, $query: String!) {
   orders(first: 200, after: $after, query: $query, sortKey: CREATED_AT) {
-    nodes { id name createdAt updatedAt currencyCode displayFinancialStatus displayFulfillmentStatus
+    nodes { id name createdAt updatedAt currencyCode displayFinancialStatus displayFulfillmentStatus test cancelledAt
       currentTotalPriceSet { shopMoney { amount currencyCode } }
       currentSubtotalPriceSet { shopMoney { amount currencyCode } }
       currentTotalTaxSet { shopMoney { amount currencyCode } }
+      currentShippingPriceSet { shopMoney { amount currencyCode } }
+      currentTotalDiscountsSet { shopMoney { amount currencyCode } }
+      totalReceivedSet { shopMoney { amount currencyCode } }
+      totalRefundedSet { shopMoney { amount currencyCode } }
     }
     pageInfo { hasNextPage endCursor }
   }
@@ -174,9 +178,21 @@ export function orderRecord(node) {
   if (!/^[A-Z]{3}$/.test(node?.currencyCode)) providerFail();
   const total = money(node.currentTotalPriceSet); const subtotal = money(node.currentSubtotalPriceSet); const tax = money(node.currentTotalTaxSet);
   if ([total, subtotal, tax].some(value => value.currencyCode !== node.currencyCode)) providerFail();
+  if (node.test != null && typeof node.test !== 'boolean') providerFail();
+  // Old snapshots/fixtures lack these fields. Missing evidence remains unknown,
+  // never a fabricated receipt/refund amount or a presumed non-test sale.
+  const reported = set => {
+    if (set == null) return null;
+    const result = money(set);
+    if (result.currencyCode !== node.currencyCode) providerFail();
+    return result;
+  };
   return { id: gid(node.id, 'Order'), name: string(node.name, 255), createdAt: date(node.createdAt), updatedAt: date(node.updatedAt), currencyCode: node.currencyCode,
     displayFinancialStatus: node.displayFinancialStatus === null ? null : string(node.displayFinancialStatus, 40), displayFulfillmentStatus: string(node.displayFulfillmentStatus, 40),
     currentTotalPrice: total, currentSubtotalPrice: subtotal, currentTotalTax: tax,
+    test: node.test ?? null, cancelledAt: node.cancelledAt == null ? null : date(node.cancelledAt),
+    currentShippingPrice: reported(node.currentShippingPriceSet), currentTotalDiscounts: reported(node.currentTotalDiscountsSet),
+    totalReceived: reported(node.totalReceivedSet), totalRefunded: reported(node.totalRefundedSet),
     source: 'shopify-read-only', mulchPaymentVerified: false, shopifyFulfillmentVerified: false };
 }
 export async function snapshot(provider, connection, token, kind, deadline, startedAt) {

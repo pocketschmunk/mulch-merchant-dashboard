@@ -11,6 +11,7 @@ import { StoreCreator } from './Purchase';
 import { StoreOnboarding } from './StoreOnboarding';
 import { MerchantBillingPage } from './MerchantBilling';
 import { SubscriptionSetup } from './SubscriptionSetup';
+import { ShopifySales } from './ShopifySales';
 export const configKindsByRoute: Record<string, ResourceKind[]> = {
   'subscriptions/setup': ['subscription-rule'], 'subscriptions/portal': ['portal', 'cancel-flow'],
   'subscriptions/recovery': ['recovery'], 'checkout/design': ['checkout-design'], 'checkout/thank-you': ['thank-you'],
@@ -30,8 +31,8 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
   const resources = configKindsByRoute[route.path];
   if (resources) return <div className="stack">{route.path === 'subscriptions/recovery' && <Records storeId={storeId} api={api} endpoint="recovery" title="Failed-renewal evidence" description="Recovery history appears only after verified renewals and failed-payment evidence." />}{resources.map(kind => <ResourceManager key={kind} kind={kind} storeId={storeId} csrf={csrf} api={api} premium={premium} designs={bootstrap.resources['checkout-design'] ?? []} onChanged={onChanged} />)}</div>;
   switch (route.path) {
-    case '': case 'analytics/overview': return <Overview bootstrap={bootstrap} full={route.path !== ''} />;
-    case 'analytics/orders': return <><Notice>These Orders are verified fee-ledger payment evidence. Shopify read-only imports remain separate in Store &amp; Shopify and do not prove Mulch-captured payment or fulfillment. No one-click refund control is enabled without a real reconciled refund runtime.</Notice><Records storeId={storeId} api={api} endpoint="orders" title="Orders" description="Confirmed fee-ledger payment records will appear here when available." /></>;
+    case '': case 'analytics/overview': return <div className="stack"><ShopifySales key={storeId} store={bootstrap.store} csrf={csrf} api={api} /><Panel title="Mulch-verified payment activity"><p className="muted">The figures below are independently verified Mulch payment evidence, not imported Shopify sales. The two sources are not added together.</p><Overview bootstrap={bootstrap} full={route.path !== ''} /></Panel></div>;
+    case 'analytics/orders': return <div className="stack"><ShopifySales key={storeId} store={bootstrap.store} csrf={csrf} api={api} showOrders /><Notice>Shopify-reported orders above remain separate from Mulch-verified payment records below. Matching references are not added together or treated as proof of Mulch capture, fee collection or fulfillment. Refunds remain owner-issued after a customer contacts support.</Notice><Records storeId={storeId} api={api} endpoint="orders" title="Mulch-verified payments" description="Confirmed fee-ledger payment records will appear here when available." /></div>;
     case 'analytics/abandoned': return <Records storeId={storeId} api={api} endpoint="abandoned" title="Abandoned checkouts" description="Recorded checkout sessions without confirmed payment appear here." />;
     case 'subscriptions/subscribers': return <Records storeId={storeId} api={api} endpoint="subscribers" title="Subscribers" description="Only real customer subscriptions are listed; Mulch SaaS membership is separate." />;
     case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api} />;

@@ -3,9 +3,11 @@ import { domain, country, text, uuid, object, integer, fail } from './security.j
 import { KINDS, PREMIUM_KINDS, kind, premium, requiresPremium, validateConfig } from './validation.js';
 import { FeeAdapter, POLICY_VERSION, PLANS } from './fees.js';
 import { storeOnboardingState } from './store-onboarding.js';
+import { OWNER_ADMIN_SQL } from './owner-admin.js';
 
-const ACTIVE = `e.active=true AND e.status='active' AND e.verification_expires_at>clock_timestamp() AND e.paid_until>clock_timestamp()`;
-const STORE_SQL = `SELECT s.*, e.id AS entitlement_id, e.plan, e.verification_expires_at, e.paid_until,
+const ACTIVE = `((e.active=true AND e.status='active' AND e.verification_expires_at>clock_timestamp() AND e.paid_until>clock_timestamp()) OR (${OWNER_ADMIN_SQL}))`;
+const STORE_SQL = `SELECT s.*, e.id AS entitlement_id, CASE WHEN ${OWNER_ADMIN_SQL} THEN 'premium' ELSE e.plan END AS plan,
+  (${OWNER_ADMIN_SQL}) AS owner_admin_access, e.verification_expires_at, e.paid_until,
   EXISTS(SELECT 1 FROM mulch_app_consents c WHERE c.store_id=s.id AND c.user_id=s.owner_id AND c.policy_version=$2) AS consent
   FROM mulch_app_stores s JOIN mulch_entitlements e ON e.store_id=s.id AND e.user_id=s.owner_id
   WHERE s.owner_id=$1 AND ${ACTIVE}`;
@@ -34,7 +36,7 @@ export class Models {
     uuid(storeId);
     const result = await client.query(`${STORE_SQL} AND s.id=$3${lock ? ' FOR UPDATE OF s,e' : ''}`, [userId, POLICY_VERSION, storeId]);
     if (!result.rows[0]) fail('not_found', 'Store not found or its paid entitlement is no longer active.', 404);
-    if (new Date(result.rows[0].verification_expires_at).getTime() <= Date.now() || new Date(result.rows[0].paid_until).getTime() <= Date.now()) fail('not_found', 'Store entitlement proof expired. Refresh payment verification.', 404);
+    if (result.rows[0].owner_admin_access !== true && (new Date(result.rows[0].verification_expires_at).getTime() <= Date.now() || new Date(result.rows[0].paid_until).getTime() <= Date.now())) fail('not_found', 'Store entitlement proof expired. Refresh payment verification.', 404);
     return result.rows[0];
   }
   async publicStore(row) {
@@ -43,6 +45,7 @@ export class Models {
     return {
       id: row.id, name: row.name, shopDomain: row.shop_domain, country: row.country,
       plan: row.plan, planStatus: 'active',
+      accessSource: row.owner_admin_access === true ? 'owner-admin' : 'paid-membership',
       // Only the verified provider connection, not the declared shop domain,
       // supplies Shopify ownership evidence. Payment engines remain separate.
       readiness: { shopify: shopify?.connected === true ? 'verified' : 'unconnected', payments: 'unconnected', storeReview: 'pending', consent: row.consent === true },
@@ -233,7 +236,10 @@ export class Models {
     return result.rows.map(item => ({ id: item.id, orderReference: item.order_reference, status: item.status, grossMinor: item.gross_minor, refundedMinor: item.refunded_minor, paidAt: date(item.counted_at), source: 'verified-fee-ledger', shopifyFulfillmentVerified: false }));
   }
   billing(row) {
-    return { storeId: row.id, paidAccessUntil: date(row.paid_until), verificationExpiresAt: date(row.verification_expires_at),
+    const administrator = row.owner_admin_access === true;
+    return { storeId: row.id, paidAccessUntil: administrator ? null : date(row.paid_until),
+      verificationExpiresAt: administrator ? null : date(row.verification_expires_at),
+      accessSource: administrator ? 'owner-admin' : 'paid-membership',
       plan: row.plan, planStatus: 'active', plans: PLANS, features: {
       oneTimeCheckoutConfiguration: true, analytics: true, shippingConfiguration: true,
       customerSubscriptions: row.plan === 'premium', customerPortal: row.plan === 'premium',

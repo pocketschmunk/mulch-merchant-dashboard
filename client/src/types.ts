@@ -1,4 +1,5 @@
 export type Plan = 'standard' | 'premium';
+export type AccessSource = 'owner-admin' | 'paid-membership';
 export interface User { id: string; email: string; name: string }
 export interface PublicConfig {
   brand: string; authMode: 'email'; authConfigured: boolean; checkoutOrigin: string;
@@ -8,12 +9,13 @@ export interface PublicConfig {
 export interface Session { authenticated: boolean; user?: User; csrfToken?: string; authMode?: 'email' }
 export interface PurchasePlan { code: Plan; name: string; amountMinor: number; checkoutUrl: string }
 export interface MerchantBillingSnapshot {
-  storeId: string; plan: Plan; planStatus: 'active'; paidAccessUntil: string; verificationExpiresAt: string;
+  storeId: string; plan: Plan; planStatus: 'active'; accessSource?: AccessSource;
+  paidAccessUntil: string | null; verificationExpiresAt: string | null;
 }
-export interface Entitlement { id: string; plan: Plan; status: string; storeId: string | null }
-export interface Access { hasAccess: boolean; entitlements: Entitlement[]; plans: PurchasePlan[]; verification: { configured: boolean; message: string } }
+export interface Entitlement { id: string; plan: Plan; status: string; storeId: string | null; source?: 'owner-admin' }
+export interface Access { hasAccess: boolean; accessSource?: AccessSource; entitlements: Entitlement[]; plans: PurchasePlan[]; verification: { configured: boolean; message: string } }
 export interface Store {
-  id: string; name: string; shopDomain: string; country: string; plan: Plan; planStatus: 'active';
+  id: string; name: string; shopDomain: string; country: string; plan: Plan; planStatus: 'active'; accessSource?: AccessSource;
   readiness: { shopify: 'unconnected' | 'configured' | 'verified'; payments: 'unconnected' | 'pending' | 'verified'; storeReview: 'pending' | 'approved'; consent: boolean };
   lifetimeGrossMinor: string; earnedBasisPoints: 280 | 150 | 50;
 }

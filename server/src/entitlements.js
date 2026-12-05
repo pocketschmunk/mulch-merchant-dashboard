@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { moneyMinor } from '../../fee-service/src/policy.js';
 import { AppError } from './security.js';
+import { ownerAdministratorAccess } from './owner-admin.js';
 
 export const SELLER_PLANS = Object.freeze([
   Object.freeze({ code: 'standard', name: 'Standard', amountMinor: 15000, variantId: 'plan_GcWXKubnKvKib', checkoutUrl: 'https://pay.mulchcheckout.com/?plan=standard' }),
@@ -103,6 +104,8 @@ export function createEntitlements({ pool, env = process.env, transport = fetch,
   }
 
   async function refresh(user, { force = true } = {}) {
+    const administrator = await ownerAdministratorAccess(pool, user);
+    if (administrator) return { ...administrator, plans: SELLER_PLANS.map(({ variantId, ...plan }) => plan) };
     if (!configured) return { hasAccess: false, entitlements: [], plans: SELLER_PLANS.map(({ variantId, ...plan }) => plan),
       verification: { configured: false, message: 'Paid subscription verification is not configured. Dashboard access remains locked.' } };
     const client = await pool.connect();

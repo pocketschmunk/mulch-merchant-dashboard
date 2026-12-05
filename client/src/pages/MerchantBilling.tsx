@@ -9,14 +9,21 @@ import { PlanCards } from './Purchase';
 
 export function MerchantBillingSummary({ store, snapshot, error = '' }: { store: Store; snapshot: MerchantBillingSnapshot | null; error?: string }) {
   const current = currentMerchantBilling(snapshot, store);
-  return <Panel title="Current paid store membership">
-    {error ? <Notice error>{error}</Notice> : current ? <>
+  const administrator = store.accessSource === 'owner-admin';
+  return <Panel title={administrator ? 'Administrator access' : 'Current paid store membership'}>
+    {error ? <Notice error>{error}</Notice> : current ? administrator ? <>
+      <div className="row"><Badge tone="blue">Premium</Badge><Badge tone="good">Administrator access</Badge></div>
+      <div className="data-row"><span>Bound store</span><strong>{store.name}</strong></div>
+      <div className="data-row"><span>Subscription requirement</span><span>Exempt</span></div>
+      <p className="muted">This store has permanent owner-administrator access. Subscription payment is exempt, so there is no paid period or expiry to display.</p>
+      <Notice>The original Whop subscription is independent and is not automatically canceled by this exemption. No repayment is required for a refunded subscription.</Notice>
+    </> : <>
       <div className="row"><Badge tone="blue">{snapshot!.plan}</Badge><Badge tone="good">Active paid access verified</Badge></div>
       <div className="data-row"><span>Bound store</span><strong>{store.name}</strong></div>
       <div className="data-row"><span>Paid access through · UTC</span><span>{snapshot!.paidAccessUntil}</span></div>
       <div className="data-row"><span>Verification lease through · UTC</span><span>{snapshot!.verificationExpiresAt}</span></div>
       <p className="muted">These are the server-verified access boundaries for this store, not a new invoice, next charge date or guarantee of future payment. Membership checks refresh automatically while this tab is visible.</p>
-    </> : snapshot ? <Notice>Refresh payment verification before displaying current paid membership details. Expired or mismatched evidence is not shown as active.</Notice> : <Loading />}
+    </> : snapshot ? <Notice>Refresh payment verification before displaying current membership details. Expired or mismatched evidence is not shown as active.</Notice> : <Loading />}
   </Panel>;
 }
 
@@ -42,11 +49,15 @@ export function MerchantBillingPage({ store, api, refreshAccess }: { store: Stor
   // A store switch immediately suppresses the previous store's summary, even
   // before the cleanup effect runs. Requests cannot authorize anything here.
   const visible = snapshot?.storeId === store.id && snapshot.plan === store.plan ? snapshot : null;
+  const administrator = store.accessSource === 'owner-admin';
   return <div className="stack">
     <MerchantBillingSummary store={store} snapshot={visible} error={error} />
-    <MerchantBillingRecovery mode="manage" />
-    <Panel title="Refresh paid access"><p className="muted">Billing changes in Whop do not change your browser’s entitlement. Refresh payment verification to check the existing membership. This never creates a charge or replaces a store binding.</p><button className="button" onClick={refresh} disabled={busy}>{busy ? 'Checking payment evidence…' : 'Refresh payment verification'}</button></Panel>
-    <Panel title="Published Mulch plan prices"><Notice>These are published Mulch prices, not provider-verified invoice or renewal amounts. Whop shows the actual invoice, saved billing method and effective cancellation date. Do not purchase an additional membership merely to update billing or change a bound plan.</Notice><PlanCards /></Panel>
-    <Notice>Each purchased membership belongs to one store. Existing store bindings are preserved; a newly purchased unassigned membership does not silently replace this store’s plan. Merchant billing is separate from your shoppers’ subscriptions.</Notice>
+    {!administrator && <>
+      <MerchantBillingRecovery mode="manage" />
+      <Panel title="Refresh paid access"><p className="muted">Billing changes in Whop do not change your browser’s entitlement. Refresh payment verification to check the existing membership. This never creates a charge or replaces a store binding.</p><button className="button" onClick={refresh} disabled={busy}>{busy ? 'Checking payment evidence…' : 'Refresh payment verification'}</button></Panel>
+      <Panel title="Published Mulch plan prices"><Notice>These are published Mulch prices, not provider-verified invoice or renewal amounts. Whop shows the actual invoice, saved billing method and effective cancellation date. Do not purchase an additional membership merely to update billing or change a bound plan.</Notice><PlanCards /></Panel>
+      <Notice>Each purchased membership belongs to one store. Existing store bindings are preserved; a newly purchased unassigned membership does not silently replace this store’s plan. Merchant billing is separate from your shoppers’ subscriptions.</Notice>
+    </>}
+    {administrator && <Panel title="Administrator billing status"><p className="muted">This owner-admin store does not require a paid membership. The original Whop subscription remains independent and is not automatically canceled; this screen does not expose or invent payment evidence.</p><button className="button" onClick={refresh} disabled={busy}>{busy ? 'Refreshing access…' : 'Refresh access status'}</button></Panel>}
   </div>;
 }

@@ -43,13 +43,34 @@ function recordingApi(calls: { path: string; options: unknown }[]): Requester {
 
 test('merchant guide follows the store-created, released, nonembedded app model with only current read scopes', () => {
   const html = render(status);
-  for (const text of ['Dev Dashboard', 'Create app → Start from Dev Dashboard', 'Mulch Store Sync', 'Create a version',
+  for (const text of ['Dev Dashboard', 'Create app → Start from Dev Dashboard', 'Mulch Dashboard Sync', 'Create a version',
     'Embedded app OFF', 'read_products', 'read_orders', '2026-10', 'Release', 'Approve Shopify OAuth', 'in this tab']) {
     assert.ok(html.includes(text), text);
   }
   assert.match(html, /not a shared Mulch App Store app/);
   assert.match(html, /does not automatically install storefront scripts, write production orders or activate customer payments/);
   assert.doesNotMatch(html, /write_orders|read_all_orders|read_customers|write_products|target="_blank"/);
+});
+
+test('portable onboarding requires each store’s dedicated read-only app and never copies sandbox credentials', () => {
+  const html = render(status);
+  for (const text of ['new, dedicated read-only app', 'Do not reuse a checkout, sandbox or shared app',
+    'Leave existing checkout and sandbox apps unchanged', 'same onboarding works for test and production stores',
+    'each store’s own app and authorization', 'never copy a test connection', 'no optional scopes', 'not your Mulch email']) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.ok(!html.includes('mulch-integration-test.myshopify.com'), 'The guide is not pinned to the operator’s test store');
+});
+
+test('server-reported incompatible app scopes offer fresh authorization without altering an existing sandbox app', () => {
+  const current = { ...status, status: 'reauthorization_required', sync: { ...status.sync, state: 'error', message: 'Shopify must grant exactly read_products and read_orders.' } };
+  const html = render(current);
+  assert.match(html, /This app does not match the required read-only permissions/);
+  assert.match(html, /enter both of its credentials and start a fresh authorization/);
+  assert.match(html, /Do not remove permissions from an existing checkout or sandbox app/);
+  assert.doesNotMatch(render(status), /This app does not match the required read-only permissions/);
+  assert.equal(canConnectShopify(current, store.shopDomain, blank), false);
+  assert.equal(canConnectShopify(current, store.shopDomain, pair), true);
 });
 
 test('guide offers exact server-provided application/callback values and a read-only bound domain', () => {

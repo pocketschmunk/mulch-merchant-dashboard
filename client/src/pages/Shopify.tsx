@@ -35,11 +35,13 @@ export function ShopifyMerchantAppGuide({ app }: { app: NonNullable<ShopifyStatu
   return <div className="stack">
     <h3>Create this store’s Shopify app</h3>
     <p className="muted">Each merchant creates their own app in their store’s organization. This is not a shared Mulch App Store app.</p>
+    <Notice>Use a new, dedicated read-only app for this Shopify store. Do not reuse a checkout, sandbox or shared app, or credentials from another store. Leave existing checkout and sandbox apps unchanged.</Notice>
+    <p className="muted">The same onboarding works for test and production stores. Repeat it with each store’s own app and authorization; never copy a test connection or its credentials to another store.</p>
     <ol>
       <li>Open this store’s Shopify Admin and its <strong>Dev Dashboard</strong>.</li>
-      <li>Select <strong>Create app → Start from Dev Dashboard</strong>. Name it <strong>Mulch Store Sync</strong>.</li>
+      <li>Select <strong>Create app → Start from Dev Dashboard</strong>. Name it <strong>Mulch Dashboard Sync</strong> and confirm it belongs to this store’s organization.</li>
       <li>Create a version. Set <strong>App URL</strong> to the Mulch Render application origin below, and turn <strong>Embedded app OFF</strong>.</li>
-      <li>Set the access scopes to <strong>read_products</strong> and <strong>read_orders</strong> only. The existing read-only adapter uses Shopify API <strong>2026-10</strong>.</li>
+      <li>Set the access scopes to <strong>read_products</strong> and <strong>read_orders</strong> only, with no optional scopes. The existing read-only adapter uses Shopify API <strong>2026-10</strong>.</li>
       <li>Add the <strong>callback / redirect URL</strong> below, then <strong>Release</strong> the version.</li>
       <li>Return to Mulch, confirm the bound shop domain, enter the app’s Client ID and Client Secret, and select <strong>Connect Shopify</strong>. Approve Shopify OAuth for this same store in this tab.</li>
     </ol>
@@ -68,6 +70,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
   const redacted = status?.status === 'redacted';
   const partial = status?.sync.state === 'partial' || status?.sync.truncated === true;
   const failed = status && ['error', 'failed'].includes(status.sync.state);
+  const incompatibleApp = status?.sync.message === 'Shopify must grant exactly read_products and read_orders.';
   return <div className="stack">
     <Panel title="Shopify Store Sync" action={<button className="button small" disabled={busy} onClick={onRefresh}>Refresh status</button>}>
       <p><strong>{shopDomain}</strong></p>
@@ -86,6 +89,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           : !status.configured && <Notice>Shopify authorization is not configured on the server. Connection and sync are unavailable; no ownership has been verified.</Notice>}
         {revoked && <Notice error>Shopify access has expired, been revoked or the app was uninstalled. Reconnect before requesting another sync.</Notice>}
         {redacted && <Notice error>This Shopify connection was redacted. Authorization and sync are disabled for this binding.</Notice>}
+        {incompatibleApp && <Notice error>This app does not match the required read-only permissions. Use a separate dedicated app, enter both of its credentials and start a fresh authorization. Do not remove permissions from an existing checkout or sandbox app.</Notice>}
         {status.status === 'authorization_pending' && <Notice>Authorization is pending. Only a fresh server status after the authenticated callback can confirm connection.</Notice>}
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
       {app && <ShopifyMerchantAppGuide app={app} />}
@@ -96,10 +100,10 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           </Field>
           {app.saved ? <>
             <div className="data-row"><span>Saved app Client ID (public)</span><strong>{app.clientId || 'Not reported'}</strong></div>
-            <Notice>Reconnect using the saved app by leaving both credential fields blank. To replace credentials, enter both fields below. The saved Client Secret is never returned or refilled.</Notice>
-          </> : <Notice>A first connection requires both your app’s Client ID and Client Secret.</Notice>}
+            <Notice>Reconnect using the saved app by leaving both credential fields blank. To replace credentials, enter both fields below from the same owner-approved dedicated read-only app for this store. The saved Client Secret is never returned or refilled.</Notice>
+          </> : <Notice>A first connection requires both your dedicated read-only app’s Client ID and Client Secret.</Notice>}
           <div className="form-grid">
-            <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint="Use the Client ID from this store’s app. Saved IDs are not inserted into this input.">
+            <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint="Use this store’s dedicated read-only app Client ID, not your Mulch email or a checkout/sandbox app ID. Saved IDs are not inserted into this input.">
               <input name="clientId" autoComplete="off" spellCheck={false} disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientSecret.trim()} value={clientId} onChange={event => onClientId?.(event.target.value)} />
             </Field>
             <Field label={app.saved ? 'Replacement Client Secret' : 'Client Secret'} hint="Sent only in the CSRF-protected request body. Typed credentials are cleared on submission or store change, not saved in browser storage.">

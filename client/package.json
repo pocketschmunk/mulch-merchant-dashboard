@@ -10,6 +10,7 @@
     "test": "tsx --test tests/*.test.ts tests/*.test.tsx"
   },
   "dependencies": {
+    "@whop/elements": "1.10.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { AppError, fail, uuid } from './security.js';
 import { merchantWhopConfiguration, createMerchantWhop, merchantCreateBody, merchantEvidence,
   validateMerchantRoot, validateMerchantAccount, merchantWhopLink, MERCHANT_WHOP_PARENT } from './merchant-whop.js';
+import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
 
 const FRESH_MS = 300000;
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -215,6 +216,80 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
         email: saved.email, registeredCountry: saved.country, expiresAt });
     } catch (error) { throw safeError(error); }
   }
+  /** Separate private shopper bridge. The authorization closure belongs to the
+   * server's durable store authority, not a browser user/session. Fresh bounded
+   * GET evidence avoids requiring the owner to explicitly refresh every five
+   * minutes. No account/link creation, KYC/bank submission, evidence mutation,
+   * payment activation or money movement is performed by this path.
+   */
+  async function checkoutPaymentBinding(row, native, authorize) {
+    try {
+      await requireReady();
+      if (typeof authorize !== 'function') throw new TypeError('Trusted server checkout authorization is required.');
+      let deadline = Math.min(native?.deadline, Date.now() + 24000), saved;
+      const immutable = ['store_id', 'owner_id', 'parent_account_id', 'external_id', 'email', 'country', 'store_country',
+        'shop_domain', 'shop_id', 'app_origin', 'account_id', 'idempotency_key', 'create_request'];
+      const checkCheckout = async () => {
+        remaining(deadline);
+        const trusted = await authorize();
+        if (trusted?.user?.id !== row.owner_id || trusted.row?.id !== row.id || trusted.row?.owner_id !== row.owner_id
+          || trusted.row?.shop_domain !== row.shop_domain || typeof trusted.user.email !== 'string') {
+          fail('merchant_whop_binding_changed', messages.blocked, 409);
+        }
+        deadline = Math.min(deadline, trusted.deadline); remaining(deadline);
+        const current = await paid(row);
+        if (current.consent !== true) fail('merchant_whop_not_verified', errors.merchant_whop_not_verified[1], 409);
+        if (native?.shop !== current.shop_domain || !/^gid:\/\/shopify\/Shop\/[1-9][0-9]*$/.test(native?.shopId || '')
+          || !Number.isFinite(native.deadline) || native.deadline <= Date.now()) {
+          fail('merchant_whop_native_required', errors.merchant_whop_native_required[1], 409);
+        }
+        const administrator = current.owner_admin_access === true && trusted.user.id === OWNER_ADMIN_USER_ID
+          && trusted.user.email === OWNER_ADMIN_EMAIL;
+        if (!administrator) deadline = Math.min(deadline, new Date(current.verification_expires_at).getTime(), new Date(current.paid_until).getTime());
+        remaining(deadline);
+        const latest = await get(current);
+        if (!latest?.account_id) fail('merchant_whop_not_connected', errors.merchant_whop_not_connected[1], 409);
+        assertBinding(latest, current, native);
+        if (latest.state === 'blocked') fail('merchant_whop_binding_blocked', messages.blocked, 409);
+        if (latest.state !== 'bound' || !/^biz_[A-Za-z0-9]{1,100}$/.test(latest.account_id)
+          || latest.account_id === MERCHANT_WHOP_PARENT) fail('merchant_whop_not_verified', errors.merchant_whop_not_verified[1], 409);
+        if (saved && immutable.some(key => !isDeepStrictEqual(latest[key], saved[key]))) {
+          fail('merchant_whop_binding_changed', messages.blocked, 409);
+        }
+        saved ||= latest;
+        remaining(deadline);
+        return current;
+      };
+      await checkCheckout();
+      // Always validate checkout with fresh provider evidence. Existing dashboard
+      // status/paymentBinding retain their explicit cached-evidence semantics.
+      validateMerchantRoot(await provider.root(deadline));
+      await checkCheckout();
+      const account = await provider.account(saved, deadline);
+      validateMerchantAccount(account, saved);
+      await checkCheckout();
+      const profiles = await provider.verifications(saved, deadline);
+      const evidence = merchantEvidence(account, profiles, saved);
+      const current = await checkCheckout();
+      const checkedAt = Date.now();
+      const state = publicStatus(true, true, { ...saved, evidence, last_checked_at: new Date(checkedAt) });
+      if (!state.verificationApproved || evidence.card_capability !== 'active'
+        || evidence.required_actions_present !== true || !Array.isArray(evidence.required_actions)
+        || evidence.required_actions.some(action => action?.blocks_card !== false)
+        || evidence.payment_controls_present !== true || evidence.card_restricted !== false
+        || evidence.merchant_of_record_present !== true || evidence.merchant_of_record_pending !== false
+        || !['account', 'whop'].includes(evidence.merchant_of_record)) {
+        fail('merchant_whop_not_verified', errors.merchant_whop_not_verified[1], 409);
+      }
+      const expiresAt = Math.min(deadline, checkedAt + FRESH_MS); remaining(expiresAt);
+      return Object.freeze({ storeId: current.id, ownerId: current.owner_id, shopDomain: saved.shop_domain,
+        shopId: saved.shop_id, parentAccountId: saved.parent_account_id, accountId: saved.account_id,
+        email: saved.email, registeredCountry: saved.country, expiresAt });
+    } catch (error) {
+      if (error instanceof AppError && ['shopper_binding_changed', 'shopper_owner_unverified', 'consent_required', 'shopper_authority_expired'].includes(error.code)) throw error;
+      throw safeError(error);
+    }
+  }
   async function connection(session, row, action, selectedCountry) {
     try {
       await requireReady();
@@ -338,5 +413,5 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
       });
     } catch (error) { throw safeError(error); }
   }
-  return Object.freeze({ configured, status, connection, callback, paymentBinding });
+  return Object.freeze({ configured, status, connection, callback, paymentBinding, checkoutPaymentBinding });
 }

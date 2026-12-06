@@ -1,0 +1,485 @@
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { FeeEngine } from '@mulch/merchant-fees/src/engine.js';
+import { WhopPaymentAdapter } from '@mulch/merchant-fees/src/whop-payment-adapter.js';
+import { WhopProvider, API_VERSION_DATE } from '@mulch/merchant-fees/src/whop.js';
+import { Vault } from '@mulch/merchant-fees/src/vault.js';
+import { decimalMinor, major, minor, POLICY_VERSION } from '@mulch/merchant-fees/src/policy.js';
+import { publicAttempt } from '@mulch/merchant-fees/src/repository.js';
+import { object, uuid, integer, text, fail } from './security.js';
+import { validateConfig } from './validation.js';
+import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
+
+export const SHOPPER_TABLES = Object.freeze({ reviews: 'mulch_shopper_checkout_reviews', checkouts: 'mulch_shopper_checkouts', rateLimits: 'mulch_shopper_rate_limits' });
+const GATES = ['LIVE_PAYMENT_ACTIVATION_APPROVED', 'TAX_INCLUSIVE_SANDBOX_VERIFIED', 'ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE', 'BUYER_FEES_DISABLED_VERIFIED'];
+const VARIANT = /^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/;
+const conflict = () => fail('shopper_checkout_changed', 'The original checkout or permanent store binding changed. Reconcile the original payment; do not replace it.', 409);
+const blocked = () => fail('shopper_checkout_unavailable', 'Shopper payments require explicit production approval, dedicated credentials, current review and the installed checkout schema.', 503);
+const expired = () => fail('shopper_checkout_expired', 'This cart expired. No new payment may be submitted.', 409);
+const iso = value => value instanceof Date ? value.toISOString() : value;
+const timestamp = value => typeof value === 'number' ? value : Date.parse(iso(value));
+const canonical = value => value && typeof value === 'object' ? (Array.isArray(value) ? value.map(canonical)
+  : Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))) : value;
+const sha = value => createHash('sha256').update(value).digest('hex');
+const sameHash = (a, b) => typeof a === 'string' && typeof b === 'string' && /^[a-f0-9]{64}$/.test(a)
+  && /^[a-f0-9]{64}$/.test(b) && timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+
+export const SHOPPER_CART_QUERY = `query MulchShopperCart($ids: [ID!]!) {
+  shop { id myshopifyDomain currencyCode taxesIncluded taxShipping }
+  nodes(ids: $ids) { __typename ... on ProductVariant {
+    id price taxable requiresComponents
+    inventoryItem { requiresShipping }
+    product { id title status requiresSellingPlan sellingPlanGroups(first: 1) { nodes { id } } }
+  } }
+}`;
+
+/** Safe on older installations: never select a missing application table. */
+export async function schemaReady(pool) {
+  try {
+    const found = (await pool.query(`SELECT to_regclass('mulch_schema_migrations') AS migrations,
+      to_regclass('mulch_shopper_checkout_reviews') AS reviews, to_regclass('mulch_shopper_checkouts') AS checkouts,
+      to_regclass('mulch_shopper_rate_limits') AS limits, to_regclass('mulch_fee_stores') AS stores,
+      to_regclass('mulch_fee_attempts') AS attempts`)).rows[0];
+    if (!found || ['migrations', 'reviews', 'checkouts', 'limits', 'stores', 'attempts'].some(key => !found[key])) return false;
+    return (await pool.query('SELECT version FROM mulch_schema_migrations WHERE version=6')).rows.length === 1;
+  } catch { return false; }
+}
+
+function address(input) {
+  object(input, ['country', 'state', 'postal_code', 'city', 'line1', 'line2'], ['country', 'state', 'postal_code', 'city', 'line1']);
+  const result = Object.fromEntries(Object.keys(input).sort().map(key => [key, text(input[key], key, key === 'country' ? 2 : 250, key === 'state' || key === 'line2')]));
+  if (!/^[A-Z]{2}$/.test(result.country) || Object.values(result).some(value => /[\p{Cc}\p{Cf}]/u.test(value))) fail('invalid_input', 'A complete buyer address and uppercase country code are required.');
+  return result;
+}
+function checkoutInput(input) {
+  object(input, ['requestId', 'items', 'billing', 'shippingAddress', 'discountCode'], ['requestId', 'items', 'billing']);
+  uuid(input.requestId);
+  if (Object.hasOwn(input, 'discountCode')) fail('shopper_discount_unsupported', 'Discount codes are not supported by this reviewed one-time checkout.', 409);
+  if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 10) fail('invalid_input', 'Use one to ten distinct variants.');
+  const seen = new Set();
+  const items = input.items.map(item => {
+    object(item, ['variantId', 'quantity'], ['variantId', 'quantity']);
+    if (typeof item.variantId !== 'string' || !VARIANT.test(item.variantId) || seen.has(item.variantId)) fail('invalid_input', 'Each item must have a distinct Shopify Variant GID.');
+    seen.add(item.variantId);
+    return { variantId: item.variantId, quantity: integer(item.quantity, 'Quantity', 1, 20) };
+  }).sort((a, b) => a.variantId.localeCompare(b.variantId));
+  object(input.billing, ['email', 'name', 'address'], ['email', 'name', 'address']);
+  const email = text(input.billing.email, 'Email', 254).toLowerCase();
+  const name = text(input.billing.name, 'Name', 250);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || /[\p{Cc}\p{Cf}]/u.test(name + email)) fail('invalid_input', 'Valid buyer contact details are required.');
+  return { requestId: input.requestId.toLowerCase(), items, billing: { email, name, address: address(input.billing.address) },
+    ...(input.shippingAddress ? { shippingAddress: address(input.shippingAddress) } : {}) };
+}
+function permanent(binding) {
+  return Object.fromEntries(['storeId', 'ownerId', 'shopDomain', 'shopId', 'parentAccountId', 'accountId', 'email', 'registeredCountry'].map(key => [key, binding[key]]));
+}
+function validContext({ row, user, native, binding, assertCurrent }) {
+  if (!row || user?.id !== row.owner_id || row.consent !== true || native?.shop !== row.shop_domain
+    || !/^gid:\/\/shopify\/Shop\/[1-9][0-9]*$/.test(native?.shopId || '') || typeof native.read !== 'function'
+    || typeof assertCurrent !== 'function' || binding?.storeId !== row.id || binding.ownerId !== row.owner_id
+    || binding.shopDomain !== native.shop || binding.shopId !== native.shopId || binding.parentAccountId !== MERCHANT_WHOP_PARENT
+    || !/^biz_[A-Za-z0-9]{1,100}$/.test(binding.accountId || '') || binding.accountId === MERCHANT_WHOP_PARENT
+    || typeof binding.email !== 'string' || !/^[A-Z]{2}$/.test(binding.registeredCountry || '')
+    || !Number.isFinite(native.deadline) || !Number.isFinite(timestamp(binding.expiresAt))
+    || Math.min(native.deadline, timestamp(binding.expiresAt)) <= Date.now()) conflict();
+}
+function reviewSnapshot(review, context) {
+  const { row, binding } = context;
+  if (!review || review.enabled !== true || review.store_id !== row.id || review.owner_id !== row.owner_id
+    || review.shop_domain !== binding.shopDomain || review.shop_id !== binding.shopId || review.account_id !== binding.accountId
+    || !/^prod_[A-Za-z0-9]{1,100}$/.test(review.product_id || '') || typeof review.tax_code_id !== 'string'
+    || !review.tax_code_id.length || review.tax_code_id.length > 200 || !['inclusive', 'exclusive'].includes(review.tax_mode)
+    || !Array.isArray(review.allowed_variants) || review.allowed_variants.length < 1 || review.allowed_variants.length > 100
+    || review.allowed_variants.some(id => typeof id !== 'string' || !VARIANT.test(id))
+    || new Set(review.allowed_variants).size !== review.allowed_variants.length
+    || timestamp(review.expires_at) <= Date.now() || !Number.isFinite(timestamp(review.expires_at))) {
+    fail('shopper_review_required', 'A current exact-store product, tax and catalog review is required.', 409);
+  }
+  uuid(review.id); uuid(review.approved_by);
+  return { id: review.id, store_id: review.store_id, owner_id: review.owner_id, shop_domain: review.shop_domain,
+    shop_id: review.shop_id, account_id: review.account_id, product_id: review.product_id, tax_code_id: review.tax_code_id,
+    tax_mode: review.tax_mode, allowed_variants: [...review.allowed_variants].sort(),
+    shipping_resource_id: review.shipping_resource_id ?? null, shipping_version: review.shipping_version ?? null,
+    expires_at: iso(review.expires_at), approved_by: review.approved_by, enabled: true };
+}
+function reviewProof(proof, context, cart) {
+  if (proof?.approved !== true || proof.storeId !== context.row.id || proof.ownerId !== context.row.owner_id
+    || proof.shopId !== context.binding.shopId || proof.accountId !== context.binding.accountId || proof.productId !== cart.productId
+    || proof.reference !== `shopper-review:${cart.reviewId}` || !Number.isFinite(timestamp(proof.expiresAt))
+    || timestamp(proof.expiresAt) <= Date.now()) fail('shopper_review_required', 'Current approved checkout review evidence is required.', 409);
+  return timestamp(proof.expiresAt);
+}
+
+/** No constructor I/O, no fabricated merchant session, no default payment adapter.
+ * Public router must additionally enforce APP_ORIGIN JSON mutations and token headers.
+ */
+export function createShopperCheckout({ pool, models, authority, review, provider, env = {} } = {}) {
+  const settings = Object.freeze({ ...env });
+  const repository = models?.fees?.repository;
+  const origin = (() => { try { const url = new URL(settings.APP_ORIGIN); return url.protocol === 'https:' && url.origin === settings.APP_ORIGIN
+    && !url.username && !url.password && !url.port && !/^(localhost|127\.|\[)/.test(url.hostname) ? url.origin : null; } catch { return null; } })();
+  const configured = settings.MULCH_SHOPPER_CHECKOUT_ENABLED === 'yes' && settings.MULCH_TRANSACTION_FEES_ENABLED === 'yes'
+    && settings.WHOP_ENVIRONMENT === 'production' && settings.WHOP_PLATFORM_ACCOUNT_ID === MERCHANT_WHOP_PARENT
+    && typeof settings.WHOP_API_KEY === 'string' && settings.WHOP_API_KEY.length > 0
+    && settings.WHOP_API_KEY !== settings.MULCH_MERCHANT_WHOP_API_KEY && settings.WHOP_API_KEY !== settings.MULCH_BILLING_API_KEY
+    && /^[a-fA-F0-9]{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY || '') && !/^0{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY)
+    && GATES.every(key => settings[key] === 'true') && !!origin && typeof authority?.withStore === 'function'
+    && typeof review?.current === 'function' && typeof review?.verify === 'function' && !!repository
+    && provider instanceof WhopProvider && ['readProduct', 'verifyToken', 'quote', 'createPayment', 'payment', 'applicationFee', 'guard'].every(key => typeof provider[key] === 'function');
+  const mac = (domain, value) => createHmac('sha256', Buffer.from(settings.PAYLOAD_ENCRYPTION_KEY, 'hex'))
+    .update(`mulch-shopper-v1:${domain}\0`).update(typeof value === 'string' ? value : JSON.stringify(canonical(value))).digest('hex');
+  const capability = id => Buffer.from(mac('buyer-capability', id), 'hex').toString('base64url');
+  const checkoutUrl = id => `${origin}/checkout/shopper/${id}#token=${capability(id)}`;
+  let vault;
+  function pin() {
+    if (!configured) blocked();
+    // Reject transport mutation/reconnection: the saved route is Whop production only.
+    if (provider.mode !== 'production' || provider.env.WHOP_API_KEY !== settings.WHOP_API_KEY
+      || provider.env.WHOP_PLATFORM_ACCOUNT_ID !== MERCHANT_WHOP_PARENT || provider.env.WHOP_ENVIRONMENT !== 'production') blocked();
+    provider.guard();
+  }
+  async function ready() {
+    pin();
+    if (!(await schemaReady(pool))) blocked();
+    vault ??= new Vault(settings.PAYLOAD_ENCRYPTION_KEY);
+  }
+  async function transaction(work) {
+    const client = await pool.connect();
+    try { await client.query('BEGIN'); await client.query("SET LOCAL lock_timeout='5s'"); const result = await work(client); await client.query('COMMIT'); return result; }
+    catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+  }
+  function route(row) {
+    if (row.provider !== 'whop' || row.environment !== 'production' || row.parent_account_id !== MERCHANT_WHOP_PARENT
+      || row.api_date !== API_VERSION_DATE || row.payload_version !== 1) conflict();
+  }
+  function open(row) {
+    route(row);
+    const snapshot = vault.open(row.snapshot_ciphertext, `mulch-shopper-snapshot:${row.id}`);
+    if (snapshot.cart.id !== row.id || snapshot.cart.storeId !== row.store_id || snapshot.cart.ownerId !== row.owner_id
+      || snapshot.cart.accountId !== row.account_id || snapshot.cart.productId !== row.product_id || snapshot.cart.shopId !== row.shop_id
+      || snapshot.cart.priceMinor !== String(row.price_minor) || snapshot.cart.grossMinor !== String(row.gross_minor)
+      || snapshot.cart.taxMinor !== String(row.tax_minor) || snapshot.cart.overrideTaxType !== row.tax_mode
+      || snapshot.cart.expiresAt !== iso(row.expires_at) || snapshot.cart.reviewId !== row.review_id
+      || !sameHash(mac('binding', snapshot.binding), row.binding_hash) || !sameHash(mac('review', snapshot.review), row.review_hash)
+      || !sameHash(mac('catalog', snapshot.catalog), row.cart_hash) || !sameHash(mac('config', snapshot.config), row.config_hash)) conflict();
+    return snapshot;
+  }
+  async function authorize(id, token) {
+    uuid(id); await ready();
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) fail('not_found', 'Checkout not found.', 404);
+    const row = (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [id])).rows[0];
+    // Use a dummy hash for unknown IDs, and never compare the bearer value directly.
+    if (!sameHash(sha(token), row?.capability_hash ?? '0'.repeat(64)) || !row
+      || !Number.isFinite(timestamp(row.capability_expires_at)) || timestamp(row.capability_expires_at) <= Date.now()) fail('not_found', 'Checkout not found or buyer access expired.', 404);
+    route(row); return row;
+  }
+  async function consent(row, client = pool) {
+    if (row.consent !== true) conflict();
+    const found = await client.query('SELECT id FROM mulch_app_consents WHERE store_id=$1 AND user_id=$2 AND policy_version=$3', [row.id, row.owner_id, POLICY_VERSION]);
+    if (found.rows.length !== 1) fail('shopper_consent_required', 'Current shared fee-policy consent is required.', 409);
+    return found.rows[0].id;
+  }
+  async function catalog(context, approved, input) {
+    validContext(context);
+    if (input.items.some(item => !approved.allowed_variants.includes(item.variantId))) fail('shopper_variant_unreviewed', 'The cart contains an unreviewed variant.', 409);
+    if (!input.shippingAddress || !approved.shipping_resource_id || !Number.isSafeInteger(approved.shipping_version)) {
+      fail('shopper_shipping_required', 'This physical-goods checkout requires reviewed shipping and a shipping address.', 409);
+    }
+    const data = await context.native.read(SHOPPER_CART_QUERY, { ids: approved.allowed_variants });
+    const shop = data?.shop;
+    if (!shop || shop.id !== context.binding.shopId || shop.myshopifyDomain !== context.binding.shopDomain || shop.currencyCode !== 'USD'
+      || typeof shop.taxesIncluded !== 'boolean' || typeof shop.taxShipping !== 'boolean'
+      || (shop.taxesIncluded ? 'inclusive' : 'exclusive') !== approved.tax_mode || !Array.isArray(data.nodes)
+      || data.nodes.length !== approved.allowed_variants.length) conflict();
+    const variants = data.nodes.map(node => {
+      if (node?.__typename !== 'ProductVariant' || !approved.allowed_variants.includes(node.id) || node.taxable !== true
+        || node.requiresComponents !== false || node.inventoryItem?.requiresShipping !== true || node.product?.status !== 'ACTIVE'
+        || node.product.requiresSellingPlan !== false || !Array.isArray(node.product.sellingPlanGroups?.nodes)
+        || node.product.sellingPlanGroups.nodes.length !== 0 || !/^gid:\/\/shopify\/Product\/[1-9][0-9]*$/.test(node.product.id || '')) {
+        fail('shopper_catalog_unsupported', 'Only reviewed ACTIVE, taxable, physical, nonbundle, one-time variants are supported.', 409);
+      }
+      const priceMinor = decimalMinor(node.price).toString();
+      if (priceMinor === '0') fail('shopper_catalog_unsupported', 'Zero-price variants are not supported.', 409);
+      return { id: node.id, productId: node.product.id, title: text(node.product.title, 'Product title', 300), priceMinor };
+    }).sort((a, b) => a.id.localeCompare(b.id));
+    if (new Set(variants.map(item => item.id)).size !== variants.length) conflict();
+    const shipping = (await pool.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='shipping'", [approved.shipping_resource_id, context.row.id])).rows[0];
+    // Explicit review binds this exact resource/version; it need not claim a native deployment.
+    if (!shipping || shipping.version !== approved.shipping_version || !['draft', 'configured', 'active'].includes(shipping.status)) conflict();
+    const config = validateConfig('shipping', shipping.config, context.row.plan);
+    const zone = config.zones.find(item => item.country === input.shippingAddress.country);
+    if (!zone) fail('shopper_shipping_unsupported', 'No reviewed shipping zone supports this address.', 409);
+    const goodsMinor = input.items.reduce((sum, item) => sum + minor(variants.find(v => v.id === item.variantId).priceMinor) * BigInt(item.quantity), 0n);
+    minor(goodsMinor.toString());
+    const shippingMinor = zone.freeOverMinor !== '0' && goodsMinor >= minor(zone.freeOverMinor) ? 0n : minor(zone.rateMinor);
+    // Whop quotes this reviewed basket as one taxable variant. Never tax exempt shipping by guessing a split.
+    if (shippingMinor > 0n && !shop.taxShipping) fail('shopper_shipping_tax_unsupported', 'Tax-exempt shipping requires a separately reviewed implementation.', 409);
+    const priceMinor = minor((goodsMinor + shippingMinor).toString()).toString(); major(priceMinor);
+    return { catalog: { shop: { id: shop.id, domain: shop.myshopifyDomain, currency: 'USD', taxesIncluded: shop.taxesIncluded, taxShipping: shop.taxShipping }, variants, items: input.items },
+      config: { shipping: { id: shipping.id, version: shipping.version, status: shipping.status, config }, plan: context.row.plan },
+      goodsMinor: goodsMinor.toString(), shippingMinor: shippingMinor.toString(), priceMinor };
+  }
+  async function product(context, approved) {
+    pin();
+    const value = await provider.readProduct(approved.product_id, context.binding.accountId, context.native.deadline);
+    if (value?.id !== approved.product_id || value.accountId !== context.binding.accountId || value.taxCodeId !== approved.tax_code_id
+      || value.collectShippingAddress !== true) conflict();
+  }
+  async function current(context, snapshot, checkoutRow, { readCatalog = true } = {}) {
+    const fresh = await context.assertCurrent();
+    const active = fresh?.row ? { ...context, ...fresh, assertCurrent: context.assertCurrent } : context;
+    validContext(active);
+    if (!sameHash(mac('binding', permanent(active.binding)), checkoutRow.binding_hash)) conflict();
+    const approved = reviewSnapshot(await review.current(active.row), active);
+    if (!sameHash(mac('review', approved), checkoutRow.review_hash)) conflict();
+    if (readCatalog) {
+      const latest = await catalog(active, approved, snapshot.input);
+      if (!sameHash(mac('catalog', latest.catalog), checkoutRow.cart_hash) || !sameHash(mac('config', latest.config), checkoutRow.config_hash)
+        || latest.priceMinor !== snapshot.cart.priceMinor) conflict();
+      await product(active, approved);
+    }
+    const proofExpiry = reviewProof(await review.verify(active.row, snapshot.cart, active.binding), active, snapshot.cart);
+    const consentId = await consent(active.row);
+    if (Math.min(active.native.deadline, timestamp(active.binding.expiresAt), proofExpiry, timestamp(checkoutRow.expires_at)) <= Date.now()) expired();
+    // Final owner/account assertion comes after all catalog/product/review/consent awaits.
+    const final = await context.assertCurrent();
+    if (final?.binding && !sameHash(mac('binding', permanent(final.binding)), checkoutRow.binding_hash)) conflict();
+    if (Math.min(active.native.deadline, timestamp(active.binding.expiresAt), proofExpiry, timestamp(checkoutRow.expires_at)) <= Date.now()) expired();
+    return consentId;
+  }
+  function quoteNative(native) {
+    if (!['address', 'shipping_address'].includes(native?.located_by)) fail('shopper_location_unverified', 'Native tax must use the actual billing or shipping address.', 409);
+    const adapter = new WhopPaymentAdapter({ provider, env: { PUBLIC_APP_ORIGIN: origin } });
+    return adapter.normalizeQuote(native);
+  }
+  async function create(storeId, input) {
+    uuid(storeId); const clean = checkoutInput(input); await ready();
+    const requestHash = mac('create-request', { storeId, input: clean });
+    // Serialize same-store/request before quote. A retry never refreshes or requotes its cart.
+    return transaction(async client => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`mulch-shopper:${storeId}:${clean.requestId}`]);
+      const old = (await client.query('SELECT * FROM mulch_shopper_checkouts WHERE store_id=$1 AND request_id=$2', [storeId, clean.requestId])).rows[0];
+      if (old) {
+        if (!sameHash(old.request_hash, requestHash)) fail('shopper_request_conflict', 'A request ID cannot be reused for a changed cart or contact details.', 409);
+        open(old);
+        if (timestamp(old.capability_expires_at) <= Date.now()) fail('not_found', 'Buyer access expired.', 404);
+        return { id: old.id, token: capability(old.id), checkoutUrl: checkoutUrl(old.id), summary: old.summary, expiresAt: iso(old.expires_at) };
+      }
+      return authority.withStore(storeId, async context => {
+        validContext(context);
+        const approved = reviewSnapshot(await review.current(context.row), context);
+        const priced = await catalog(context, approved, clean); await product(context, approved);
+        const id = randomUUID(), now = Date.now(), expiresAt = new Date(now + 15 * 60000).toISOString();
+        const cart = { id, storeId, ownerId: context.row.owner_id, shopDomain: context.binding.shopDomain, shopId: context.binding.shopId,
+          accountId: context.binding.accountId, parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: priced.priceMinor,
+          overrideTaxType: approved.tax_mode, productId: approved.product_id, productVerified: true, taxVerified: true,
+          locationVerified: true, billingAddress: clean.billing.address, shippingAddress: clean.shippingAddress, expiresAt, reviewId: approved.id };
+        await consent(context.row); await context.assertCurrent();
+        if (!sameHash(mac('review', reviewSnapshot(await review.current(context.row), context)), mac('review', approved))) conflict();
+        await context.assertCurrent(); pin();
+        if (Math.min(context.native.deadline, timestamp(context.binding.expiresAt), timestamp(approved.expires_at), timestamp(expiresAt)) <= Date.now()) expired();
+        const native = await provider.quote({ account_id: cart.accountId, variant: { product_id: cart.productId, currency: 'usd', billing_type: 'one_time',
+          initial_price: major(cart.priceMinor), override_tax_type: cart.overrideTaxType, title: 'Mulch shopper order' },
+          address: cart.billingAddress, shipping_address: cart.shippingAddress, presentment_currency: 'usd' }, `mulch-shopper-${id}-quote-base`);
+        const quoted = quoteNative(native);
+        new FeeEngine({ repository, adapter: null, vault: null }).validateQuote(quoted, cart.accountId);
+        if (minor(quoted.grossMinor) !== minor(cart.priceMinor) + (cart.overrideTaxType === 'exclusive' ? minor(quoted.taxMinor) : 0n)) conflict();
+        Object.assign(cart, { grossMinor: quoted.grossMinor, taxMinor: quoted.taxMinor });
+        const snapshot = { input: clean, binding: permanent(context.binding), review: approved, catalog: priced.catalog, config: priced.config, cart };
+        const row = { id, store_id: storeId, owner_id: cart.ownerId, request_id: clean.requestId, request_hash: requestHash,
+          capability_hash: sha(capability(id)), capability_expires_at: new Date(now + 7 * 86400000).toISOString(), provider: 'whop', environment: 'production',
+          parent_account_id: MERCHANT_WHOP_PARENT, account_id: cart.accountId, product_id: cart.productId, api_date: API_VERSION_DATE, payload_version: 1,
+          shop_id: cart.shopId, review_id: approved.id, review_hash: mac('review', approved), binding_hash: mac('binding', snapshot.binding),
+          cart_hash: mac('catalog', priced.catalog), config_hash: mac('config', priced.config), price_minor: cart.priceMinor,
+          gross_minor: cart.grossMinor, tax_minor: cart.taxMinor, tax_mode: cart.overrideTaxType,
+          summary: { storeName: context.row.name, currency: 'usd', goodsMinor: priced.goodsMinor, shippingMinor: priced.shippingMinor,
+            priceMinor: cart.priceMinor, grossMinor: cart.grossMinor, taxMinor: cart.taxMinor, taxMode: cart.overrideTaxType, addedBuyerFeeMinor: '0',
+            items: clean.items.map(item => ({ ...item, title: priced.catalog.variants.find(v => v.id === item.variantId).title,
+              unitPriceMinor: priced.catalog.variants.find(v => v.id === item.variantId).priceMinor })), inventoryReserved: false },
+          snapshot_ciphertext: vault.seal(snapshot, `mulch-shopper-snapshot:${id}`), expires_at: expiresAt, created_at: new Date(now).toISOString() };
+        await current(context, snapshot, row);
+        const keys = Object.keys(row);
+        await client.query(`INSERT INTO mulch_shopper_checkouts(${keys.join(',')}) VALUES(${keys.map((_, index) => `$${index + 1}`).join(',')})`,
+          keys.map(key => key === 'summary' ? JSON.stringify(row[key]) : row[key]));
+        return { id, token: capability(id), checkoutUrl: checkoutUrl(id), summary: row.summary, expiresAt };
+      });
+    });
+  }
+  async function attempt(row) {
+    const found = await pool.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1 AND command_key=$2', [row.store_id, `mulch-checkout-${row.id}`]);
+    if (found.rows.length > 1) conflict();
+    const value = found.rows[0];
+    if (value && (value.store_id !== row.store_id || value.order_reference !== `mulch-checkout:${row.id}`
+      || !row.command_hash || value.request_hash !== row.command_hash)) conflict();
+    return value ?? null;
+  }
+  async function ledgerIdentity(row) {
+    const store = await repository.getStore(row.store_id);
+    if (store.id !== row.store_id || store.merchant_id !== row.owner_id || store.account_id !== row.account_id || store.product_id !== row.product_id) conflict();
+    return store;
+  }
+  async function recordAction(row, native) {
+    const saved = await attempt(row);
+    if (!saved?.payment_id || native.id !== saved.payment_id || native.account_id !== row.account_id || native.quote_id !== saved.quote_id
+      || native.metadata?.mulch_attempt_id !== saved.id || native.metadata?.mulch_store_id !== row.store_id) return;
+    if (typeof native.client_secret !== 'string' || native.client_secret.length < 1 || native.client_secret.length > 4096
+      || /[\p{Cc}\p{Cf}]/u.test(native.client_secret)) return;
+    const action = { paymentId: native.id, clientSecret: native.client_secret };
+    await pool.query('UPDATE mulch_shopper_checkouts SET action_ciphertext=$2,updated_at=clock_timestamp() WHERE id=$1',
+      [row.id, vault.seal(action, `mulch-shopper-action:${row.id}`)]);
+  }
+  function engine(row, snapshot, guard) {
+    const guarded = {
+      quote: async (body, key) => { if (!guard) blocked(); await guard('quote-before'); pin(); const native = await provider.quote(body, key); quoteNative(native); await guard('quote-after'); return native; },
+      createPayment: async (body, key) => { if (!guard) blocked(); await guard('payment-post'); pin(); return provider.createPayment(body, key); },
+      payment: async id => {
+        const saved = await attempt(row); await ledgerIdentity(row);
+        if (!saved?.payment_id || id !== saved.payment_id) conflict();
+        pin();
+        const native = await provider.payment(id);
+        // Normalize first; only the original verified payment may supply an action secret.
+        new WhopPaymentAdapter({ provider }).normalizePayment(native);
+        await recordAction(row, native); return native;
+      },
+      applicationFee: async id => { const saved = await attempt(row); if (id !== saved?.payment_id) conflict(); await ledgerIdentity(row); pin(); return provider.applicationFee(id); }
+    };
+    const adapter = new WhopPaymentAdapter({ provider: guarded, env: { PUBLIC_APP_ORIGIN: origin } });
+    const original = adapter.paymentPayload.bind(adapter);
+    // Shopper-only override. Existing merchant adapter and ciphertext remain untouched.
+    adapter.paymentPayload = (preparation, quote, calculation) => ({ ...original(preparation, quote, calculation), return_url: checkoutUrl(row.id) });
+    return new FeeEngine({ repository, adapter, vault });
+  }
+  async function register(context, snapshot, row, consentId) {
+    await repository.transaction(async client => {
+      const latest = await models.storeRow(row.owner_id, row.store_id, client, true);
+      if (latest.consent !== true || latest.shop_domain !== snapshot.binding.shopDomain) conflict();
+      await client.query(`INSERT INTO mulch_fee_stores(id,merchant_id,shop_domain,login_email,country,account_id,product_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING`,
+      [row.store_id, row.owner_id, snapshot.binding.shopDomain, snapshot.binding.email, snapshot.binding.registeredCountry, row.account_id, row.product_id]);
+      const bound = (await client.query('SELECT * FROM mulch_fee_stores WHERE id=$1 FOR UPDATE', [row.store_id])).rows[0];
+      if (!bound || bound.merchant_id !== row.owner_id || bound.shop_domain !== snapshot.binding.shopDomain || bound.login_email !== snapshot.binding.email
+        || bound.country !== snapshot.binding.registeredCountry || (bound.account_id && bound.account_id !== row.account_id)
+        || (bound.product_id && bound.product_id !== row.product_id) || bound.fee_review_required) conflict();
+      if (!bound.pending_attempt_id) {
+        const consentRow = await client.query('SELECT id FROM mulch_app_consents WHERE id=$1 AND store_id=$2 AND user_id=$3 AND policy_version=$4 FOR SHARE',
+          [consentId, row.store_id, row.owner_id, POLICY_VERSION]);
+        if (consentRow.rows.length !== 1 || Math.min(context.native.deadline, timestamp(context.binding.expiresAt), timestamp(row.expires_at)) <= Date.now()) conflict();
+        await client.query(`UPDATE mulch_fee_stores SET account_id=$2,product_id=$3,access_verified=true,shopify_verified=true,
+          store_review_approved=true,provider_verified=true,consent_reference=$4,consent_policy_version=$5,updated_at=clock_timestamp() WHERE id=$1`,
+        [row.store_id, row.account_id, row.product_id, String(consentId), POLICY_VERSION]);
+      } else if (bound.account_id !== row.account_id || bound.product_id !== row.product_id) conflict();
+      // Lifetime, earned rate, review flags and unresolved serialization slot are never reset.
+    });
+  }
+  async function publicState(row, known) {
+    const latest = (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [row.id])).rows[0];
+    if (!latest) conflict();
+    const saved = known ?? await attempt(latest);
+    let status = saved?.status ?? (timestamp(row.expires_at) <= Date.now() ? 'expired' : 'ready');
+    // Only common ledger verified capture + exact collected application fee is success.
+    if (status === 'succeeded' && (!saved.counted_at || saved.gross_minor !== String(row.gross_minor) || saved.tax_minor !== String(row.tax_minor)
+      || saved.actual_fee_minor !== saved.fee_minor)) status = 'review';
+    let action;
+    if (['pending', 'submitting', 'unknown'].includes(status) && latest.action_ciphertext) {
+      const privateAction = vault.open(latest.action_ciphertext, `mulch-shopper-action:${row.id}`);
+      if (privateAction.paymentId === saved?.payment_id) action = { clientSecret: privateAction.clientSecret };
+    }
+    return { id: row.id, summary: row.summary, status, expiresAt: iso(row.expires_at), ...(action ? { action } : {}) };
+  }
+  async function get(id, token) {
+    const row = await authorize(id, token), snapshot = open(row), saved = await attempt(row);
+    if (saved?.payment_id) {
+      await ledgerIdentity(row);
+      await engine(row, snapshot).reconcile(saved.id); // GET native original payment/fees only; no owner/cart/lease or POST.
+    }
+    return publicState(row);
+  }
+  async function pay(id, token, input) {
+    object(input, ['confirmationToken'], ['confirmationToken']);
+    if (typeof input.confirmationToken !== 'string' || !/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken)) fail('invalid_input', 'A one-time card confirmation token is required.');
+    let row = await authorize(id, token); const snapshot = open(row); let saved = await attempt(row);
+    let intent;
+    if (row.engine_input_ciphertext) {
+      intent = vault.open(row.engine_input_ciphertext, `mulch-shopper-command:${id}`);
+      if (intent.credential !== input.confirmationToken || !sameHash(mac('engine-command', intent), row.command_hash)) conflict();
+    }
+    if (saved?.payment_id) { await engine(row, snapshot).reconcile(saved.id); return publicState(row); }
+    if (saved && !['quoting', 'prepared', 'unknown', 'submitting'].includes(saved.status)) return publicState(row);
+    if (timestamp(row.expires_at) <= Date.now()) expired();
+    return authority.withStore(row.store_id, async context => {
+      validContext(context);
+      const consentId = await current(context, snapshot, row);
+      await register(context, snapshot, row, consentId);
+      if (!intent) {
+        intent = { credential: input.confirmationToken, orderReference: `mulch-checkout:${id}`, priceMinor: snapshot.cart.priceMinor,
+          expectedGrossMinor: snapshot.cart.grossMinor, expectedTaxMinor: snapshot.cart.taxMinor, taxTreatment: snapshot.cart.overrideTaxType,
+          billingAddress: snapshot.cart.billingAddress, shippingAddress: snapshot.cart.shippingAddress };
+        row = await transaction(async client => {
+          const locked = (await client.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1 FOR UPDATE', [id])).rows[0];
+          const hash = mac('engine-command', intent);
+          if (locked.engine_input_ciphertext) {
+            if (!sameHash(locked.command_hash, hash)) conflict();
+            return locked;
+          }
+          const encrypted = vault.seal(intent, `mulch-shopper-command:${id}`);
+          await client.query('UPDATE mulch_shopper_checkouts SET engine_input_ciphertext=$2,command_hash=$3,updated_at=clock_timestamp() WHERE id=$1', [id, encrypted, hash]);
+          return { ...locked, engine_input_ciphertext: encrypted, command_hash: hash };
+        });
+      }
+      saved = await attempt(row);
+      // A consumed token is not read again for a saved attempt; replay uses its exact encrypted command/key.
+      if (!saved) { pin(); await provider.verifyToken(intent.credential, row.account_id, snapshot.cart.billingAddress, context.native.deadline); }
+      // Re-read the catalog/product at entry and immediately before POST. Every
+      // quote still brackets current owner/account/review/consent/expiry checks.
+      // This uses at most 16 scoped native reads, matching checkout authority's
+      // bounded query budget rather than disabling its ownership guards.
+      const guard = stage => current(context, snapshot, row, { readCatalog: stage === 'payment-post' });
+      await guard();
+      await engine(row, snapshot, guard).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
+      return publicState(row);
+    });
+  }
+  async function chargeForMerchant(session, storeRow, input) {
+    object(input, ['checkoutId', 'confirmationToken'], ['checkoutId', 'confirmationToken']);
+    uuid(input.checkoutId);
+    if (session?.user?.id !== storeRow.owner_id) conflict();
+    await ready();
+    const row = (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1 AND store_id=$2', [input.checkoutId, storeRow.id])).rows[0];
+    if (!row || row.store_id !== storeRow.id || row.owner_id !== storeRow.owner_id) conflict();
+    // Internal authorization does not expose or manufacture a buyer session. All
+    // charge/retry guards and the HMAC command are the SAME path as buyer pay.
+    await pay(row.id, capability(row.id), { confirmationToken: input.confirmationToken });
+    const saved = await attempt(row.engine_input_ciphertext ? row : (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [row.id])).rows[0]);
+    if (!saved) conflict();
+    return publicAttempt(saved); // No buyer capability, address or 3DS secret to merchants.
+  }
+  const checkoutAdapter = Object.freeze({ async resolve(session, storeRow, id) {
+    uuid(id); await ready();
+    if (session?.user?.id !== storeRow.owner_id) conflict();
+    const row = (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1 AND store_id=$2', [id, storeRow.id])).rows[0];
+    if (!row || row.owner_id !== storeRow.owner_id) conflict();
+    const { reviewId: _reviewId, ...cart } = open(row).cart;
+    return cart;
+  } });
+  async function storeInfo(storeId) {
+    uuid(storeId);
+    const row = (await pool.query('SELECT name FROM mulch_app_stores WHERE id=$1', [storeId])).rows[0];
+    if (!row) fail('not_found', 'Store not found.', 404);
+    const installed = await schemaReady(pool);
+    let available = false;
+    if (configured && installed) { try { pin(); available = true; } catch { /* Honest blocked status; never activate a provider. */ } }
+    // Public status never reveals account, owner, email or claims untested activation.
+    return { storeName: row.name, sourceImplemented: true, paymentsEnabled: available, schemaReady: installed,
+      message: available ? 'Checkout is configured; each cart still requires current store, catalog, tax and shipping verification.'
+        : 'Shopper payments are blocked until explicit production configuration, review and schema installation are complete.' };
+  }
+  async function rateLimit(bucket, limit = 30, seconds = 60) {
+    await ready(); text(bucket, 'Rate bucket', 1000); integer(limit, 'Rate limit', 1, 10000); integer(seconds, 'Rate window', 1, 86400);
+    const window = Math.floor(Date.now() / (seconds * 1000));
+    const found = (await pool.query(`INSERT INTO mulch_shopper_rate_limits(key_hash,window_start,hits,expires_at) VALUES($1,$2,1,$3)
+      ON CONFLICT(key_hash,window_start) DO UPDATE SET hits=mulch_shopper_rate_limits.hits+1 RETURNING hits`,
+    [mac('rate-limit', bucket), window, new Date((window + 2) * seconds * 1000).toISOString()])).rows[0];
+    if (!found || found.hits > limit) fail('rate_limited', 'Too many checkout requests. Try again later.', 429);
+  }
+  return Object.freeze({ configured, storeInfo, create, authorize, get, pay, chargeForMerchant, checkoutAdapter, rateLimit, schemaReady: () => schemaReady(pool) });
+}
+export default createShopperCheckout;

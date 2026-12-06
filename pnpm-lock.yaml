@@ -14,6 +14,9 @@ importers:
 
   client:
     dependencies:
+      '@whop/elements':
+        specifier: 1.10.0
+        version: 1.10.0
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -497,6 +500,9 @@ packages:
         optional: true
       oxc-transform-react:
         optional: true
+
+  '@whop/elements@1.10.0':
+    resolution: {integrity: sha512-lHDGD4z9WYWHh8TgKi8H4yEtqr9a2GI8OWvmzFIoDWCldSYpf51+AkQXmetnhH8iaYCZ+0qgdU9+ynf+1Ss+dA==}
 
   '@whop/sdk@2.8.1':
     resolution: {integrity: sha512-az2fpewNFGk6LCaUVC5JWSWgrayxZzJpjvNgHrVXJbd/nSLnpm3SHQHRyVwwmow0E77D7ilOCDL8G7bX66lCHQ==}
@@ -1007,6 +1013,8 @@ snapshots:
     dependencies:
       '@rolldown/pluginutils': 1.1.1
       vite: 8.3.8(esbuild@0.28.2)(tsx@4.23.15)
+
+  '@whop/elements@1.10.0': {}
 
   '@whop/sdk@2.8.1':
     dependencies:

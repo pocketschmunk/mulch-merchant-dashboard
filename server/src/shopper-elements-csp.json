@@ -1,0 +1,14 @@
+{
+  "frame-src": [
+    "https://cdn.whop.com"
+  ],
+  "script-src": [
+    "https://cdn.whop.com",
+    "https://t.whop.tw"
+  ],
+  "connect-src": [
+    "https://api.whop.com",
+    "https://t.whop.tw"
+  ],
+  "img-src": []
+}

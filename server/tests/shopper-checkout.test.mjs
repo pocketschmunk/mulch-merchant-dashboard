@@ -1,0 +1,324 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import pg from 'pg';
+import { createShopperCheckout, schemaReady, SHOPPER_CART_QUERY } from '../src/shopper-checkout.js';
+import { WhopProvider } from '../../fee-service/src/whop.js';
+import { FeeError, POLICY_VERSION } from '../../fee-service/src/policy.js';
+import { FakeProvider, money } from '../../fee-service/tests/fixtures.mjs';
+
+const parent = 'biz_9mMz04b8KEJcd7';
+const live = { APP_ORIGIN: 'https://shopper.example.test', MULCH_SHOPPER_CHECKOUT_ENABLED: 'yes', MULCH_TRANSACTION_FEES_ENABLED: 'yes',
+  WHOP_ENVIRONMENT: 'production', WHOP_PLATFORM_ACCOUNT_ID: parent, WHOP_API_KEY: 'SYNTHETIC_PAYMENT_ONLY',
+  MULCH_MERCHANT_WHOP_API_KEY: 'SYNTHETIC_ONBOARDING_ONLY', MULCH_BILLING_API_KEY: 'SYNTHETIC_BILLING_ONLY', PAYLOAD_ENCRYPTION_KEY: '3'.repeat(64),
+  LIVE_PAYMENT_ACTIVATION_APPROVED: 'true', TAX_INCLUSIVE_SANDBOX_VERIFIED: 'true', ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: 'true', BUYER_FEES_DISABLED_VERIFIED: 'true' };
+
+// Disposable test-only ledger: the production module instantiates the real FeeEngine.
+class MemoryLedger {
+  constructor(store) { this.store = store; this.attempts = new Map(); }
+  async transaction(work) { return work(this.client); }
+  async getStore() { return this.store; }
+  async start(storeId, key, hash, orderReference) {
+    const old = [...this.attempts.values()].find(a => a.store_id === storeId && a.command_key === key);
+    if (old) { if (old.request_hash !== hash) throw new FeeError('idempotency_conflict', 'Changed command.', 409); return { store: this.store, attempt: old, created: false }; }
+    if (this.store.pending_attempt_id) throw new FeeError('store_busy', 'Unresolved command.', 409);
+    assert.equal(this.store.consent_policy_version, POLICY_VERSION);
+    for (const key of ['access_verified', 'shopify_verified', 'store_review_approved', 'provider_verified']) assert.equal(this.store[key], true);
+    const a = { id: randomUUID(), store_id: storeId, command_key: key, request_hash: hash, order_reference: orderReference, status: 'quoting' };
+    this.attempts.set(a.id, a); this.store.pending_attempt_id = a.id; return { store: this.store, attempt: a, created: true };
+  }
+  async getAttempt(id) { return this.attempts.get(id); }
+  async prepare(id, quote, tax, c, cipher, expiry) { Object.assign(this.attempts.get(id), { quote_id: quote, tax_minor: tax, gross_minor: c.grossMinor,
+    fee_minor: c.feeMinor, basis_points: c.basisPoints, payload_ciphertext: cipher, quote_expires_at: expiry, status: 'prepared' }); }
+  async claim(id) { const a = this.attempts.get(id); if (!['prepared', 'unknown'].includes(a.status) || a.payment_id) return null;
+    const replayed = !!a.first_submit_at; a.status = 'submitting'; a.first_submit_at ??= new Date().toISOString(); return { ...a, replayed }; }
+  async submitted(id, paymentId) { const a = this.attempts.get(id); if (a.payment_id && a.payment_id !== paymentId) throw new Error('Double binding'); Object.assign(a, { payment_id: paymentId, status: 'pending', payload_ciphertext: null }); }
+  async unknown(id) { this.attempts.get(id).status = 'unknown'; }
+  async fail(id, issue) { const a = this.attempts.get(id); Object.assign(a, { status: 'failed', issue, payload_ciphertext: null }); this.store.pending_attempt_id = null; return a; }
+  async capture(id) { const a = this.attempts.get(id); if (!a.counted_at) { a.counted_at = new Date().toISOString();
+    this.store.lifetime_minor = (BigInt(this.store.lifetime_minor) + BigInt(a.gross_minor)).toString(); this.store.earned_basis_points = Math.min(this.store.earned_basis_points, a.basis_points); } return a; }
+  async recordActualFee(id, fee) { this.attempts.get(id).actual_fee_minor = fee; }
+  async settle(id, fee) { const a = this.attempts.get(id); Object.assign(a, { status: 'succeeded', actual_fee_minor: fee }); this.store.pending_attempt_id = null; return a; }
+  async review(id, issue) { const a = this.attempts.get(id); Object.assign(a, { status: 'review', issue }); this.store.fee_review_required = true; return a; }
+  async expirePayload(id) { return this.attempts.get(id); }
+}
+class NativeFixture extends WhopProvider {
+  constructor(env) { super(env); this.native = new FakeProvider(); this.tokenReads = 0; this.productReads = 0; this.paymentReads = [];
+    this.productId = 'prod_Fixture'; this.accountId = 'biz_Fixture'; this.taxCodeId = 'ptc_Fixture'; this.inclusive = false; }
+  async readProduct() { this.productReads++; return { id: this.productId, accountId: this.accountId, taxCodeId: this.taxCodeId, collectShippingAddress: true }; }
+  async verifyToken(token, accountId, location) { this.tokenReads++; assert.equal(token, 'ctok_Fixture'); assert.equal(accountId, this.accountId);
+    assert.equal(location.postal_code, '94105'); if (this.invalidToken) throw new FeeError('shopper_token_invalid', 'Not a pending card token.', 409); return { id: token }; }
+  async quote(body, key) { const q = await this.native.quote(body, key);
+    if (this.inclusive) { q.total = money(BigInt(Math.round(body.variant.initial_price * 100))); q.tax_amount = money(800); Object.assign(this.native.quotes.get(q.id), q); }
+    if (this.location) q.located_by = this.location;
+    if (this.afterQuote) await this.afterQuote(body, key);
+    return q; }
+  async createPayment(body, key) { const value = await this.native.createPayment(body, key); value.client_secret = 'SECRET_FIXTURE_3DS'; return value; }
+  async payment(id) { this.paymentReads.push({ id, accountId: this.native.payments.get(id)?.account_id }); const value = await this.native.payment(id); return { ...value, client_secret: 'SECRET_FIXTURE_3DS' }; }
+  async applicationFee(id) { return this.native.applicationFee(id); }
+}
+function fixture(extraEnv = {}) {
+  const env = { ...live, ...extraEnv }, row = { id: randomUUID(), owner_id: randomUUID(), name: 'Fixture Store', shop_domain: 'fixture.myshopify.com', country: 'US', plan: 'standard', consent: true };
+  const binding = { storeId: row.id, ownerId: row.owner_id, shopDomain: row.shop_domain, shopId: 'gid://shopify/Shop/123', accountId: 'biz_Fixture',
+    parentAccountId: parent, email: 'merchant@example.test', registeredCountry: 'US', expiresAt: Date.now() + 600000 };
+  const reviewed = { id: randomUUID(), store_id: row.id, owner_id: row.owner_id, shop_domain: row.shop_domain, shop_id: binding.shopId,
+    account_id: binding.accountId, product_id: 'prod_Fixture', tax_code_id: 'ptc_Fixture', tax_mode: 'exclusive', allowed_variants: ['gid://shopify/ProductVariant/1'],
+    shipping_resource_id: randomUUID(), shipping_version: 1, expires_at: new Date(Date.now() + 600000).toISOString(), approved_by: randomUUID(), enabled: true };
+  const shipping = { id: reviewed.shipping_resource_id, store_id: row.id, kind: 'shipping', version: 1, status: 'configured',
+    config: { currency: 'usd', zones: [{ country: 'US', rateMinor: '500', freeOverMinor: '20000' }] } };
+  const node = { __typename: 'ProductVariant', id: reviewed.allowed_variants[0], price: '100.00', taxable: true, requiresComponents: false,
+    inventoryItem: { requiresShipping: true }, product: { id: 'gid://shopify/Product/1', title: 'Physical fixture', status: 'ACTIVE', requiresSellingPlan: false, sellingPlanGroups: { nodes: [] } } };
+  const shop = { id: binding.shopId, myshopifyDomain: row.shop_domain, currencyCode: 'USD', taxesIncluded: false, taxShipping: true };
+  const ledger = new MemoryLedger({ id: row.id, merchant_id: row.owner_id, shop_domain: row.shop_domain, login_email: binding.email, country: 'US',
+    account_id: binding.accountId, product_id: reviewed.product_id, lifetime_minor: '4995000', earned_basis_points: 280, pending_attempt_id: null, fee_review_required: false });
+  const state = { checkouts: new Map(), sql: [], nativeReads: 0, authority: 0, asserts: 0, schema: true, consentId: randomUUID() };
+  const clone = value => structuredClone(value);
+  const pool = { async query(sql, values = []) {
+    state.sql.push({ sql, values: clone(values) });
+    if (sql.includes('to_regclass')) return { rows: [{ migrations: 'migrations', reviews: state.schema && 'reviews', checkouts: state.schema && 'checkouts', limits: state.schema && 'limits', stores: 'stores', attempts: 'attempts' }] };
+    if (sql.startsWith('SELECT version')) return { rows: state.schema ? [{ version: 6 }] : [] };
+    if (sql.startsWith('SELECT name FROM mulch_app_stores')) return { rows: [{ name: row.name }] };
+    if (sql.startsWith('SELECT * FROM mulch_shopper_checkouts')) {
+      const found = values.length > 1 && sql.includes('request_id') ? [...state.checkouts.values()].find(c => c.store_id === values[0] && c.request_id === values[1]) : state.checkouts.get(values[0]);
+      return { rows: found ? [clone(found)] : [] };
+    }
+    if (sql.startsWith('INSERT INTO mulch_shopper_checkouts')) {
+      const keys = sql.match(/checkouts\(([^)]+)\)/)[1].split(','); const saved = Object.fromEntries(keys.map((key, i) => [key, key === 'summary' ? JSON.parse(values[i]) : values[i]])); state.checkouts.set(saved.id, saved); return { rows: [] };
+    }
+    if (sql.startsWith('UPDATE mulch_shopper_checkouts')) {
+      const saved = state.checkouts.get(values[0]);
+      if (sql.includes('engine_input_ciphertext')) Object.assign(saved, { engine_input_ciphertext: values[1], command_hash: values[2] });
+      else saved.action_ciphertext = values[1]; return { rows: [] };
+    }
+    if (sql.startsWith('SELECT * FROM mulch_fee_attempts')) return { rows: [...ledger.attempts.values()].filter(a => a.store_id === values[0] && a.command_key === values[1]).map(clone) };
+    if (sql.startsWith('SELECT * FROM mulch_app_resources')) return { rows: [clone(shipping)] };
+    if (sql.startsWith('SELECT id FROM mulch_app_consents')) return { rows: row.consent ? [{ id: state.consentId }] : [] };
+    if (sql.startsWith('SELECT * FROM mulch_fee_stores')) return { rows: [ledger.store] };
+    if (sql.startsWith('UPDATE mulch_fee_stores')) Object.assign(ledger.store, { account_id: values[1], product_id: values[2], access_verified: true, shopify_verified: true,
+      store_review_approved: true, provider_verified: true, consent_reference: values[3], consent_policy_version: values[4] });
+    return { rows: [] };
+  }, async connect() { return { query: pool.query, release() {} }; } };
+  ledger.client = pool;
+  const models = { fees: { repository: ledger }, async storeRow() { return clone(row); } };
+  const native = { shop: row.shop_domain, shopId: binding.shopId, deadline: Date.now() + 600000, async read(query) {
+    state.nativeReads++; assert.equal(query, SHOPPER_CART_QUERY); return { shop: clone(shop), nodes: [clone(node)] }; } };
+  const authority = { async withStore(storeId, work) { state.authority++; assert.equal(storeId, row.id); if (state.noAuthority) throw new Error('Owner lease unavailable');
+    const context = { row: clone(row), user: { id: row.owner_id }, binding: clone(binding), native, async assertCurrent() {
+      state.asserts++; if (state.assertFailure) throw new FeeError('binding_changed', 'Authority changed.', 409);
+      return { row: clone(row), user: { id: row.owner_id }, binding: clone(binding), native };
+    } }; return work(context); } };
+  const review = { async current() { return clone(reviewed); }, async verify(r, c, b) { if (!reviewed.enabled || reviewed.account_id !== b.accountId) throw new FeeError('review_required', 'Review revoked.', 409);
+    return { approved: true, storeId: r.id, ownerId: r.owner_id, shopId: b.shopId, accountId: b.accountId, productId: c.productId, reference: `shopper-review:${reviewed.id}`, expiresAt: reviewed.expires_at }; } };
+  const provider = new NativeFixture(env), deps = { pool, models, authority, review, provider, env };
+  const checkout = createShopperCheckout(deps);
+  const input = { requestId: randomUUID(), items: [{ variantId: node.id, quantity: 1 }], billing: { email: 'BUYER_PRIVATE@example.test', name: 'Buyer Private Name',
+    address: { country: 'US', state: 'CA', postal_code: '94105', city: 'San Francisco', line1: '99 Private Buyer Street' } },
+    shippingAddress: { country: 'US', state: 'CA', postal_code: '94105', city: 'San Francisco', line1: '99 Private Buyer Street' } };
+  return { ...deps, deps, checkout, input, row, binding, reviewed, shipping, node, shop, ledger, state };
+}
+const paid = f => f.checkout.create(f.row.id, f.input).then(created => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }));
+
+test('create -> capability -> actual shared engine -> verified gross and native collected fee, no merchant session or buyer surcharge', async () => {
+  const f = fixture(), created = await f.checkout.create(f.row.id, f.input);
+  assert.equal(created.summary.priceMinor, '10500'); assert.equal(created.summary.grossMinor, '11340'); assert.equal(created.summary.taxMinor, '840');
+  assert.equal(created.summary.addedBuyerFeeMinor, '0'); assert.equal(created.summary.inventoryReserved, false);
+  assert.equal(created.checkoutUrl, `${live.APP_ORIGIN}/checkout/shopper/${created.id}#token=${created.token}`);
+  const initialReads = f.state.nativeReads + f.state.asserts;
+  const result = await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' });
+  // Real authority assertCurrent adds one scoped native identity read per assertion.
+  assert.equal(f.state.nativeReads + f.state.asserts - initialReads, 16);
+  assert.equal(result.status, 'succeeded'); const a = [...f.ledger.attempts.values()][0];
+  assert.equal(a.gross_minor, '11340'); assert.equal(a.tax_minor, '840'); assert.equal(a.fee_minor, '170'); assert.equal(a.actual_fee_minor, '170');
+  assert.equal(a.basis_points, 150); assert.equal(f.ledger.store.lifetime_minor, '5006340'); assert.equal(f.ledger.store.earned_basis_points, 150);
+  assert.equal(f.provider.native.chargeCount, 1); assert.equal(f.provider.tokenReads, 1);
+  const commands = f.provider.native.quoteCalls.slice(1);
+  assert.equal(commands[0].key, `${a.id}-quote-base`); assert.equal(commands[1].key, `${a.id}-quote-fee`);
+  assert.equal(f.provider.native.paymentCalls[0].key, `mulch-payment-${a.id}`);
+  assert.equal(f.provider.native.paymentCalls[0].body.return_url, created.checkoutUrl);
+  assert.equal(a.command_key, `mulch-checkout-${created.id}`); assert.equal(a.order_reference, `mulch-checkout:${created.id}`);
+  assert.equal(f.provider.native.accountCalls.length, 0); assert.ok(f.state.authority >= 2);
+  const persisted = JSON.stringify([...f.state.checkouts.values()]) + JSON.stringify([...f.ledger.attempts.values()]);
+  for (const secret of ['BUYER_PRIVATE', 'buyer_private', 'Buyer Private Name', '99 Private Buyer Street', 'ctok_Fixture', 'SECRET_FIXTURE_3DS', created.token]) assert.equal(persisted.includes(secret), false, secret);
+  assert.equal(JSON.stringify(result).includes('biz_'), false);
+  assert.ok(f.state.sql.filter(q => q.sql.startsWith('UPDATE mulch_fee_stores')).every(q => !/(lifetime_minor|earned_basis_points|pending_attempt_id|fee_review_required)=/.test(q.sql)));
+});
+
+test('idempotent create uses original encrypted cart and performs no requote or owner/native refresh; changed body conflicts', async () => {
+  const f = fixture(), one = await f.checkout.create(f.row.id, f.input); const before = f.provider.native.quoteCalls.length, reads = f.state.nativeReads;
+  f.node.price = '999.00'; f.state.noAuthority = true;
+  const two = await f.checkout.create(f.row.id, f.input); assert.deepEqual(two, one); assert.equal(f.provider.native.quoteCalls.length, before); assert.equal(f.state.nativeReads, reads);
+  await assert.rejects(() => f.checkout.create(f.row.id, { ...f.input, billing: { ...f.input.billing, name: 'Changed Buyer' } }), e => e.code === 'shopper_request_conflict');
+});
+
+test('strict shopper input rejects browser money, fee/readiness/account/product fields, duplicate variants and all discounts before native I/O', async () => {
+  const f = fixture(); for (const key of ['priceMinor', 'grossMinor', 'taxMinor', 'accountId', 'productId', 'feeMinor', 'readyForPayments', 'basisPoints'])
+    await assert.rejects(() => f.checkout.create(f.row.id, { ...f.input, [key]: 100 }), e => e.code === 'unknown_field');
+  await assert.rejects(() => f.checkout.create(f.row.id, { ...f.input, discountCode: 'FAKE' }), e => e.code === 'shopper_discount_unsupported');
+  await assert.rejects(() => f.checkout.create(f.row.id, { ...f.input, items: [f.input.items[0], f.input.items[0]] }));
+  assert.equal(f.state.authority, 0); assert.equal(f.provider.native.quoteCalls.length, 0);
+});
+
+test('initial scope rejects untaxable, virtual, bundle, subscription, inactive, unreviewed and non-USD carts', async () => {
+  for (const mutation of [f => { f.node.taxable = false; }, f => { f.node.inventoryItem.requiresShipping = false; }, f => { f.node.requiresComponents = true; },
+    f => { f.node.product.requiresSellingPlan = true; }, f => { f.node.product.sellingPlanGroups.nodes = [{ id: 'gid://shopify/SellingPlanGroup/1' }]; },
+    f => { f.node.product.status = 'DRAFT'; }, f => { f.input.items[0].variantId = 'gid://shopify/ProductVariant/2'; }, f => { f.shop.currencyCode = 'EUR'; },
+    f => { delete f.input.shippingAddress; }, f => { f.shipping.version = 2; }, f => { f.shop.taxShipping = false; }]) {
+    const f = fixture(); mutation(f); await assert.rejects(() => f.checkout.create(f.row.id, f.input)); assert.equal(f.provider.native.chargeCount, 0); assert.equal(f.provider.native.quoteCalls.length, 0);
+  }
+});
+
+test('native inclusive tax is preserved exactly and free shipping uses exact cents', async () => {
+  const f = fixture(); f.shop.taxesIncluded = true; f.reviewed.tax_mode = 'inclusive'; f.provider.inclusive = true;
+  const created = await f.checkout.create(f.row.id, f.input); assert.equal(created.summary.grossMinor, '10500'); assert.equal(created.summary.taxMinor, '800');
+  const result = await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }); assert.equal(result.status, 'succeeded');
+  assert.equal([...f.ledger.attempts.values()][0].gross_minor, '10500'); assert.equal([...f.ledger.attempts.values()][0].fee_minor, '158');
+  const free = fixture(); free.input.items[0].quantity = 2; const basket = await free.checkout.create(free.row.id, free.input); assert.equal(basket.summary.shippingMinor, '0'); assert.equal(basket.summary.goodsMinor, '20000');
+});
+
+test('missing configuration/gates/schema fail closed and normal construction needs no Vault or missing tables', async () => {
+  for (const change of [{ MULCH_SHOPPER_CHECKOUT_ENABLED: 'no' }, { MULCH_TRANSACTION_FEES_ENABLED: 'no' }, { WHOP_API_KEY: '' },
+    { PAYLOAD_ENCRYPTION_KEY: '0'.repeat(64) }, { PAYLOAD_ENCRYPTION_KEY: 'broken' }, { WHOP_API_KEY: live.MULCH_BILLING_API_KEY },
+    { WHOP_API_KEY: live.MULCH_MERCHANT_WHOP_API_KEY }, ...['LIVE_PAYMENT_ACTIVATION_APPROVED', 'TAX_INCLUSIVE_SANDBOX_VERIFIED', 'ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE', 'BUYER_FEES_DISABLED_VERIFIED'].map(key => ({ [key]: 'false' }))]) {
+    const f = fixture(change); assert.equal(f.state.sql.length, 0); await assert.rejects(() => f.checkout.create(f.row.id, f.input), e => e.code === 'shopper_checkout_unavailable');
+    assert.equal(f.state.nativeReads, 0); assert.equal(f.provider.native.quoteCalls.length, 0);
+  }
+  const f = fixture(); f.state.schema = false; assert.equal(await schemaReady(f.pool), false);
+  await assert.rejects(() => f.checkout.create(f.row.id, f.input), e => e.code === 'shopper_checkout_unavailable'); assert.equal(f.state.authority, 0);
+  const info = await f.checkout.storeInfo(f.row.id); assert.equal(info.schemaReady, false); assert.equal(info.paymentsEnabled, false); assert.equal(info.accountId, undefined);
+});
+
+test('changed account/product/catalog/shipping/review before pay fails before engine quote or payment POST', async () => {
+  for (const mutation of [f => { f.binding.accountId = 'biz_Foreign'; }, f => { f.provider.productId = 'prod_Foreign'; }, f => { f.provider.accountId = 'biz_Foreign'; },
+    f => { f.node.price = '101.00'; }, f => { f.shipping.config.zones[0].rateMinor = '999'; }, f => { f.reviewed.enabled = false; }, f => { f.row.consent = false; }]) {
+    const f = fixture(), created = await f.checkout.create(f.row.id, f.input); const quotes = f.provider.native.quoteCalls.length; mutation(f);
+    await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' })); assert.equal(f.provider.native.quoteCalls.length, quotes); assert.equal(f.provider.native.chargeCount, 0);
+  }
+});
+
+test('native previews and double tax fail closed; cart/review mutation during quote prevents charge', async () => {
+  for (const location of ['ip_address', 'presentment_country', null]) { const f = fixture(); f.provider.location = location ?? 'unknown';
+    await assert.rejects(() => f.checkout.create(f.row.id, f.input), e => e.code === 'shopper_location_unverified'); assert.equal(f.state.checkouts.size, 0); }
+  for (const mutation of [f => { f.node.price = '999.00'; }, f => { f.reviewed.enabled = false; }, f => { f.provider.mode = 'sandbox'; }]) {
+    const f = fixture(), created = await f.checkout.create(f.row.id, f.input); f.provider.afterQuote = () => mutation(f);
+    await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' })); assert.equal(f.provider.native.chargeCount, 0);
+  }
+  const f = fixture(); f.shop.taxesIncluded = true; f.reviewed.tax_mode = 'inclusive'; // Transport still returns exclusive total.
+  await assert.rejects(() => f.checkout.create(f.row.id, f.input)); assert.equal(f.state.checkouts.size, 0);
+});
+
+test('lost payment response retries only the original engine payload/key without re-verifying consumed token or creating another charge', async () => {
+  const f = fixture(), created = await f.checkout.create(f.row.id, f.input); f.provider.native.failOnce = true;
+  await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }), e => e.code === 'provider_outcome_unknown');
+  const a = [...f.ledger.attempts.values()][0]; assert.equal(a.status, 'unknown'); assert.equal(f.ledger.store.pending_attempt_id, a.id);
+  assert.equal(f.provider.tokenReads, 1); f.provider.invalidToken = true;
+  const quoteCount = f.provider.native.quoteCalls.length;
+  const recovered = await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }); assert.equal(recovered.status, 'succeeded');
+  assert.equal(f.provider.tokenReads, 1); assert.equal(f.provider.native.quoteCalls.length, quoteCount); assert.equal(f.provider.native.chargeCount, 1); assert.equal(f.ledger.attempts.size, 1);
+  assert.deepEqual(f.provider.native.paymentCalls[0], f.provider.native.paymentCalls[1]);
+  await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Changed' }), e => e.code === 'shopper_checkout_changed');
+});
+
+test('3DS action secret is capability-scoped and saved only encrypted from the same verified payment', async () => {
+  const f = fixture(); f.provider.native.pending = true; const created = await f.checkout.create(f.row.id, f.input);
+  const result = await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }); assert.equal(result.status, 'pending'); assert.deepEqual(result.action, { clientSecret: 'SECRET_FIXTURE_3DS' });
+  const reads = f.provider.paymentReads.length; await assert.rejects(() => f.checkout.get(created.id, 'x'.repeat(43)), e => e.code === 'not_found'); assert.equal(f.provider.paymentReads.length, reads);
+  assert.equal(JSON.stringify([...f.state.checkouts.values()]).includes('SECRET_FIXTURE_3DS'), false);
+  const state = await f.checkout.get(created.id, created.token); assert.equal(state.action.clientSecret, 'SECRET_FIXTURE_3DS'); assert.equal(state.payment, undefined);
+});
+
+test('buyer status reconciles only original payment/account with no POST, fresh cart, token verification or owner lease', async t => {
+  const f = fixture(); f.provider.native.feePending = true; const created = await f.checkout.create(f.row.id, f.input);
+  const initial = await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }); assert.equal(initial.status, 'pending');
+  const future = Date.now() + 16 * 60000; t.mock.method(Date, 'now', () => future);
+  // Immutable cart expiry and owner/native leases are now past, but buyer capability remains valid.
+  f.state.noAuthority = true; f.node.price = '999.00'; f.reviewed.enabled = false; f.provider.native.feePending = false;
+  const before = { posts: f.provider.native.paymentCalls.length, quotes: f.provider.native.quoteCalls.length, tokens: f.provider.tokenReads, owners: f.state.authority };
+  const result = await f.checkout.get(created.id, created.token); assert.equal(result.status, 'succeeded');
+  assert.deepEqual({ posts: f.provider.native.paymentCalls.length, quotes: f.provider.native.quoteCalls.length, tokens: f.provider.tokenReads, owners: f.state.authority }, before);
+  assert.equal(f.provider.paymentReads.at(-1).accountId, f.binding.accountId);
+  assert.equal(f.ledger.store.lifetime_minor, '5006340');
+});
+
+test('fee discrepancy remains review; foreign provider payment never provides an action secret or success', async () => {
+  const f = fixture(); f.provider.native.feeDifference = -1n; assert.equal((await paid(f)).status, 'review'); assert.equal(f.ledger.store.fee_review_required, true);
+  const foreign = fixture(); foreign.provider.native.pending = true; const created = await foreign.checkout.create(foreign.row.id, foreign.input);
+  await foreign.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }); const a = [...foreign.ledger.attempts.values()][0];
+  foreign.nativePayment = foreign.provider.native.payments.get(a.payment_id); foreign.nativePayment.account_id = 'biz_Foreign';
+  const result = await foreign.checkout.get(created.id, created.token); assert.equal(result.status, 'review'); assert.equal(result.action, undefined);
+});
+
+test('same immutable checkout exposes exact internal merchant bridge shape only for its durable owner', async () => {
+  const f = fixture(), created = await f.checkout.create(f.row.id, f.input);
+  const resolved = await f.checkout.checkoutAdapter.resolve({ user: { id: f.row.owner_id } }, f.row, created.id);
+  assert.equal(resolved.id, created.id); assert.equal(resolved.priceMinor, '10500'); assert.equal(resolved.grossMinor, '11340'); assert.equal(resolved.reviewId, undefined);
+  await assert.rejects(() => f.checkout.checkoutAdapter.resolve({ user: { id: randomUUID() } }, f.row, created.id));
+});
+
+test('internal merchant bridge delegates to the same HMAC command and never returns buyer secrets', async () => {
+  const f = fixture(); f.provider.native.pending = true; const created = await f.checkout.create(f.row.id, f.input);
+  const input = { checkoutId: created.id, confirmationToken: 'ctok_Fixture' };
+  const internal = await f.checkout.chargeForMerchant({ user: { id: f.row.owner_id } }, f.row, input);
+  assert.equal(internal.status, 'pending'); assert.equal(internal.action, undefined); assert.equal(JSON.stringify(internal).includes('SECRET_FIXTURE_3DS'), false);
+  const buyer = await f.checkout.pay(created.id, created.token, { confirmationToken: input.confirmationToken });
+  assert.equal(buyer.action.clientSecret, 'SECRET_FIXTURE_3DS'); assert.equal(f.provider.native.chargeCount, 1); assert.equal(f.ledger.attempts.size, 1);
+  await assert.rejects(() => f.checkout.chargeForMerchant({ user: { id: randomUUID() } }, f.row, input));
+});
+
+test('configured public store advertises availability, not account/readiness evidence; invalid token is refused before first engine quote', async () => {
+  const f = fixture(); const info = await f.checkout.storeInfo(f.row.id); assert.equal(info.paymentsEnabled, true); assert.equal(info.accountId, undefined);
+  const created = await f.checkout.create(f.row.id, f.input); f.provider.invalidToken = true; const before = f.provider.native.quoteCalls.length;
+  await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }), e => e.code === 'shopper_token_invalid');
+  assert.equal(f.provider.native.quoteCalls.length, before); assert.equal(f.provider.native.chargeCount, 0); assert.equal(f.ledger.attempts.size, 0);
+});
+
+test('migration installs only in a disposable Unix-socket cluster; checkout identity/commands immutable, review revocation allowed', async t => {
+  const bin = '/usr/lib/postgresql/16/bin';
+  if (!existsSync(join(bin, 'initdb')) || process.getuid?.() === 0) return t.skip('Local nonroot PostgreSQL 16 tools are unavailable.');
+  const root = mkdtempSync(join(tmpdir(), 'mulch-shopper-unit-')), data = join(root, 'data');
+  let started = false, pool;
+  try {
+    execFileSync(join(bin, 'initdb'), ['-D', data, '-A', 'trust', '-U', 'fixture', '--no-locale'], { stdio: 'pipe' });
+    execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-F -c listen_addresses='' -k ${root} -p 6544`, '-w', 'start'], { stdio: 'pipe' });
+    started = true;
+    // No DATABASE_URL, TCP listening, native DB or session credential is consulted.
+    pool = new pg.Pool({ host: root, port: 6544, user: 'fixture', database: 'postgres' });
+    await pool.query(`CREATE TABLE mulch_schema_migrations(version integer PRIMARY KEY);
+      CREATE TABLE mulch_users(id uuid PRIMARY KEY);
+      CREATE TABLE mulch_app_stores(id uuid PRIMARY KEY);
+      CREATE TABLE mulch_app_resources(id uuid PRIMARY KEY);
+      CREATE TABLE mulch_fee_stores(id uuid PRIMARY KEY);
+      CREATE TABLE mulch_fee_attempts(id uuid PRIMARY KEY);`);
+    assert.equal(await schemaReady(pool), false);
+    const migration = readFileSync(new URL('../migrations/006_shopper_checkout.sql', import.meta.url), 'utf8');
+    await pool.query(migration); await pool.query(migration); assert.equal(await schemaReady(pool), true);
+    const owner = randomUUID(), store = randomUUID(), shipping = randomUUID(), reviewId = randomUUID(), id = randomUUID();
+    await pool.query('INSERT INTO mulch_users VALUES($1);', [owner]); await pool.query('INSERT INTO mulch_app_stores VALUES($1);', [store]);
+    await pool.query('INSERT INTO mulch_app_resources VALUES($1);', [shipping]);
+    await pool.query(`INSERT INTO mulch_shopper_checkout_reviews(id,store_id,owner_id,shop_domain,shop_id,account_id,product_id,
+      tax_code_id,tax_mode,allowed_variants,shipping_resource_id,shipping_version,expires_at,approved_by,enabled)
+      VALUES($1,$2,$3,'fixture.myshopify.com','gid://shopify/Shop/1','biz_Fixture','prod_Fixture','ptc_Fixture','exclusive',
+      ARRAY['gid://shopify/ProductVariant/1'],$4,1,clock_timestamp()+interval '1 hour',$3,true)`, [reviewId, store, owner, shipping]);
+    await pool.query(`INSERT INTO mulch_shopper_checkouts(id,store_id,owner_id,request_id,request_hash,capability_hash,capability_expires_at,
+      provider,environment,parent_account_id,account_id,product_id,api_date,payload_version,shop_id,review_id,review_hash,binding_hash,cart_hash,config_hash,
+      price_minor,gross_minor,tax_minor,tax_mode,summary,snapshot_ciphertext,expires_at)
+      VALUES($1,$2,$3,$4,$5,$5,clock_timestamp()+interval '6 days','whop','production',$6,'biz_Fixture','prod_Fixture','2026-11-23-3',1,
+      'gid://shopify/Shop/1',$7,$5,$5,$5,$5,10000,10800,800,'exclusive','{}','synthetic-ciphertext',clock_timestamp()+interval '14 minutes')`,
+    [id, store, owner, randomUUID(), '1'.repeat(64), parent, reviewId]);
+    for (const clause of ["account_id='biz_Foreign'", "provider='other'", 'gross_minor=10900', "snapshot_ciphertext='replacement'", "expires_at=expires_at+interval '1 minute'"])
+      await assert.rejects(() => pool.query(`UPDATE mulch_shopper_checkouts SET ${clause} WHERE id=$1`, [id]), e => e.code === '23514');
+    await pool.query('UPDATE mulch_shopper_checkouts SET engine_input_ciphertext=$2,command_hash=$3 WHERE id=$1', [id, 'synthetic-command', '2'.repeat(64)]);
+    await assert.rejects(() => pool.query("UPDATE mulch_shopper_checkouts SET engine_input_ciphertext='replacement' WHERE id=$1", [id]), e => e.code === '23514');
+    await pool.query("UPDATE mulch_shopper_checkouts SET action_ciphertext='synthetic-encrypted-action' WHERE id=$1", [id]);
+    await pool.query('UPDATE mulch_shopper_checkout_reviews SET enabled=false WHERE id=$1', [reviewId]);
+    await assert.rejects(() => pool.query("UPDATE mulch_shopper_checkout_reviews SET tax_mode='inclusive' WHERE id=$1", [reviewId]), e => e.code === '23514');
+    await assert.rejects(() => pool.query('DELETE FROM mulch_shopper_checkouts WHERE id=$1', [id]), e => e.code === '23514');
+  } finally {
+    if (pool) await pool.end();
+    if (started) execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
+    rmSync(root, { recursive: true, force: true });
+  }
+});

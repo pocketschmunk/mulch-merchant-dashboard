@@ -2,15 +2,21 @@ import { stat, realpath, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fail } from './security.js';
+import elementsDirectives from './shopper-elements-csp.json' with { type: 'json' };
 
 const DEFAULT_DIST = fileURLToPath(new URL('../../client/dist/', import.meta.url));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
-export function securityHeaders(res, env) {
+export function securityHeaders(res, env, shopper = false) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https:; font-src 'self'; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+  // Generated from @whop/elements1.10.0 contentSecurityPolicy().directives.
+  // Card-only configuration is enforced by the shopper SDK and server token check.
+  const sources = directive => elementsDirectives[directive].join(' ');
+  res.setHeader('Content-Security-Policy', shopper
+    ? `default-src 'self'; script-src 'self' ${sources('script-src')}; style-src 'self' 'unsafe-inline'; img-src 'self' https:; font-src 'self'; connect-src 'self' ${sources('connect-src')}; frame-src ${sources('frame-src')}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
+    : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https:; font-src 'self'; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   if (env.APP_ORIGIN?.startsWith('https://')) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
 }
 export async function serveStatic(req, res, url, env) {

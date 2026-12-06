@@ -1,0 +1,34 @@
+{% comment %}
+  MANUAL INSTALLATION ONLY. This snippet does not change Shopify payment providers.
+  Copy this snippet and assets/mulch-shopper-checkout.js into the reviewed theme.
+  Replace the reviewed cart's ordinary checkout controls with:
+    render 'mulch-shopper-checkout', mulch_app_origin: 'https://YOUR-APP.onrender.com',
+      mulch_store_id: 'STORE-UUID', cart_form_id: 'cart'
+  Use the merchant's actual fixed Render application origin (no path or trailing slash).
+  Pass the actual cart form ID. The button starts disabled and is type=button, so
+  missing JavaScript cannot submit it to Shopify's native checkout.
+  No global coverage of accelerated checkout, direct checkout links, or other routes
+  is claimed. Review/remove those separately before activation. No cart attributes
+  are mutated. The scoped CSS hides express controls only within this wrapper.
+{% endcomment %}
+<div data-mulch-shopper-checkout
+  data-mulch-app-origin="{{ mulch_app_origin | escape }}"
+  data-mulch-store-id="{{ mulch_store_id | escape }}"
+  data-mulch-cart-form-id="{{ cart_form_id | escape }}">
+  <button type="button" name="checkout" data-mulch-checkout-button disabled
+    {% if cart_form_id != blank %}form="{{ cart_form_id | escape }}"{% endif %}>
+    Checkout with Mulch
+  </button>
+  <p data-mulch-checkout-message role="alert">If checkout does not become available, please contact the merchant.</p>
+  <noscript><p>Mulch checkout requires JavaScript. Please contact the merchant; do not use another checkout route for this cart.</p></noscript>
+</div>
+<style>
+  [data-mulch-shopper-checkout] .shopify-payment-button,
+  [data-mulch-shopper-checkout] .shopify-payment-button__more-options,
+  [data-mulch-shopper-checkout] .additional-checkout-buttons,
+  [data-mulch-shopper-checkout] [data-shopify-buttoncontainer],
+  [data-mulch-shopper-checkout] shopify-accelerated-checkout,
+  [data-mulch-shopper-checkout] shopify-accelerated-checkout-cart { display: none !important; }
+  [data-mulch-shopper-checkout] [data-mulch-checkout-message] { margin-top: 12px; }
+</style>
+<script src="{{ 'mulch-shopper-checkout.js' | asset_url }}" defer></script>

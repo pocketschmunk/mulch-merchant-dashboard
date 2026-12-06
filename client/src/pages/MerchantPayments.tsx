@@ -3,6 +3,7 @@ import type { Requester } from '../lib/api';
 import { describeError, storePath } from '../lib/api';
 import type { ShopifyStatus, Store } from '../types';
 import { Badge, Field, Loading, Notice, Panel } from '../components/UI';
+import { ShopperReview } from './ShopperReview';
 import {
   canConnectMerchantPayments, isCurrentMerchantPaymentOperation, loadMerchantPayments,
   merchantCountries, merchantCountryName, merchantVerificationFresh,
@@ -112,7 +113,8 @@ export function MerchantPayments({ store, ownerId, csrf, api, onChanged, readine
     } finally { if (current(scope)) setBusy(false); }
   }
 
-  return <MerchantPaymentsPanel status={status} shopifyReady={shopifyReady} country={country} busy={busy}
+  return <><MerchantPaymentsPanel status={status} shopifyReady={shopifyReady} country={country} busy={busy}
     error={error} message={message} readiness={readiness} onCountryChange={setCountry} onAction={action => { void act(action); }}
-    onReload={() => setRevision(value => value + 1)} />;
+    onReload={() => setRevision(value => value + 1)} />
+    <ShopperReview storeId={store.id} csrf={csrf} api={api} /></>;
 }

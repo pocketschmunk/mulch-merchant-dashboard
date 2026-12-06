@@ -57,7 +57,9 @@
       if (!window.crypto || typeof window.crypto.randomUUID !== 'function') throw new Error('Secure randomness unavailable');
       // Read the storefront cart only. No cross-origin API, private key, prices, PII or provider IDs enter the fragment.
       const response = await fetch('/cart.js', { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' }, signal: controller.signal });
-      if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw new Error('Cart unavailable');
+      // Shopify can label /cart.js JSON as JavaScript. Parse JSON only; never execute it.
+      const mediaType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+      if (!response.ok || !['application/json', 'text/javascript', 'application/javascript'].includes(mediaType)) throw new Error('Cart unavailable');
       const items = itemsFromCart(await response.json());
       const payload = { requestId: window.crypto.randomUUID(), items };
       const fragment = btoa(JSON.stringify(payload)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');

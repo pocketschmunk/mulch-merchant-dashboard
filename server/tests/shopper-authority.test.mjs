@@ -244,6 +244,24 @@ test('checkout binding reads fresh account/profiles without owner refresh, creat
   assert.deepEqual(f.calls.provider, ['root', 'account', 'verifications']); noShopperMutations(f);
 });
 
+test('fresh explicit null means Whop MOR but never bypasses identity, country, card, controls or action checks', async () => {
+  const accepted = fixture(); accepted.state.account.merchant_of_record = null;
+  assert.equal((await accepted.binding()).accountId, accepted.saved.account_id);
+  assert.deepEqual(accepted.calls.provider, ['root', 'account', 'verifications']);
+  noShopperMutations(accepted);
+  for (const mutate of [
+    f => { f.state.profiles[0].status = 'pending'; },
+    f => { f.state.profiles[0].country = 'US'; },
+    f => { f.state.account.capabilities.accept_card_payments = 'inactive'; },
+    f => { delete f.state.account.payment_controls; },
+    f => { f.state.account.payment_controls.restricted_payment_methods = ['card_credit']; },
+    f => { f.state.account.required_actions = [{ action: 'card_usage_review', status: 'required' }]; }
+  ]) {
+    const f = fixture(); f.state.account.merchant_of_record = null; mutate(f);
+    await rejects(f.binding(), 'merchant_whop_not_verified'); noShopperMutations(f);
+  }
+});
+
 test('missing/blocked child and changed immutable identity cannot create or reassign a binding', async () => {
   for (const [mutate, code] of [
     [f => { f.state.saved = null; }, 'merchant_whop_not_connected'],
@@ -268,7 +286,8 @@ test('fresh unverified, restricted, unknown Mor/card/actions and foreign provide
     [f => { delete f.state.account.payment_controls; }, 'merchant_whop_not_verified'],
     [f => { delete f.state.account.required_actions; }, 'merchant_whop_not_verified'],
     [f => { f.state.account.required_actions = [{ action: 'card_usage_review', status: 'required' }]; }, 'merchant_whop_not_verified'],
-    ...[null, undefined, 'pending', 'merchant'].map(value => [f => { f.state.account.merchant_of_record = value; }, 'merchant_whop_not_verified']),
+    ...[undefined, 'pending', 'merchant'].map(value => [f => { f.state.account.merchant_of_record = value; }, 'merchant_whop_not_verified']),
+    [f => { delete f.state.account.merchant_of_record; }, 'merchant_whop_not_verified'],
     [f => { f.state.account.id = 'biz_Foreign'; }, 'merchant_whop_evidence_invalid'],
     [f => { f.state.profiles[0].account_ids = ['biz_Foreign']; }, 'merchant_whop_evidence_invalid']
   ]) { const f = fixture(); mutate(f); await rejects(f.binding(), code); noShopperMutations(f); }

@@ -139,11 +139,11 @@ async function rejectsBinding(f, code, status = 409, label = code) {
   } finally { assertInert(f); }
 }
 
-test('MOR normalizes known account/whop only; absent, null, pending, undefined and unknown values never become known MOR', () => {
+test('MOR normalizes explicit provider null to non-switchable Whop; missing, pending and unknown stay unknown', () => {
   const f = fixture();
   const cases = [
     ['account', true, false, 'account'], ['whop', true, false, 'whop'], ['pending', true, true, null],
-    [null, true, false, null], [undefined, false, false, null], ['merchant', false, false, null],
+    [null, true, false, 'whop'], [undefined, false, false, null], ['merchant', false, false, null],
     ['WHOP', false, false, null], [{ secret: 'PRIVATE_MOR' }, false, false, null]
   ];
   const absent = { ...f.account }; delete absent.merchant_of_record;
@@ -186,6 +186,16 @@ test('exact current paid/session/native store-owned child returns only frozen pr
   }
   assert.notEqual(a.saved.account_id, b.saved.account_id);
   assert.notEqual(a.saved.external_id, b.saved.external_id);
+});
+
+test('explicit native null authorizes the verified private binding without switching MOR or activating payments', async () => {
+  const f = fixture();
+  f.saved.evidence = f.normalize({ ...f.account, merchant_of_record: null });
+  const before = structuredClone(f.saved);
+  assert.equal((await f.binding()).accountId, f.saved.account_id);
+  assert.deepEqual(f.saved, before);
+  assert.equal((await f.service.status(f.row)).readyForPayments, false);
+  assertInert(f);
 });
 
 test('durable verified session, current global paid access, and exact current selected-store paid proof are mandatory', async () => {
@@ -294,10 +304,12 @@ test('active card capability, explicit controls and no blocking/unknown card act
 });
 
 test('old/missing/unknown/pending MOR fails closed and foreign provider child/profile identity is rejected', async () => {
-  for (const value of [undefined, null, 'pending', 'merchant', 'WHOP']) {
+  for (const value of [undefined, 'pending', 'merchant', 'WHOP']) {
     const f = fixture(); f.saved.evidence = f.normalize({ ...f.account, merchant_of_record: value });
     await rejectsBinding(f, 'merchant_whop_not_verified');
   }
+  const oldNull = fixture(); oldNull.saved.evidence.merchant_of_record = null;
+  await rejectsBinding(oldNull, 'merchant_whop_not_verified');
   for (const key of ['merchant_of_record', 'merchant_of_record_present', 'merchant_of_record_pending']) {
     const f = fixture(); delete f.saved.evidence[key]; await rejectsBinding(f, 'merchant_whop_not_verified', 409, `old evidence missing ${key}`);
   }

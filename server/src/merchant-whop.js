@@ -130,7 +130,10 @@ export function merchantEvidence(account, profiles, binding) {
     card_capability: ['active', 'inactive', 'pending'].includes(account.capabilities?.accept_card_payments) ? account.capabilities.accept_card_payments : 'unknown',
     payment_controls_present: controlsPresent, card_restricted: controlsPresent && controls.restricted_payment_methods.some(method => method.startsWith('card_')),
     merchant_of_record_present: morPresent, merchant_of_record_pending: account.merchant_of_record === 'pending',
-    merchant_of_record: ['account', 'whop'].includes(account.merchant_of_record) ? account.merchant_of_record : null };
+    // Whop's explicit null means non-switchable Whop MOR, not missing evidence.
+    // Missing, undefined, unknown and pending values still normalize to unknown.
+    merchant_of_record: morPresent && account.merchant_of_record === null ? 'whop'
+      : ['account', 'whop'].includes(account.merchant_of_record) ? account.merchant_of_record : null };
 }
 
 function withAbort(promise, signal) {

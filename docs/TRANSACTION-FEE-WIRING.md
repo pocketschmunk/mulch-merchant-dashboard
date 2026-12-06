@@ -2,6 +2,16 @@
 
 The dashboard source includes an internal one-time payment bridge in `server/src/merchant-transaction-fees.js`. It reuses the existing exact-cent fee service and durable ledger. This is payment orchestration code, not another calculator. It is not yet a completed public shopper-checkout engine, and customer collection remains disabled.
 
+## Shared engine and payment adapters
+
+The reusable core is `fee-service/src/engine.js`. It works with normalized quotes, captured/refunded payment state and collected-fee amounts, not Whop request fields or native ID prefixes. The shared `policy.js` and `repository.js` still own the fee rules, one per-store lifetime ledger, command/order deduplication, unresolved-payment serialization and reconciliation holds.
+
+`fee-service/src/whop-payment-adapter.js` is the first adapter. It wraps the existing guarded Whop transport, owns native payloads and their validation, and converts native amounts/statuses into the common engine contract. `service.js` preserves the existing Whop-only API so the merchant bridge and standalone fee HTTP service use the extracted core without changing request hashes, encrypted submission payloads, native idempotency keys or current quote/POST freshness checks. No alternate provider, routing switch or fallback is enabled.
+
+The intended storefront flow is **merchant's Shopify cart → Mulch shopper checkout → shared fee engine → Whop adapter → verified payment/fee ledger → separately verified Shopify order processing**. The existing `pay.mulchcheckout.com` source serves Mulch's merchant Standard/Premium subscriptions; it is not this merchandise checkout and must not reuse those billing plans for shoppers.
+
+This is provider-independent source organization, not proof of safe production provider switching. The current schema is Whop-only and does not record an immutable provider/environment/account/contract snapshot on each attempt. Before another provider is admitted, add reviewed durable route context and provider-scoped account/payment/event identities, preserve store-wide command/order uniqueness and pending slots, and resolve retries/reconciliation from the saved route rather than today's settings. An uncertain Whop payment must never become a new payment on another route. Adding a provider must not reset store volume or earned rates. Only USD/two-decimal one-time payments are currently supported; multi-currency and shopper renewals are separate work.
+
 ## Approved fee policy
 
 Mulch takes 2.8% below $50,000, 1.5% from $50,000 and 0.5% from $250,000 lifetime Mulch-processed gross per store. Gross includes tax before processor deductions. The complete payment that crosses a threshold earns the lower rate. Previously earned rates never increase. Integer cents and half-up fee rounding are used; tiny payments unable to support a positive collectible fee are rejected.

@@ -23,7 +23,9 @@ function fixture() {
       assert.equal(session.user.id, USER.id); assert.equal(store.id, storeId);
       calls.push({ action, country }); return { ...snapshot, readyForPayments: false };
     },
-    async callback(session, store, { state }) {
+    async callback(session, store, input) {
+      assert.deepEqual(Object.keys(input), ['state']);
+      const { state } = input;
       assert.equal(session.user.id, USER.id); assert.equal(store.id, storeId);
       if (!state) fail('merchant_whop_callback_invalid', 'Invalid fixture return.', 409);
       calls.push('callback');
@@ -91,6 +93,68 @@ test('return and refresh links only acknowledge current paid ownership and use a
     assert.equal((await request(`${root}/merchant-onboarding/return?state=${state}`)).status, 402);
   }, { ...expired, entitlements: { ...fakeEntitlements(true), refresh: fakeEntitlements(false).refresh } });
   assert.deepEqual(expired.calls, []);
+});
+
+test('Whop submitted return is only a discarded navigation hint and retains strict query validation', async () => {
+  const f = fixture(); const state = randomBytes(32).toString('base64url'); let refreshes = 0;
+  const entitlements = fakeEntitlements();
+  const original = entitlements.refresh; entitlements.refresh = async user => { refreshes++; return original(user); };
+  const accepted = [
+    `return?state=${state}`, `refresh?state=${state}`,
+    `return?state=${state}&status=submitted`, `return?status=submitted&state=${state}`,
+  ];
+  const rejected = [
+    'return?status=submitted', `return?state=${state}&state=${state}&status=submitted`,
+    `return?state=${state}&state=other&status=submitted`,
+    `return?state=${state}&status=submitted&status=submitted`,
+    `return?state=${state}&status=submitted&status=approved`,
+    `return?state=${state}&status=`, `return?state=${state}&status=approved`,
+    `return?state=${state}&status=unknown`, `refresh?state=${state}&status=submitted`,
+    ...['returnTo=https://unsafe-fixture.example.test', 'account_id=biz_NOT_ALLOWED', 'verified=true', 'other=1']
+      .map(extra => `return?state=${state}&status=submitted&${extra}`),
+  ];
+  await withServer(async (request, server) => {
+    for (const query of rejected) assert.equal((await request(`${root}/merchant-onboarding/${query}`)).status, 400, query);
+    assert.equal(refreshes, 0); assert.deepEqual(f.calls, []);
+    for (const query of accepted) {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}${root}/merchant-onboarding/${query}`,
+        { headers: { 'x-test-auth': 'yes' }, redirect: 'manual' });
+      assert.equal(response.status, 303); assert.equal(response.headers.get('location'), '/dashboard/settings/payments');
+      assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+      assert.match(response.headers.get('cache-control'), /no-store/);
+    }
+  }, { ...f, entitlements });
+  assert.equal(refreshes, accepted.length); assert.deepEqual(f.calls, accepted.map(() => 'callback'));
+  assert.equal(snapshot.verificationApproved, false); assert.equal(snapshot.readyForPayments, false);
+});
+
+test('submitted hint cannot bypass authentication, store ownership, paid access or a rejected bound nonce', async () => {
+  const state = randomBytes(32).toString('base64url'); const query = `return?state=${state}&status=submitted`;
+  const f = fixture();
+  await withServer(async request => {
+    assert.equal((await request(`${root}/merchant-onboarding/${query}`, { authenticated: false })).status, 401);
+    assert.equal((await request(`/api/stores/${randomUUID()}/merchant-onboarding/${query}`)).status, 404);
+  }, f);
+  assert.deepEqual(f.calls, []);
+  for (const entitlements of [fakeEntitlements(false), { ...fakeEntitlements(true), refresh: fakeEntitlements(false).refresh }]) {
+    const unpaid = fixture();
+    await withServer(async request => {
+      assert.equal((await request(`${root}/merchant-onboarding/${query}`)).status, 402);
+    }, { ...unpaid, entitlements });
+    assert.deepEqual(unpaid.calls, []);
+  }
+  const invalid = fixture();
+  invalid.merchantOnboarding.callback = async (session, store, input) => {
+    assert.deepEqual(input, { state });
+    fail('merchant_whop_callback_invalid', 'Invalid fixture return.', 409);
+  };
+  await withServer(async (request, server) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${root}/merchant-onboarding/${query}`,
+      { headers: { 'x-test-auth': 'yes' }, redirect: 'manual' });
+    assert.equal(response.status, 409); assert.equal(response.headers.get('location'), null);
+    assert.equal((await response.json()).error, 'merchant_whop_callback_invalid');
+  }, invalid);
+  assert.deepEqual(invalid.calls, []);
 });
 
 test('disabled and missing-schema real controllers publish honest unavailable status without provider calls', async () => {

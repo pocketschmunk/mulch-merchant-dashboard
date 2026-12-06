@@ -166,10 +166,17 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
           return send(res, 200, await merchantOnboarding.status(row));
         }
         if (req.method === 'GET' && ['return', 'refresh'].includes(part)) {
-          if (url.searchParams.size !== 1 || !url.searchParams.has('state')) fail('invalid_input', 'A single bound onboarding return state is required.');
+          const states = url.searchParams.getAll('state');
+          const statuses = url.searchParams.getAll('status');
+          if (states.length !== 1 || statuses.length > 1
+            || [...url.searchParams.keys()].some(key => key !== 'state' && !(part === 'return' && key === 'status'))
+            || (statuses.length === 1 && statuses[0] !== 'submitted')) {
+            fail('invalid_input', 'A single bound onboarding return state is required.');
+          }
           const freshAccess = await entitlements.refresh(session.user);
           if (freshAccess?.hasAccess !== true) fail('subscription_required', 'Current paid access is required before acknowledging merchant onboarding.', 402);
-          await merchantOnboarding.callback(session, row, { state: url.searchParams.get('state') });
+          // Whop's optional status is a navigation hint, never verification evidence.
+          await merchantOnboarding.callback(session, row, { state: states[0] });
           res.writeHead(303, { Location: '/dashboard/settings/payments', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
           return res.end();
         }

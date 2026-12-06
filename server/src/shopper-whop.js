@@ -15,14 +15,17 @@ export class ShopperWhopProvider extends WhopProvider {
   constructor(env = {}, fetcher = fetch) {
     super({ ...env, PUBLIC_APP_ORIGIN: env.APP_ORIGIN }, fetcher);
   }
-  readConfigured() {
-    return this.mode === 'production' && this.env.WHOP_PLATFORM_ACCOUNT_ID === MERCHANT_WHOP_PARENT
+  readConfigured(productReview = false) {
+    // Catalog review must not require enabling the financial provider environment.
+    const readEnvironment = this.mode === 'production' || (productReview && this.mode === 'disabled'
+      && this.env.MULCH_SHOPPER_PRODUCT_REVIEW_READS_ENABLED === 'true');
+    return readEnvironment && this.env.WHOP_PLATFORM_ACCOUNT_ID === MERCHANT_WHOP_PARENT
       && typeof this.env.WHOP_API_KEY === 'string' && this.env.WHOP_API_KEY.length >= 16
       && this.env.WHOP_API_KEY !== this.env.MULCH_MERCHANT_WHOP_API_KEY
       && this.env.WHOP_API_KEY !== this.env.MULCH_BILLING_API_KEY;
   }
   async shopperRead(path, deadline) {
-    if (!this.readConfigured() || !Number.isFinite(deadline) || deadline <= Date.now()
+    if (!this.readConfigured(typeof path === 'string' && path.startsWith('/products/')) || !Number.isFinite(deadline) || deadline <= Date.now()
       || !/^\/(?:products\/prod_[A-Za-z0-9]{1,100}|confirmation_tokens\/ctok_[A-Za-z0-9]{1,512}\?account_id=biz_[A-Za-z0-9]{1,100})$/.test(path)) unavailable();
     const signal = AbortSignal.timeout(Math.max(1, Math.min(10000, Math.floor(deadline - Date.now()))));
     let response;

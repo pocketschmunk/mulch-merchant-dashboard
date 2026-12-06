@@ -68,6 +68,39 @@ test('Whop product and confirmation reads pin exact paths, account query and ind
   assert.doesNotMatch(JSON.stringify({ product, token }), /PRIVATE_PROVIDER|billing_address|payment_method_preview|Bearer/);
 });
 
+test('explicit product-only review reads work with the charge environment disabled and enable nothing else', async () => {
+  const f = whopFixture({ WHOP_ENVIRONMENT: 'disabled', MULCH_SHOPPER_PRODUCT_REVIEW_READS_ENABLED: 'true',
+    MULCH_SHOPPER_CHECKOUT_ENABLED: 'false', MULCH_TRANSACTION_FEES_ENABLED: 'false', LIVE_PAYMENT_ACTIVATION_APPROVED: 'false',
+    TAX_INCLUSIVE_SANDBOX_VERIFIED: 'false', ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: 'false', BUYER_FEES_DISABLED_VERIFIED: 'false' });
+  const before = structuredClone(f.provider.env);
+  assert.equal(f.provider.readConfigured(), false, 'The flag never configures general shopper reads');
+  assert.equal((await f.provider.readProduct(PRODUCT, ACCOUNT, f.deadline())).id, PRODUCT);
+  await rejects(f.provider.verifyToken(TOKEN, ACCOUNT, LOCATION, f.deadline()), 'shopper_provider_unavailable');
+  for (const path of ['/accounts', '/payments', `/products/${PRODUCT}?account_id=${ACCOUNT}`, '/products/prod_Synthetic/../accounts']) {
+    await rejects(f.provider.shopperRead(path, f.deadline()), 'shopper_provider_unavailable');
+  }
+  for (const operation of [() => f.provider.quote({}, 'synthetic'), () => f.provider.createPayment({}, 'synthetic'),
+    () => f.provider.payment('pay_Synthetic'), () => f.provider.createAccount({ country: 'US' }), () => f.provider.link(ACCOUNT, ORIGIN)]) {
+    await rejects(operation(), 'provider_disabled');
+  }
+  assert.equal(f.calls.length, 1, 'Only the single exact product GET is permitted');
+  assert.equal(f.calls[0].url, `https://api.whop.com/api/v1/products/${PRODUCT}`);
+  assert.deepEqual(f.provider.env, before, 'All payment gates and credentials remain unchanged');
+});
+
+test('product-only review opt-in never accepts sandbox, invalid modes, missing consent or reused keys', async () => {
+  for (const env of [{ WHOP_ENVIRONMENT: 'sandbox' }, { WHOP_ENVIRONMENT: 'unknown' },
+    { WHOP_ENVIRONMENT: 'disabled', MULCH_SHOPPER_PRODUCT_REVIEW_READS_ENABLED: undefined },
+    { WHOP_ENVIRONMENT: 'disabled', MULCH_SHOPPER_PRODUCT_REVIEW_READS_ENABLED: 'false' },
+    { WHOP_ENVIRONMENT: 'disabled', WHOP_API_KEY: 'SYNTHETIC_ONBOARDING_KEY_ONLY' },
+    { WHOP_ENVIRONMENT: 'disabled', WHOP_API_KEY: 'SYNTHETIC_BILLING_KEY_ONLY' },
+    { WHOP_ENVIRONMENT: 'disabled', WHOP_PLATFORM_ACCOUNT_ID: ACCOUNT }]) {
+    const f = whopFixture({ MULCH_SHOPPER_PRODUCT_REVIEW_READS_ENABLED: 'true', ...env });
+    await rejects(f.provider.readProduct(PRODUCT, ACCOUNT, f.deadline()), 'shopper_provider_unavailable');
+    assert.equal(f.calls.length, 0);
+  }
+});
+
 test('Whop reads require dedicated production key/root and reject arbitrary paths, parent target or expired deadline before fake I/O', async () => {
   for (const env of [{ WHOP_ENVIRONMENT: 'sandbox' }, { WHOP_ENVIRONMENT: 'disabled' },
     { WHOP_PLATFORM_ACCOUNT_ID: ACCOUNT }, { WHOP_API_KEY: 'short' },

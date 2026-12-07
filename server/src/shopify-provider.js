@@ -35,7 +35,7 @@ const MESSAGES = Object.freeze({
   shopify_order_outcome_unknown: 'The Shopify order outcome is unknown. Reconcile the original order reference; do not retry creation.',
   shopify_order_rejected: 'Shopify rejected the order without creating it. The original paid checkout requires review.',
 });
-const PAID_SCOPE_MESSAGE = 'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.';
+const PAID_SCOPE_MESSAGE = 'Shopify must grant read_products and write_orders for paid-order recording; write_orders includes read_orders.';
 export function providerFail(code = 'shopify_provider_unavailable', expected) { fail(code, code === 'shopify_scope_invalid' && expected === PAID_ORDER_SCOPES ? PAID_SCOPE_MESSAGE : MESSAGES[code] || MESSAGES.shopify_provider_unavailable, code === 'shopify_provider_unavailable' ? 503 : 409); }
 export function safeProviderError(error) {
   const code = error instanceof AppError && Object.hasOwn(MESSAGES, error.code) ? error.code : 'shopify_provider_unavailable';
@@ -213,8 +213,12 @@ export function paidOrderVariables(value) {
 export function grantedScopes(value, expected = SCOPES) {
   if (expected !== SCOPES && expected !== PAID_ORDER_SCOPES) providerFail('shopify_scope_invalid');
   const list = typeof value === 'string' ? value.split(',').map(scope => scope.trim()) : value;
-  if (!Array.isArray(list) || list.length !== expected.length || new Set(list).size !== expected.length || expected.some(scope => !list.includes(scope))) providerFail('shopify_scope_invalid', expected);
-  return [...expected];
+  if (!Array.isArray(list) || new Set(list).size !== list.length || [...list].some(scope => !expected.includes(scope))) providerFail('shopify_scope_invalid', expected);
+  // Shopify write_orders includes read_orders, which may be omitted from the
+  // native grant. Preserve returned handles; never allow another write scope.
+  const required = expected === PAID_ORDER_SCOPES ? ['read_products', 'write_orders'] : SCOPES;
+  if (required.some(scope => !list.includes(scope))) providerFail('shopify_scope_invalid', expected);
+  return expected.filter(scope => list.includes(scope));
 }
 export function tokenPair(value, expected = SCOPES) {
   const token = item => typeof item === 'string' && /^[\x21-\x7e]{1,4096}$/.test(item);

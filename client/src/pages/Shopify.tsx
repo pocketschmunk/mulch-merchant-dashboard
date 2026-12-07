@@ -42,7 +42,7 @@ export function ShopifyMerchantAppGuide({ app }: { app: NonNullable<ShopifyStatu
       <li>Open this store’s Shopify Admin and its <strong>Dev Dashboard</strong>.</li>
       <li>{paidOrders && app.saved ? <>Open the saved <strong>Mulch Dashboard Sync</strong> app for this store.</> : <>Select <strong>Create app → Start from Dev Dashboard</strong>. Name it <strong>Mulch Dashboard Sync</strong> and confirm it belongs to this store’s organization.</>}</li>
       <li>Create a version. Set <strong>App URL</strong> to the Mulch Render application origin below, and turn <strong>Embedded app OFF</strong>.</li>
-      <li>Set the access scopes to <strong>read_products</strong>, <strong>read_orders</strong>{paidOrders && <> and <strong>write_orders</strong></>} only, with no optional scopes. The adapter uses Shopify API <strong>2026-10</strong>.</li>
+      <li>Set the access scopes to <strong>read_products</strong>, <strong>read_orders</strong>{paidOrders && <> and <strong>write_orders</strong></>} only, with no optional scopes. The adapter uses Shopify API <strong>2026-10</strong>.{paidOrders && <> Shopify may report write_orders without read_orders because write_orders includes read_orders.</>}</li>
       <li>Add the <strong>callback / redirect URL</strong> below, then <strong>Release</strong> the version.</li>
       <li>Return to Mulch, confirm the bound shop domain, choose <strong>Enter app credentials</strong>, enter the app’s Client ID and Client Secret, and select <strong>Connect Shopify</strong>. Approve Shopify OAuth for this same store in this tab.</li>
     </ol>
@@ -72,11 +72,18 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
   const redacted = status?.status === 'redacted';
   const partial = status?.sync.state === 'partial' || status?.sync.truncated === true;
   const paidOrders = status?.orderWriteRequested === true;
-  const scopeError = status?.sync.message === 'Shopify must grant exactly read_products and read_orders.' || status?.sync.message === 'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.';
-  const expectedScopes = paidOrders ? ['read_products', 'read_orders', 'write_orders'] : ['read_products', 'read_orders'];
-  const readOnlyConnected = status?.connected === true && status.status === 'connected' && status.scopes.length === expectedScopes.length
-    && new Set(status.scopes).size === expectedScopes.length && expectedScopes.every(scope => status.scopes.includes(scope));
-  const restoredAuthorization = scopeError && readOnlyConnected;
+  const scopeError = [
+    'Shopify must grant exactly read_products and read_orders.',
+    'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.',
+    'Shopify must grant read_products and write_orders for paid-order recording; write_orders includes read_orders.',
+  ].includes(status?.sync.message ?? '');
+  const acceptedScopeSets = paidOrders
+    ? [['read_products', 'write_orders'], ['read_products', 'read_orders', 'write_orders']]
+    : [['read_products', 'read_orders']];
+  const validGrantedConnection = status?.connected === true && status.status === 'connected'
+    && acceptedScopeSets.some(scopes => status.scopes.length === scopes.length
+      && new Set(status.scopes).size === scopes.length && scopes.every(scope => status.scopes.includes(scope)));
+  const restoredAuthorization = scopeError && validGrantedConnection;
   const failed = status && ['error', 'failed'].includes(status.sync.state) && !restoredAuthorization;
   const incompatibleApp = scopeError && !restoredAuthorization;
   return <div className="stack">

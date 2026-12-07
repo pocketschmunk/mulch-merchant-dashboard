@@ -20,7 +20,7 @@ The supplied Shopify interface is `withPaidOrderOwnership(binding, work)`, where
 
 The parent must call `complete()` only after the existing common fee engine has reconciled the original native payment, including after verified signed-webhook reconciliation. This module never accepts browser/event amounts, calls a payment provider, refreshes a cart or quote, creates a replacement charge, or modifies the fee ledger. It accepts `models` for composition but independently reads the durable checkout, attempt and fee-store facts on its locked database connection. The supplied ownership boundary additionally checks the permanent app-store/account/grant facts. A missing or failed Shopify grant is reported as unavailable; this controller never initiates reconnect or fabricates scopes.
 
-Native order reads need `read_orders`; native creation needs `write_orders` and offline authorization. Access to the requested protected buyer email/address data must also actually be available, otherwise the read-back cannot pass. Missing/redacted contact fields are not replaced or guessed. The separate reviewed app scope release and owner OAuth consent must establish this grant; neither grants nor this controller activate payments. [1] [9]
+Native order reads need order-read capability; native creation needs `write_orders` and offline authorization. Shopify documents that `write_orders` includes `read_orders`, so an absent redundant read handle is not a missing permission. Access to the requested protected buyer email/address data must also actually be available, otherwise the read-back cannot pass. Missing/redacted contact fields are not replaced or guessed. The separate reviewed app scope release and owner OAuth consent must establish this grant; neither grants nor this controller activate payments. [1] [9] [13]
 
 ## Capture, money and privacy
 
@@ -62,6 +62,12 @@ Combined synthetic/disposable PostgreSQL regression: **932 passed, 0 failed, 0 s
 
 The dedicated Shopify app version `mulch-paid-order-20261207` requests exactly `read_products`, `read_orders`, `write_orders`; existing saved credentials are reused. Owner OAuth consent, a separately installed shopper webhook signing secret and a separately approved end-to-end payment remain distinct evidence. This implementation is not proof that Mulch has collected an actual master-account application fee.
 
+### Native granted-scope compatibility correction
+
+Only explicit paid-order mode accepts exactly `read_products` plus `write_orders`, optionally with the redundant `read_orders`. Token exchange, guarded refresh, native installation identity and captured-order ownership use this same check. Returned handles remain truthful; no implied handle is inserted into stored or displayed grants. Extra scopes, duplicate handles and missing capabilities remain rejected. Default read-only mode still requires exactly its two read scopes. The trusted three-scope OAuth request and URL validation are unchanged. [13]
+
+The focused correction passed **77 server and 49 client tests**, plus syntax, TypeScript and production build checks. These are separate from the preceding 932-test bridge release. The owner’s callback was consumed without promoting the new connection; the retained old token was expired and could not provide fresh native grant evidence. No refresh, callback replay, grant assertion, real order or financial activation was used to repair that state. A fresh owner reconnect after deployment is still required to verify and save Shopify’s actual grant.
+
 ## References
 
 [1]: https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/orderCreate "Shopify 2026-10 orderCreate"
@@ -76,3 +82,4 @@ The dedicated Shopify app version `mulch-paid-order-20261207` requests exactly `
 [10]: https://shopify.dev/docs/api/admin-graphql/2026-10/input-objects/MailingAddressInput "Shopify original buyer address input"
 [11]: https://shopify.dev/docs/apps/build/stores/development-stores "Shopify development store limitations"
 [12]: https://shopify.dev/docs/api/admin-graphql/2026-10/objects/ShopPlan "Shopify native development store indicator"
+[13]: https://shopify.dev/docs/apps/build/authentication-authorization/manage-access-scopes "Shopify access scopes and implied read permissions"

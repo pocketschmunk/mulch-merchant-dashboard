@@ -36,12 +36,16 @@ export interface Route { path: string; title: string; group: string; description
 export interface Order {
   id: string; orderReference: string; status: string; grossMinor: string; refundedMinor: string;
   paidAt: string | null; source: 'verified-fee-ledger'; shopifyFulfillmentVerified: boolean;
+  paymentId?: string | null; expectedFeeMinor?: string | null; collectedFeeMinor?: string | null;
+  shopifyOrder?: { state: string; issue?: string; shopifyOrderId?: string; shopifyOrderName?: string;
+    inventoryPolicy?: 'shopify'; fulfillmentSource?: 'shopify' };
 }
 
 // Shopify imports are read-only provider snapshots, never fee-ledger payment evidence.
 export interface ShopifyStatus {
   configured: boolean; connected: boolean; status: string; shopDomain: string; shopId?: string;
   apiVersion: string; scopes: string[]; orderWindowDays: 60;
+  orderWriteRequested?: boolean;
   merchantApp?: {
     enabled: boolean; ready: boolean; saved: boolean; clientId?: string;
     applicationUrl: string; callbackUrl: string; scopes: string[];

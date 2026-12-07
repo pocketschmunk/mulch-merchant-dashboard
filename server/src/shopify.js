@@ -1,7 +1,8 @@
 import { randomUUID, createHmac } from 'node:crypto';
 import { AppError, fail, uuid } from './security.js';
-import { API_VERSION, SCOPES, digest, opaque, validOpaque, exactShop, shopifyConfiguration, requireConfigured, validateOAuth, parseOAuth, encryptToken, decryptToken, signedWebhook } from './shopify-security.js';
-import { createProvider, SHOP_QUERY, tokenPair, grantedScopes, shopIdentity, snapshot, remaining, providerFail, safeProviderError } from './shopify-provider.js';
+import { API_VERSION, SCOPES, PAID_ORDER_SCOPES, digest, opaque, validOpaque, exactShop, shopifyConfiguration, requireConfigured, validateOAuth, parseOAuth, encryptToken, decryptToken, signedWebhook } from './shopify-security.js';
+import { createProvider, SHOP_QUERY, tokenPair, grantedScopes, shopIdentity, snapshot, remaining, providerFail, safeProviderError, paidOrderVariables } from './shopify-provider.js';
+import { paidOrderBinding, assertPaidOrderBinding } from './shopify-paid-order-access.js';
 import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purgeShopPrivacy } from './shopify-privacy.js';
 import { createMerchantApps, merchantUse } from './shopify-merchant-apps.js';
 import { summarizeShopifySales } from './shopify-sales.js';
@@ -12,6 +13,7 @@ const safeMessages = new Set([
   'Shopify authorization must be renewed before syncing.',
   'The bounded Shopify sync deadline was reached. Previous completed snapshots were preserved.',
   'Shopify must grant exactly read_products and read_orders.',
+  'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.',
   'Shopify did not verify the exact bound shop identity.',
   'This snapshot is bounded to 1,000 products and 1,000 orders. More records are available on Shopify.',
   'A previous sync was interrupted. Run another bounded sync.',
@@ -19,6 +21,7 @@ const safeMessages = new Set([
 export function createShopify({ pool, env = {}, models, transport } = {}) {
   if (!pool?.query || !pool?.connect || !models?.storeRow) throw new TypeError('A PostgreSQL pool and paid-owned store models are required.');
   const config = shopifyConfiguration(env);
+  const scopes = config.scopes || SCOPES;
   const provider = createProvider(config, transport);
   const merchant = config.merchantApps ? createMerchantApps(pool, config) : null;
   async function requireAvailable() { requireConfigured(config); if (merchant) await merchant.requireReady(); }
@@ -94,9 +97,10 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
     else if (current?.status === 'connected' && !connected) status = 'reauthorization_required';
     const message = stale ? 'A previous sync was interrupted. Run another bounded sync.' : safeMessages.has(current?.sync_message) ? current.sync_message : undefined;
     return { configured: ready, connected, status, shopDomain: row.shop_domain,
-      ...(merchant ? { merchantApp: merchant.metadata(current, ready) } : {}),
+      ...(merchant ? { merchantApp: { ...merchant.metadata(current, ready), scopes: [...scopes] } } : {}),
       ...(current?.shop_id ? { shopId: current.shop_id } : {}), apiVersion: API_VERSION,
-      scopes: current?.scopes?.length ? current.scopes.filter(scope => SCOPES.includes(scope)) : [...SCOPES], orderWindowDays: 60,
+      ...(config.orderWriteRequested ? { orderWriteRequested: true } : {}),
+      scopes: current?.scopes?.length ? current.scopes.filter(scope => scopes.includes(scope)) : [...scopes], orderWindowDays: 60,
       sync: { state: stale ? 'error' : current?.sync_state || 'never', lastSyncedAt: iso(current?.last_synced_at), products: current?.product_count || 0, orders: current?.order_count || 0,
         truncated: current?.truncated === true, ...(message ? { message } : {}) } };
   }
@@ -128,8 +132,8 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       await client.query("DELETE FROM mulch_shopify_oauth_states WHERE store_id=$1 AND expires_at<clock_timestamp()-interval '1 day'", [row.id]);
     }));
     const url = new URL(`https://${shop}/admin/oauth/authorize`);
-    url.search = new URLSearchParams({ client_id: clientId, scope: SCOPES.join(','), redirect_uri: config.callback, state }).toString();
-    return { url: url.href, state: 'authorization_pending' };
+    url.search = new URLSearchParams({ client_id: clientId, scope: scopes.join(','), redirect_uri: config.callback, state }).toString();
+    return { url: url.href, state: 'authorization_pending', ...(config.orderWriteRequested ? { orderWriteRequested: true } : {}) };
   }
   function validateCallback(url) { return merchant ? parseOAuth(url, config) : validateOAuth(url, config); }
   async function savePair(client, current, pair, shopId = current.shop_id) {
@@ -181,8 +185,8 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       const appProvider = createProvider(app, transport); const deadline = Date.now() + 22000;
       try {
         await tx(client, () => check(true));
-        const pair = tokenPair(await appProvider.oauth(fields.shop, { code: fields.code, expiring: '1' }, deadline));
-        const identity = shopIdentity(await appProvider.read(fields.shop, pair.access, SHOP_QUERY, {}, deadline), fields.shop);
+        const pair = tokenPair(await appProvider.oauth(fields.shop, { code: fields.code, expiring: '1' }, deadline), scopes);
+        const identity = shopIdentity(await appProvider.read(fields.shop, pair.access, SHOP_QUERY, {}, deadline), fields.shop, scopes);
         if (current.shop_id && current.shop_id !== identity.id) providerFail('shopify_identity_invalid');
         await tx(client, async () => {
           await check(true); remaining(deadline);
@@ -230,8 +234,8 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       try {
         const raw = await provider.oauth(fields.shop, { code: fields.code, expiring: '1' }, deadline);
         exchanged = true;
-        const pair = tokenPair(raw);
-        const identity = shopIdentity(await provider.read(fields.shop, pair.access, SHOP_QUERY, {}, deadline), fields.shop);
+        const pair = tokenPair(raw, scopes);
+        const identity = shopIdentity(await provider.read(fields.shop, pair.access, SHOP_QUERY, {}, deadline), fields.shop, scopes);
         if (current.shop_id && current.shop_id !== identity.id) providerFail('shopify_identity_invalid');
         await tx(client, async () => {
           await check(true); remaining(deadline);
@@ -257,13 +261,14 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
     };
     if (checkoutAuthorize) await checkoutCheck();
     if (current.status !== 'connected' || !current.access_ciphertext || !current.refresh_ciphertext) providerFail('shopify_reauthorization_required');
+    grantedScopes(current.scopes, scopes);
     if (new Date(current.refresh_expires_at).getTime() <= Date.now()) providerFail('shopify_reauthorization_required');
     if (new Date(current.access_expires_at).getTime() > Date.now() + 45000) return decryptToken(config.key, current.access_ciphertext, current.shop_domain, current.store_id, tokenUse(current, 'access'));
     const refresh = decryptToken(config.key, current.refresh_ciphertext, current.shop_domain, current.store_id, tokenUse(current, 'refresh'));
     const appProvider = activeProvider(current);
-    const pair = tokenPair(await appProvider.oauth(current.shop_domain, { grant_type: 'refresh_token', refresh_token: refresh }, deadline));
+    const pair = tokenPair(await appProvider.oauth(current.shop_domain, { grant_type: 'refresh_token', refresh_token: refresh }, deadline), scopes);
     if (checkoutAuthorize) await checkoutCheck();
-    const identity = shopIdentity(await appProvider.read(current.shop_domain, pair.access, SHOP_QUERY, {}, deadline), current.shop_domain);
+    const identity = shopIdentity(await appProvider.read(current.shop_domain, pair.access, SHOP_QUERY, {}, deadline), current.shop_domain, scopes);
     if (checkoutAuthorize) await checkoutCheck();
     if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
     await tx(client, async () => {
@@ -288,7 +293,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       if (!current || current.owner_id !== session.user.id || current.shop_domain !== shop || current.status !== 'connected') providerFail('shopify_reauthorization_required');
       const verification = {};
       const token = await accessToken(client, session, current, deadline, verification);
-      const identity = verification.identity || shopIdentity(await activeProvider(current).read(shop, token, SHOP_QUERY, {}, deadline), shop);
+      const identity = verification.identity || shopIdentity(await activeProvider(current).read(shop, token, SHOP_QUERY, {}, deadline), shop, scopes);
       if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
       await tx(client, async () => {
         await authorized(client, session, row.id, shop, true);
@@ -324,7 +329,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
           || !Number.isFinite(new Date(latest.refresh_expires_at).getTime()) || new Date(latest.refresh_expires_at).getTime() <= Date.now()) {
           providerFail('shopify_reauthorization_required');
         }
-        grantedScopes(latest.scopes);
+        grantedScopes(latest.scopes, scopes);
         if (merchant) merchant.active(latest);
         if (current && (latest.generation !== current.generation || latest.shop_id !== current.shop_id
           || latest.active_merchant_generation !== current.active_merchant_generation
@@ -353,7 +358,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       const token = await accessToken(client, null, current, deadline, verification, refreshAuthorize);
       await check();
       const appProvider = activeProvider(current);
-      const identity = verification.identity || shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop);
+      const identity = verification.identity || shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop, scopes);
       await check();
       if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
       let active = true, reads = 0;
@@ -385,6 +390,78 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       } finally { active = false; }
     });
   }
+  /** Internal server capability, never a merchant/browser authorization route.
+   * Orchestrator MUST durably record write_started before invoking createOrder.
+   * This layer persists no order outcome and never retries an order mutation.
+   */
+  async function withPaidOrderOwnership(value, work) {
+    await requireAvailable();
+    if (config.orderWriteRequested !== true) fail('shopify_order_write_disabled', 'Shopify paid-order writes require explicit configuration and owner authorization.', 409);
+    if (typeof work !== 'function') throw new TypeError('A bounded paid-order operation is required.');
+    const bound = paidOrderBinding(value);
+    const shop = exactShop(bound.shopDomain, config), deadline = Date.now() + 24000;
+    return locked(shop, async client => {
+      let current, active = true, reads = 0, mutationUsed = false;
+      const live = () => { if (!active) providerFail('shopify_sync_deadline'); remaining(deadline); };
+      const check = async (reader = client) => {
+        live();
+        await assertPaidOrderBinding(reader, bound);
+        const latest = await connection(reader, bound.storeId);
+        if (!latest || latest.store_id !== bound.storeId || latest.owner_id !== bound.ownerId || latest.shop_domain !== shop
+          || latest.shop_id !== bound.shopId || latest.status !== 'connected' || !latest.access_ciphertext || !latest.refresh_ciphertext
+          || !Number.isFinite(new Date(latest.refresh_expires_at).getTime()) || new Date(latest.refresh_expires_at).getTime() <= Date.now()) {
+          providerFail('shopify_reauthorization_required');
+        }
+        grantedScopes(latest.scopes, PAID_ORDER_SCOPES);
+        if (merchant) merchant.active(latest);
+        if (current && (latest.generation !== current.generation || latest.active_merchant_generation !== current.active_merchant_generation
+          || latest.merchant_client_id !== current.merchant_client_id || latest.merchant_secret_ciphertext !== current.merchant_secret_ciphertext)) {
+          providerFail('shopify_reauthorization_required');
+        }
+        live(); return latest;
+      };
+      try {
+        current = await check();
+        const verification = {};
+        const token = await accessToken(client, null, current, deadline, verification, async reader => { await check(reader); return deadline; });
+        await check();
+        const appProvider = activeProvider(current);
+        const identity = verification.identity || shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop, PAID_ORDER_SCOPES);
+        if (identity.id !== bound.shopId) providerFail('shopify_identity_invalid');
+        await check();
+        const read = async (query, variables = {}) => {
+          live();
+          if (typeof query !== 'string' || query.length > 20000 || !/^\s*query\b/.test(query)
+            || /\b(?:mutation|subscription)\b/i.test(query) || !variables || Object.getPrototypeOf(variables) !== Object.prototype
+            || ++reads > 16) fail('shopify_checkout_read_invalid', 'Use a bounded server-only Shopify query.', 400);
+          let copied;
+          try { const encoded = JSON.stringify(variables); if (encoded.length > 32768) throw new Error(); copied = JSON.parse(encoded); }
+          catch { fail('shopify_checkout_read_invalid', 'Use bounded Shopify query variables.', 400); }
+          await check(); live();
+          const result = await appProvider.read(shop, token, query, copied, deadline);
+          await check(); live(); return result;
+        };
+        const createOrder = async variables => {
+          live();
+          if (mutationUsed) fail('shopify_order_write_used', 'Only one Shopify order creation is permitted in this operation. Reconcile the original order reference.', 409);
+          const copied = paidOrderVariables(variables);
+          mutationUsed = true; // Reserve before any await, including concurrent calls.
+          // The caller marks write_started durably BEFORE calling this method.
+          // No transaction spans native I/O; existing per-shop lock stays held.
+          await check(); live();
+          return appProvider.createOrder(shop, token, copied, deadline);
+        };
+        const result = await work(Object.freeze({ shop, shopId: identity.id, deadline, read, createOrder }));
+        // Do not turn a definite created order into an unknown outcome merely
+        // because ownership changes after Shopify has already returned success.
+        if (!mutationUsed) await check();
+        return result;
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        throw safeProviderError(error);
+      } finally { active = false; }
+    });
+  }
   async function sync(session, row, minimumIntervalMs = 0) {
     await requireAvailable(); const shop = exactShop(row.shop_domain, config); const startedAt = Date.now();
     return locked(shop, async client => {
@@ -403,7 +480,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       try {
         const token = await accessToken(client, session, current, deadline);
         const appProvider = activeProvider(current);
-        const identity = shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop);
+        const identity = shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop, scopes);
         if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
         const products = await snapshot(appProvider, current, token, 'products', deadline, startedAt);
         const orders = await snapshot(appProvider, current, token, 'orders', deadline, startedAt);
@@ -522,7 +599,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       } : {}) };
     });
   }
-  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, withVerifiedOwnership, withCheckoutOwnership,
+  return Object.freeze({ configured: config.configured, begin, validateCallback, callback, status, sync, withVerifiedOwnership, withCheckoutOwnership, withPaidOrderOwnership,
     products: row => list(row, 'products'), orders: row => list(row, 'orders'),
     sales: async row => summarizeShopifySales(await list(row, 'orders'), row.id),
     refreshSales: (session, row) => sync(session, row, 60000), webhook });

@@ -14,6 +14,8 @@ import { createShopperReview } from './shopper-review.js';
 import { ShopperWhopProvider } from './shopper-whop.js';
 import { createShopperCheckout } from './shopper-checkout.js';
 import { createShopperRoutes } from './shopper-routes.js';
+import { createShopperOrderWriteback } from './shopper-orders.js';
+import { createShopperCompletion } from './shopper-completion.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -34,7 +36,7 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees, subscriberSetup: suppliedSubscriberSetup, shopperCheckout: suppliedShopperCheckout, shopperReview: suppliedShopperReview, shopperProvider: suppliedShopperProvider, shopperAuthority: suppliedShopperAuthority }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees, subscriberSetup: suppliedSubscriberSetup, shopperCheckout: suppliedShopperCheckout, shopperReview: suppliedShopperReview, shopperProvider: suppliedShopperProvider, shopperAuthority: suppliedShopperAuthority, shopperOrders: suppliedShopperOrders, shopperCompletion: suppliedShopperCompletion }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
@@ -43,7 +45,13 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const shopperProvider = suppliedShopperProvider ?? new ShopperWhopProvider(env);
   const shopperAuthority = suppliedShopperAuthority ?? createShopperAuthority({ pool, models, entitlements, shopify, merchantOnboarding, env });
   const shopperReview = suppliedShopperReview ?? createShopperReview({ pool, authority: shopperAuthority, provider: shopperProvider, env });
-  const shopperCheckout = suppliedShopperCheckout ?? createShopperCheckout({ pool, models, authority: shopperAuthority, review: shopperReview, provider: shopperProvider, env });
+  const shopperOrders = suppliedShopperOrders ?? createShopperOrderWriteback({ pool, models, shopify, env });
+  models.orderWriteback = shopperOrders;
+  let shopperCheckout;
+  const shopperCompletion = suppliedShopperCompletion ?? createShopperCompletion({ pool, env,
+    processJob: job => shopperCheckout.reconcileCompletion(job) });
+  shopperCheckout = suppliedShopperCheckout ?? createShopperCheckout({ pool, models, authority: shopperAuthority,
+    review: shopperReview, provider: shopperProvider, completion: shopperCompletion, orderWriteback: shopperOrders, env });
   const shopperRoutes = createShopperRoutes({ checkout: shopperCheckout, env });
   const transactionBridge = createMerchantTransactionFees({ pool, models, shopify, merchantOnboarding,
     checkout: transactionCheckout ?? shopperCheckout.checkoutAdapter, review: storeReview ?? shopperReview, env });
@@ -75,6 +83,12 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (req.method !== 'POST') fail('not_found', 'API route not found.', 404);
         await shopify.webhook(req);
         return send(res, 200, { ok: true });
+      }
+      if (pathname === '/api/webhooks/whop/shopper') {
+        if (req.method !== 'POST' || url.search) fail('not_found', 'Webhook route not found.', 404);
+        // Raw-body Standard Webhooks authentication, never browser CSRF/session
+        // authority. Intake durably records safe identities before acknowledging.
+        return send(res, 200, await shopperCompletion.webhook(req));
       }
       if (req.method === 'GET' && pathname === '/healthz') return send(res, 200, { ok: true, sourceOnly: true });
       if (req.method === 'GET' && pathname === '/api/public-config') return send(res, 200, {
@@ -270,5 +284,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   server.requestTimeout = 30000;
   server.headersTimeout = 15000;
   server.keepAliveTimeout = 5000;
+  server.once('listening', () => { Promise.resolve(shopperCompletion.start()).catch(() => {}); });
+  server.once('close', () => { Promise.resolve(shopperCompletion.stop()).catch(() => {}); });
   return server;
 }

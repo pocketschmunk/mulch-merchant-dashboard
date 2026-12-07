@@ -112,7 +112,7 @@ function reviewProof(proof, context, cart) {
 /** No constructor I/O, no fabricated merchant session, no default payment adapter.
  * Public router must additionally enforce APP_ORIGIN JSON mutations and token headers.
  */
-export function createShopperCheckout({ pool, models, authority, review, provider, env = {} } = {}) {
+export function createShopperCheckout({ pool, models, authority, review, provider, completion, orderWriteback, env = {} } = {}) {
   const settings = Object.freeze({ ...env });
   const repository = models?.fees?.repository;
   const origin = (() => { try { const url = new URL(settings.APP_ORIGIN); return url.protocol === 'https:' && url.origin === settings.APP_ORIGIN
@@ -374,6 +374,11 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const latest = (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [row.id])).rows[0];
     if (!latest) conflict();
     const saved = known ?? await attempt(latest);
+    if (saved?.payment_id && typeof completion?.enqueueCheckout === 'function') {
+      // Durable work, not a second payment or a Shopify mutation in a GET.
+      // The signed provider webhook independently recovers a missed enqueue.
+      try { await completion.enqueueCheckout(latest.id); } catch { /* Never turn a captured payment into a false failure. */ }
+    }
     let status = saved?.status ?? (timestamp(row.expires_at) <= Date.now() ? 'expired' : 'ready');
     // Only common ledger verified capture + exact collected application fee is success.
     if (status === 'succeeded' && (!saved.counted_at || saved.gross_minor !== String(row.gross_minor) || saved.tax_minor !== String(row.tax_minor)
@@ -392,6 +397,47 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       await engine(row, snapshot).reconcile(saved.id); // GET native original payment/fees only; no owner/cart/lease or POST.
     }
     return publicState(row);
+  }
+  /** Trusted durable queue only. No buyer capability, active browser session,
+   * expired catalog lease or fresh charge/token is required to finish an already
+   * submitted payment. All provider operations here are original-payment reads.
+   */
+  async function reconcileCompletion(job) {
+    for (const key of ['checkoutId', 'attemptId', 'storeId']) uuid(job?.[key]);
+    if (!['whop', 'internal'].includes(job.source) || !/^pay_[A-Za-z0-9]+$/.test(job.paymentId || '')
+      || !/^biz_[A-Za-z0-9]+$/.test(job.accountId || '')) conflict();
+    await ready();
+    const row = (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [job.checkoutId])).rows[0];
+    if (!row || row.store_id !== job.storeId || row.account_id !== job.accountId) conflict();
+    const snapshot = open(row), saved = await attempt(row);
+    if (!saved || saved.id !== job.attemptId || (saved.payment_id && saved.payment_id !== job.paymentId)
+      || !sameHash(saved.request_hash, row.command_hash)) conflict();
+    await ledgerIdentity(row);
+    let failure;
+    try {
+      const service = engine(row, snapshot);
+      if (job.source === 'whop') {
+        if (!['payment.succeeded', 'payment.failed'].includes(job.type) || typeof job.id !== 'string') conflict();
+        const eventResult = await service.webhook({ id: job.id, type: job.type, kind: job.type === 'payment.succeeded' ? 'succeeded' : 'failed',
+          accountId: row.account_id, paymentId: job.paymentId, attemptId: saved.id, storeId: row.store_id });
+        if (eventResult?.duplicate) await service.reconcile(saved.id);
+      } else {
+        if (job.type !== 'mulch.checkout.reconcile' || saved.payment_id !== job.paymentId) conflict();
+        await service.reconcile(saved.id);
+      }
+    } catch (error) { failure = error; }
+    const latest = await attempt(row);
+    // Capture and collected platform-fee evidence are separate. A delayed fee
+    // read must not strand a genuinely paid physical order. The order controller
+    // independently refuses changed identities, totals and refunded payments.
+    let order = { state: 'not_required' };
+    if (latest?.counted_at && typeof orderWriteback?.complete === 'function') order = await orderWriteback.complete(row.id);
+    if (failure) throw failure;
+    const paymentStatus = latest?.status ?? 'unknown';
+    const review = paymentStatus === 'review' || order.state === 'review';
+    return { paymentStatus, orderState: order.state, retry: !review && paymentStatus !== 'failed'
+      && (paymentStatus !== 'succeeded' || order.state !== 'recorded'),
+      ...(review ? { issue: order.state === 'review' ? 'shopify_order_review' : 'payment_fee_review' } : {}) };
   }
   async function pay(id, token, input) {
     object(input, ['confirmationToken'], ['confirmationToken']);
@@ -480,6 +526,6 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     [mac('rate-limit', bucket), window, new Date((window + 2) * seconds * 1000).toISOString()])).rows[0];
     if (!found || found.hits > limit) fail('rate_limited', 'Too many checkout requests. Try again later.', 429);
   }
-  return Object.freeze({ configured, storeInfo, create, authorize, get, pay, chargeForMerchant, checkoutAdapter, rateLimit, schemaReady: () => schemaReady(pool) });
+  return Object.freeze({ configured, storeInfo, create, authorize, get, pay, chargeForMerchant, checkoutAdapter, rateLimit, reconcileCompletion, schemaReady: () => schemaReady(pool) });
 }
 export default createShopperCheckout;

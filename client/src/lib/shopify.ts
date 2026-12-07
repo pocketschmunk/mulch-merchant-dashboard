@@ -37,7 +37,8 @@ export function isCurrentShopifyOperation(current: ShopifyOperationScope, captur
 
 // This is deliberately stricter than the generic payment-provider URL helper.
 // Supply the browser's current origin, or an explicit trusted origin in SSR tests.
-export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expectedOrigin: string): string | null {
+// The fourth argument is ONLY the trusted server begin response's indicator.
+export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expectedOrigin: string, orderWriteRequested: unknown = false): string | null {
   if (typeof value !== 'string' || /[\s\\\u0000-\u001f\u007f]/.test(value) ||
       !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.myshopify\.com$/.test(shopDomain)) return null;
   try {
@@ -57,9 +58,13 @@ export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expected
     if (expected.protocol !== 'https:' || expected.origin !== expectedOrigin || expected.username || expected.password ||
         callback.protocol !== 'https:' || callback.origin !== expected.origin || callback.username || callback.password ||
         callback.pathname !== '/api/shopify/callback' || callback.search || callback.hash) return null;
-    // If a scope list is supplied, it must remain within this read-only integration's permissions.
+    // Exact set, no subsets/duplicates/arbitrary write scopes. A URL/query flag
+    // cannot opt in; only an explicit boolean from the server begin response can.
     const scope = url.searchParams.get('scope');
-    if (scope !== null && (!scope || scope.split(',').some(item => !['read_products', 'read_orders'].includes(item)))) return null;
+    const expectedScopes = orderWriteRequested === true ? ['read_products', 'read_orders', 'write_orders'] : ['read_products', 'read_orders'];
+    const suppliedScopes = scope?.split(',');
+    if (!suppliedScopes || suppliedScopes.length !== expectedScopes.length || new Set(suppliedScopes).size !== expectedScopes.length
+      || expectedScopes.some(item => !suppliedScopes.includes(item))) return null;
     return value; // Continue to the exact trusted server URL; never construct a checkout fallback.
   } catch { return null; }
 }
@@ -73,10 +78,10 @@ export function canSyncShopify(status: ShopifyStatus | null, busy = false): bool
 export async function startShopifyAuthorization(api: Requester, store: ShopifyStore, csrf: string, expectedOrigin: string, credentials?: ShopifyAppCredentials): Promise<string> {
   const { id, shopDomain } = store;
   const pair = credentials ? shopifyCredentialPair(credentials, true) : undefined;
-  const response = await api<{ url?: unknown; state?: string }>(storePath(id, 'connections/shopify'), {
+  const response = await api<{ url?: unknown; state?: string; orderWriteRequested?: unknown }>(storePath(id, 'connections/shopify'), {
     method: 'POST', csrf, body: { shopDomain, ...pair },
   });
-  const safe = safeShopifyOAuthUrl(response.url, shopDomain, expectedOrigin);
+  const safe = safeShopifyOAuthUrl(response.url, shopDomain, expectedOrigin, response.orderWriteRequested);
   if (response.state !== 'authorization_pending' || !safe) {
     throw new Error('The server did not return a valid Shopify authorization URL for this store. No redirect was opened.');
   }

@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AppError, fail } from './security.js';
-import { API_VERSION, SCOPES, exactShop } from './shopify-security.js';
+import { API_VERSION, SCOPES, PAID_ORDER_SCOPES, exactShop } from './shopify-security.js';
 
 export const SHOP_QUERY = `query MulchShopIdentity {
   shop { id myshopifyDomain }
@@ -32,11 +32,14 @@ const MESSAGES = Object.freeze({
   shopify_sync_deadline: 'The bounded Shopify sync deadline was reached. Previous completed snapshots were preserved.',
   shopify_scope_invalid: 'Shopify must grant exactly read_products and read_orders.',
   shopify_identity_invalid: 'Shopify did not verify the exact bound shop identity.',
+  shopify_order_outcome_unknown: 'The Shopify order outcome is unknown. Reconcile the original order reference; do not retry creation.',
+  shopify_order_rejected: 'Shopify rejected the order without creating it. The original paid checkout requires review.',
 });
-export function providerFail(code = 'shopify_provider_unavailable') { fail(code, MESSAGES[code] || MESSAGES.shopify_provider_unavailable, code === 'shopify_provider_unavailable' ? 503 : 409); }
+const PAID_SCOPE_MESSAGE = 'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.';
+export function providerFail(code = 'shopify_provider_unavailable', expected) { fail(code, code === 'shopify_scope_invalid' && expected === PAID_ORDER_SCOPES ? PAID_SCOPE_MESSAGE : MESSAGES[code] || MESSAGES.shopify_provider_unavailable, code === 'shopify_provider_unavailable' ? 503 : 409); }
 export function safeProviderError(error) {
   const code = error instanceof AppError && Object.hasOwn(MESSAGES, error.code) ? error.code : 'shopify_provider_unavailable';
-  return new AppError(code, MESSAGES[code], code === 'shopify_provider_unavailable' ? 503 : 409);
+  return new AppError(code, code === 'shopify_scope_invalid' && error.message === PAID_SCOPE_MESSAGE ? PAID_SCOPE_MESSAGE : MESSAGES[code], code === 'shopify_provider_unavailable' ? 503 : 409);
 }
 export function remaining(deadline) {
   const ms = deadline - Date.now();
@@ -134,24 +137,96 @@ export function createProvider(config, transport) {
     }
     providerFail();
   }
-  return { oauth, read };
+  async function createOrder(shop, token, variables, deadline) {
+    if (config.orderWriteRequested !== true) fail('shopify_order_write_disabled', 'Shopify paid-order writes require explicit configuration and owner authorization.', 409);
+    const copied = paidOrderVariables(variables);
+    remaining(deadline);
+    // Deliberately NOT read(): one SDK request, retries:0, including timeout,
+    // throttling and 5xx. Shopify may have committed before the response failed.
+    let result;
+    try { result = await graphql(shop, token, ORDER_CREATE_MUTATION, copied, deadline); }
+    catch { providerFail('shopify_order_outcome_unknown'); }
+    if (result?.errors && (!Array.isArray(result.errors) || result.errors.length)) providerFail('shopify_order_outcome_unknown');
+    const payload = result?.data?.orderCreate;
+    if (!payload || !Array.isArray(payload.userErrors)) providerFail('shopify_order_outcome_unknown');
+    if (payload.userErrors.length) {
+      if (payload.order === null) return { order: null, userErrors: [{ message: MESSAGES.shopify_order_rejected }] };
+      providerFail('shopify_order_outcome_unknown');
+    }
+    if (!/^gid:\/\/shopify\/Order\/[1-9][0-9]{0,31}$/.test(payload.order?.id || '')) providerFail('shopify_order_outcome_unknown');
+    // The fixed selection has no customer data. Drop unexpected injected fields
+    // as well; neither token material nor raw provider/user error text escapes.
+    const order = { id: payload.order.id };
+    for (const key of ['name', 'currencyCode', 'displayFinancialStatus', 'displayFulfillmentStatus', 'sourceIdentifier']) {
+      if (!Object.hasOwn(payload.order, key)) continue;
+      const value = payload.order[key];
+      if (value !== null && (typeof value !== 'string' || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value))) providerFail('shopify_order_outcome_unknown');
+      order[key] = value;
+    }
+    for (const key of ['totalPriceSet', 'totalTaxSet']) {
+      if (!Object.hasOwn(payload.order, key)) continue;
+      const money = payload.order[key]?.shopMoney;
+      if (typeof money?.amount !== 'string' || !/^[0-9]{1,20}(?:\.[0-9]{1,20})?$/.test(money.amount)
+        || typeof money.currencyCode !== 'string' || !/^[A-Z]{3}$/.test(money.currencyCode)) providerFail('shopify_order_outcome_unknown');
+      order[key] = { shopMoney: { amount: money.amount, currencyCode: money.currencyCode } };
+    }
+    return { order, userErrors: [] };
+  }
+  return { oauth, read, createOrder };
 }
-export function grantedScopes(value) {
+// Official 2026-10 contract: write_orders + offline token; inventory/receipt
+// options are explicit because the API's default inventoryBehaviour is BYPASS.
+// https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/orderCreate
+// https://shopify.dev/docs/api/admin-graphql/2026-10/input-objects/OrderCreateOptionsInput
+export const ORDER_CREATE_MUTATION = `mutation MulchPaidOrderCreate($order: OrderCreateOrderInput!, $options: OrderCreateOptionsInput!) {
+  orderCreate(order: $order, options: $options) {
+    order { id name currencyCode displayFinancialStatus displayFulfillmentStatus sourceIdentifier
+      totalPriceSet { shopMoney { amount currencyCode } }
+      totalTaxSet { shopMoney { amount currencyCode } }
+    }
+    userErrors { field code message }
+  }
+}`;
+export function paidOrderVariables(value) {
+  const invalid = () => fail('shopify_order_input_invalid', 'Use bounded orderCreate variables with inventory policy enforcement, no receipts and no fulfillment.', 400);
+  const plain = item => item && Object.getPrototypeOf(item) === Object.prototype;
+  if (!plain(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, 'order') || !Object.hasOwn(value, 'options')
+    || !plain(value.order) || !plain(value.options)) invalid();
+  const options = value.options;
+  if (Object.keys(options).length !== 3 || options.inventoryBehaviour !== 'DECREMENT_OBEYING_POLICY'
+    || options.sendReceipt !== false || options.sendFulfillmentReceipt !== false) invalid();
+  if (Object.hasOwn(value.order, 'fulfillment') || Object.hasOwn(value.order, 'fulfillments')
+    || Object.hasOwn(value.order, 'fulfillmentStatus')) invalid();
+  let copied;
+  try {
+    const encoded = JSON.stringify(value);
+    if (encoded.length > 131072) invalid();
+    copied = JSON.parse(encoded);
+  } catch { invalid(); }
+  // Check the serialized form too; do not trust a custom toJSON projection.
+  if (!plain(copied?.order) || !plain(copied?.options) || Object.keys(copied).length !== 2
+    || Object.keys(copied.options).length !== 3 || copied.options.inventoryBehaviour !== 'DECREMENT_OBEYING_POLICY'
+    || copied.options.sendReceipt !== false || copied.options.sendFulfillmentReceipt !== false
+    || ['fulfillment', 'fulfillments', 'fulfillmentStatus'].some(key => Object.hasOwn(copied.order, key))) invalid();
+  return copied;
+}
+export function grantedScopes(value, expected = SCOPES) {
+  if (expected !== SCOPES && expected !== PAID_ORDER_SCOPES) providerFail('shopify_scope_invalid');
   const list = typeof value === 'string' ? value.split(',').map(scope => scope.trim()) : value;
-  if (!Array.isArray(list) || list.length !== SCOPES.length || new Set(list).size !== SCOPES.length || SCOPES.some(scope => !list.includes(scope))) providerFail('shopify_scope_invalid');
-  return [...SCOPES];
+  if (!Array.isArray(list) || list.length !== expected.length || new Set(list).size !== expected.length || expected.some(scope => !list.includes(scope))) providerFail('shopify_scope_invalid', expected);
+  return [...expected];
 }
-export function tokenPair(value) {
+export function tokenPair(value, expected = SCOPES) {
   const token = item => typeof item === 'string' && /^[\x21-\x7e]{1,4096}$/.test(item);
   const duration = item => Number.isSafeInteger(item) && item >= 60 && item <= 366 * 86400;
   if (!value || !token(value.access_token) || !token(value.refresh_token) || !duration(value.expires_in) || !duration(value.refresh_token_expires_in) || value.associated_user || value.associated_user_scope) providerFail('shopify_reauthorization_required');
-  const scopes = grantedScopes(value.scope);
+  const scopes = grantedScopes(value.scope, expected);
   const issued = Date.now();
   return { access: value.access_token, refresh: value.refresh_token, accessExpires: new Date(issued + value.expires_in * 1000), refreshExpires: new Date(issued + value.refresh_token_expires_in * 1000), scopes };
 }
-export function shopIdentity(data, expected) {
+export function shopIdentity(data, expected, scopesExpected = SCOPES) {
   if (!data?.shop || typeof data.shop.id !== 'string' || !/^gid:\/\/shopify\/Shop\/[0-9]{1,32}$/.test(data.shop.id) || data.shop.myshopifyDomain !== expected) providerFail('shopify_identity_invalid');
-  const scopes = grantedScopes(data.currentAppInstallation?.accessScopes?.map(scope => scope.handle));
+  const scopes = grantedScopes(data.currentAppInstallation?.accessScopes?.map(scope => scope.handle), scopesExpected);
   return { id: data.shop.id, scopes };
 }
 function string(value, maximum = 300) {

@@ -3,6 +3,9 @@ import { fail } from './security.js';
 
 export const API_VERSION = '2026-10';
 export const SCOPES = Object.freeze(['read_products', 'read_orders']);
+export const PAID_ORDER_SCOPES = Object.freeze([...SCOPES, 'write_orders']);
+const orderWriteConfiguration = env => ({ orderWriteRequested: env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true',
+  scopes: env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true' ? PAID_ORDER_SCOPES : SCOPES });
 export const TEST_SHOP = 'mulch-integration-test.myshopify.com';
 export const digest = value => createHash('sha256').update(value).digest('hex');
 export const opaque = () => randomBytes(32).toString('base64url');
@@ -28,7 +31,7 @@ export function shopifyConfiguration(env = {}) {
     if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return { configured: false };
     const key = Buffer.from(encoded, 'base64');
     if (key.length !== 32 || key.toString('base64') !== encoded || key.equals(Buffer.alloc(32)) || encoded === secret) return { configured: false };
-    return { configured: true, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks`, clientId, secret, key };
+    return { configured: true, origin: origin.origin, callback: `${origin.origin}/api/shopify/callback`, webhook: `${origin.origin}/api/shopify/webhooks`, clientId, secret, key, ...orderWriteConfiguration(env) };
   } catch { return { configured: false }; }
 }
 function merchantConfiguration(env) {
@@ -43,7 +46,7 @@ function merchantConfiguration(env) {
     if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return base;
     const key = Buffer.from(encoded, 'base64');
     if (key.length !== 32 || key.toString('base64') !== encoded || key.equals(Buffer.alloc(32))) return base;
-    return { ...base, configured: true, paidOwned: allowed === 'paid-owned', key };
+    return { ...base, configured: true, paidOwned: allowed === 'paid-owned', key, ...orderWriteConfiguration(env) };
   } catch { return disabled; }
 }
 export function requireConfigured(config) {

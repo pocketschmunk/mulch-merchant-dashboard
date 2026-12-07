@@ -51,7 +51,8 @@ test('billing adds only selected-store identity and durable dates; Standard/Prem
   for (const plan of ['standard', 'premium']) {
     const paid = new Date('2030-01-01T00:00:00Z'); const verified = new Date('2029-12-01T00:01:00Z');
     const result = models.billing({ ...row, plan, paid_until: paid, verification_expires_at: verified, payment_id: 'private', provider_membership_id: 'private' });
-    assert.deepEqual(Object.keys(result).sort(), ['storeId', 'paidAccessUntil', 'verificationExpiresAt', 'plan', 'planStatus', 'plans', 'features'].sort());
+    assert.deepEqual(Object.keys(result).sort(), ['storeId', 'paidAccessUntil', 'verificationExpiresAt', 'accessSource', 'plan', 'planStatus', 'plans', 'features'].sort());
+    assert.equal(result.accessSource, 'paid-membership');
     assert.equal(result.storeId, row.id); assert.equal(result.paidAccessUntil, paid.toISOString());
     assert.equal(result.verificationExpiresAt, verified.toISOString()); assert.equal(result.planStatus, 'active');
     assert.equal(result.features.customerSubscriptions, plan === 'premium');

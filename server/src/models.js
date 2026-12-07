@@ -231,9 +231,15 @@ export class Models {
       ...(row.plan === 'premium' ? { mrrMinor: '0', subscribers: 0, churn: null, upcomingRenewals: [] } : {}) };
   }
   async orders(row) {
-    const result = await this.pool.query(`SELECT id,order_reference,status,gross_minor,refunded_minor,counted_at
+    const result = await this.pool.query(`SELECT id,order_reference,status,payment_id,gross_minor,refunded_minor,fee_minor,actual_fee_minor,counted_at
       FROM mulch_fee_attempts WHERE store_id=$1 AND counted_at IS NOT NULL ORDER BY counted_at DESC,id LIMIT 100`, [row.id]);
-    return result.rows.map(item => ({ id: item.id, orderReference: item.order_reference, status: item.status, grossMinor: item.gross_minor, refundedMinor: item.refunded_minor, paidAt: date(item.counted_at), source: 'verified-fee-ledger', shopifyFulfillmentVerified: false }));
+    const linked = typeof this.orderWriteback?.forAttempts === 'function'
+      ? await this.orderWriteback.forAttempts(row.id, result.rows.map(item => item.id)) : {};
+    return result.rows.map(item => ({ id: item.id, orderReference: item.order_reference, status: item.status,
+      paymentId: item.payment_id, grossMinor: item.gross_minor, refundedMinor: item.refunded_minor,
+      expectedFeeMinor: item.fee_minor, collectedFeeMinor: item.actual_fee_minor,
+      paidAt: date(item.counted_at), source: 'verified-fee-ledger', shopifyFulfillmentVerified: false,
+      shopifyOrder: linked[item.id] ?? { state: 'not_recorded', inventoryPolicy: 'shopify', fulfillmentSource: 'shopify' } }));
   }
   billing(row) {
     const administrator = row.owner_admin_access === true;

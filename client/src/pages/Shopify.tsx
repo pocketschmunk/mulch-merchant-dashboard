@@ -32,16 +32,17 @@ export function ShopifyOrdersTable({ items }: { items: ShopifyOrder[] }) {
 }
 
 export function ShopifyMerchantAppGuide({ app }: { app: NonNullable<ShopifyStatus['merchantApp']> }) {
+  const paidOrders = app.scopes.includes('write_orders');
   return <div className="stack">
-    <h3>Create this store’s Shopify app</h3>
+    <h3>{paidOrders && app.saved ? 'Update this store’s saved Shopify app' : 'Create this store’s Shopify app'}</h3>
     <p className="muted">Each merchant creates their own app in their store’s organization. This is not a shared Mulch App Store app.</p>
-    <Notice>Use a new, dedicated read-only app for this Shopify store. Do not reuse a checkout, sandbox or shared app, or credentials from another store. Leave existing checkout and sandbox apps unchanged.</Notice>
+    <Notice>{paidOrders ? 'Use this store’s dedicated Mulch Dashboard Sync app. If already connected, update that same app and reconnect with the saved credentials; do not create a replacement app or change another store’s apps.' : 'Use a new, dedicated read-only app for this Shopify store. Do not reuse a checkout, sandbox or shared app, or credentials from another store. Leave existing checkout and sandbox apps unchanged.'}</Notice>
     <p className="muted">The same onboarding works for test and production stores. Repeat it with each store’s own app and authorization; never copy a test connection or its credentials to another store.</p>
     <ol>
       <li>Open this store’s Shopify Admin and its <strong>Dev Dashboard</strong>.</li>
-      <li>Select <strong>Create app → Start from Dev Dashboard</strong>. Name it <strong>Mulch Dashboard Sync</strong> and confirm it belongs to this store’s organization.</li>
+      <li>{paidOrders && app.saved ? <>Open the saved <strong>Mulch Dashboard Sync</strong> app for this store.</> : <>Select <strong>Create app → Start from Dev Dashboard</strong>. Name it <strong>Mulch Dashboard Sync</strong> and confirm it belongs to this store’s organization.</>}</li>
       <li>Create a version. Set <strong>App URL</strong> to the Mulch Render application origin below, and turn <strong>Embedded app OFF</strong>.</li>
-      <li>Set the access scopes to <strong>read_products</strong> and <strong>read_orders</strong> only, with no optional scopes. The existing read-only adapter uses Shopify API <strong>2026-10</strong>.</li>
+      <li>Set the access scopes to <strong>read_products</strong>, <strong>read_orders</strong>{paidOrders && <> and <strong>write_orders</strong></>} only, with no optional scopes. The adapter uses Shopify API <strong>2026-10</strong>.</li>
       <li>Add the <strong>callback / redirect URL</strong> below, then <strong>Release</strong> the version.</li>
       <li>Return to Mulch, confirm the bound shop domain, choose <strong>Enter app credentials</strong>, enter the app’s Client ID and Client Secret, and select <strong>Connect Shopify</strong>. Approve Shopify OAuth for this same store in this tab.</li>
     </ol>
@@ -53,7 +54,7 @@ export function ShopifyMerchantAppGuide({ app }: { app: NonNullable<ShopifyStatu
         <input readOnly autoComplete="off" value={app.callbackUrl} placeholder="Callback URL unavailable" onFocus={event => event.currentTarget.select()} />
       </Field>
     </div>
-    <p className="fine-print">This connector does not automatically install storefront scripts, write production orders or activate customer payments. Authorization does not enable native Shopify checkout.</p>
+    <p className="fine-print">{paidOrders ? 'The additional order permission allows the separate completion controller to record verified external paid checkouts, using Shopify inventory policy and leaving fulfillment to Shopify. Granting it does not activate customer payments or prove an order has been recorded.' : 'This connector does not automatically install storefront scripts, write production orders or activate customer payments.'} Authorization does not enable native Shopify checkout.</p>
   </div>;
 }
 
@@ -70,9 +71,11 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
   const revoked = status && ['revoked', 'uninstalled', 'reauthorization_required'].includes(status.status);
   const redacted = status?.status === 'redacted';
   const partial = status?.sync.state === 'partial' || status?.sync.truncated === true;
-  const scopeError = status?.sync.message === 'Shopify must grant exactly read_products and read_orders.';
-  const readOnlyConnected = status?.connected === true && status.status === 'connected' && status.scopes.length === 2
-    && new Set(status.scopes).size === 2 && status.scopes.includes('read_products') && status.scopes.includes('read_orders');
+  const paidOrders = status?.orderWriteRequested === true;
+  const scopeError = status?.sync.message === 'Shopify must grant exactly read_products and read_orders.' || status?.sync.message === 'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.';
+  const expectedScopes = paidOrders ? ['read_products', 'read_orders', 'write_orders'] : ['read_products', 'read_orders'];
+  const readOnlyConnected = status?.connected === true && status.status === 'connected' && status.scopes.length === expectedScopes.length
+    && new Set(status.scopes).size === expectedScopes.length && expectedScopes.every(scope => status.scopes.includes(scope));
   const restoredAuthorization = scopeError && readOnlyConnected;
   const failed = status && ['error', 'failed'].includes(status.sync.state) && !restoredAuthorization;
   const incompatibleApp = scopeError && !restoredAuthorization;
@@ -94,7 +97,8 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           : !status.configured && <Notice>Shopify authorization is not configured on the server. Connection and sync are unavailable; no ownership has been verified.</Notice>}
         {revoked && <Notice error>Shopify access has expired, been revoked or the app was uninstalled. Reconnect before requesting another sync.</Notice>}
         {redacted && <Notice error>This Shopify connection was redacted. Authorization and sync are disabled for this binding.</Notice>}
-        {incompatibleApp && <Notice error>This app does not match the required read-only permissions. Use a separate dedicated app, enter both of its credentials and start a fresh authorization. Do not remove permissions from an existing checkout or sandbox app.</Notice>}
+        {incompatibleApp && <Notice error>{paidOrders ? 'The saved app needs the reviewed paid-order permissions. Update this same dedicated app to read_products, read_orders and write_orders, then reconnect using its saved credentials.' : 'This app does not match the required read-only permissions. Use a separate dedicated app, enter both of its credentials and start a fresh authorization. Do not remove permissions from an existing checkout or sandbox app.'}</Notice>}
+        {paidOrders && !status.scopes.includes('write_orders') && <Notice>Paid-order recording is awaiting Shopify consent. Release the same dedicated app version with write_orders, then reconnect to approve the additional permission. Customer payments remain separately controlled.</Notice>}
         {status.status === 'authorization_pending' && <Notice>Authorization is pending. Only a fresh server status after the authenticated callback can confirm connection.</Notice>}
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
       {app && <ShopifyMerchantAppGuide app={app} />}
@@ -105,12 +109,12 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           </Field>
           {app.saved ? <>
             <div className="data-row"><span>Saved app Client ID (public)</span><strong>{app.clientId || 'Not reported'}</strong></div>
-            <Notice>Reconnect using the saved app by leaving both credential fields blank. To replace credentials, enter both fields from the same owner-approved dedicated read-only app for this store using Replace app credentials. The saved Client Secret is never returned or refilled.</Notice>
-          </> : <Notice>A first connection requires both your dedicated read-only app’s Client ID and Client Secret.</Notice>}
+            <Notice>Reconnect using the saved app by leaving both credential fields blank. To replace credentials, enter both fields from the same owner-approved dedicated {paidOrders ? 'Mulch' : 'read-only'} app for this store using Replace app credentials. The saved Client Secret is never returned or refilled.</Notice>
+          </> : <Notice>A first connection requires both your dedicated {paidOrders ? 'Mulch' : 'read-only'} app’s Client ID and Client Secret.</Notice>}
           {!credentialsOpen ? <button type="button" className="button" disabled={busy || !app.ready || !status?.configured || redacted} onClick={onOpenCredentials}>{app.saved ? 'Replace app credentials' : 'Enter app credentials'}</button> : <>
           <p className="fine-print">Enter Shopify app credentials manually. These are API credentials, not your Mulch sign-in email and password. Browser login autofill is not used.</p>
           <div className="form-grid" data-1p-ignore="true" data-lpignore="true" data-bwignore="true">
-            <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint="Use this store’s dedicated read-only app Client ID, not your Mulch email or a checkout/sandbox app ID. Saved IDs are not inserted into this input.">
+            <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint={`Use this store’s dedicated ${paidOrders ? 'Mulch' : 'read-only'} app Client ID, not your Mulch email or a checkout/sandbox app ID. Saved IDs are not inserted into this input.`}>
               <input name="mulch-shopify-app-public-id" autoComplete="off" autoCapitalize="none" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientSecret.trim()} value={clientId} onChange={event => onClientId?.(event.target.value)} />
             </Field>
             <Field label={app.saved ? 'Replacement Client Secret' : 'Client Secret'} hint="Sent only in the CSRF-protected request body. Typed credentials are cleared on submission or store change, not saved in browser storage.">
@@ -125,7 +129,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           <button type="button" className="button" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>
         </div>
       </form>
-      <p className="fine-print">Continue in this tab to this store’s Shopify authorization screen. A submitted domain or OAuth return query is not proof of connection. Settings sync is explicit and bounded; dashboard sales views also refresh while visible. No unattended worker runs.</p>
+      <p className="fine-print">Continue in this tab to this store’s Shopify authorization screen. A submitted domain or OAuth return query is not proof of connection. Settings sync is explicit and bounded; dashboard sales views also refresh while visible. No unattended snapshot-import worker runs. Verified shopper-payment completion uses a separate durable queue when explicitly configured.</p>
     </Panel>
     {status && <Panel title="Read-only sync evidence">
       <div className="metrics compact">
@@ -138,7 +142,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
       {partial && <Notice>Partial sync: the bounded import did not establish a complete snapshot. Counts and rows may cover only part of the eligible records.</Notice>}
       {failed && <Notice error>Shopify sync failed. Previously saved snapshots, if shown, are not evidence of a successful current refresh.</Notice>}
       {status.sync.message && !restoredAuthorization && <Notice error={!!failed}>{status.sync.message}</Notice>}
-      <p className="muted">These snapshots do not contribute to Mulch-verified collected revenue, paid-order counts or fees. Shopify-reported sales appear separately on Home and Analytics. No order writes, payment activation or fulfillment verification are performed.</p>
+      <p className="muted">These snapshots do not contribute to Mulch-verified collected revenue, paid-order counts or fees. Shopify-reported sales appear separately on Home and Analytics. No order writes, payment activation or fulfillment verification are performed by this snapshot import.</p>
       <a className="button small" href="/dashboard/analytics/orders">View Shopify sales and orders</a>
     </Panel>}
     <Panel title="Shopify products · read-only">

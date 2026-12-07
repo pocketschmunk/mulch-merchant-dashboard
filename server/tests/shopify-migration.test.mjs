@@ -32,7 +32,8 @@ test('explicit Node migration entry point installs additive schema then starts r
     assert.ok(output.includes('listener ready'), output);
     const installed = await pool.query("SELECT (SELECT count(*) FROM mulch_schema_migrations WHERE version=3) AS version_rows, (SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'mulch_shopify_%') AS table_count");
     assert.equal(Number(installed.rows[0].version_rows), 1);
-    assert.equal(Number(installed.rows[0].table_count), 7);
+    // Later additive app-credential migrations can coexist in the shared isolated cluster.
+    assert.ok(Number(installed.rows[0].table_count) >= 7);
     const health = await fetch(`http://127.0.0.1:${port}/healthz`);
     assert.equal(health.status, 200);
     const privateRoute = await fetch(`http://127.0.0.1:${port}/api/stores`);

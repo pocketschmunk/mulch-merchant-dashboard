@@ -61,7 +61,7 @@ class NativeFixture extends WhopProvider {
   async payment(id) { this.paymentReads.push({ id, accountId: this.native.payments.get(id)?.account_id }); const value = await this.native.payment(id); return { ...value, client_secret: 'SECRET_FIXTURE_3DS' }; }
   async applicationFee(id) { return this.native.applicationFee(id); }
 }
-function fixture(extraEnv = {}) {
+function fixture(extraEnv = {}, extraDeps = {}) {
   const env = { ...live, ...extraEnv }, row = { id: randomUUID(), owner_id: randomUUID(), name: 'Fixture Store', shop_domain: 'fixture.myshopify.com', country: 'US', plan: 'standard', consent: true };
   const binding = { storeId: row.id, ownerId: row.owner_id, shopDomain: row.shop_domain, shopId: 'gid://shopify/Shop/123', accountId: 'biz_Fixture',
     parentAccountId: parent, email: 'merchant@example.test', registeredCountry: 'US', expiresAt: Date.now() + 600000 };
@@ -113,7 +113,7 @@ function fixture(extraEnv = {}) {
     } }; return work(context); } };
   const review = { async current() { return clone(reviewed); }, async verify(r, c, b) { if (!reviewed.enabled || reviewed.account_id !== b.accountId) throw new FeeError('review_required', 'Review revoked.', 409);
     return { approved: true, storeId: r.id, ownerId: r.owner_id, shopId: b.shopId, accountId: b.accountId, productId: c.productId, reference: `shopper-review:${reviewed.id}`, expiresAt: reviewed.expires_at }; } };
-  const provider = new NativeFixture(env), deps = { pool, models, authority, review, provider, env };
+  const provider = new NativeFixture(env), deps = { pool, models, authority, review, provider, env, ...extraDeps };
   const checkout = createShopperCheckout(deps);
   const input = { requestId: randomUUID(), items: [{ variantId: node.id, quantity: 1 }], billing: { email: 'BUYER_PRIVATE@example.test', name: 'Buyer Private Name',
     address: { country: 'US', state: 'CA', postal_code: '94105', city: 'San Francisco', line1: '99 Private Buyer Street' } },
@@ -145,6 +145,58 @@ test('create -> capability -> actual shared engine -> verified gross and native 
   for (const secret of ['BUYER_PRIVATE', 'buyer_private', 'Buyer Private Name', '99 Private Buyer Street', 'ctok_Fixture', 'SECRET_FIXTURE_3DS', created.token]) assert.equal(persisted.includes(secret), false, secret);
   assert.equal(JSON.stringify(result).includes('biz_'), false);
   assert.ok(f.state.sql.filter(q => q.sql.startsWith('UPDATE mulch_fee_stores')).every(q => !/(lifetime_minor|earned_basis_points|pending_attempt_id|fee_review_required)=/.test(q.sql)));
+});
+
+test('submitted payment queues completion by original checkout ID; status GET creates no order or additional payment', async () => {
+  const queued = []; let orders = 0;
+  const f = fixture({}, { completion: { async enqueueCheckout(id) { queued.push(id); } },
+    orderWriteback: { async complete() { orders++; return { state: 'recorded' }; } } });
+  const created = await f.checkout.create(f.row.id, f.input);
+  await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' });
+  await f.checkout.get(created.id, created.token);
+  assert.ok(queued.length >= 2); assert.ok(queued.every(id => id === created.id));
+  assert.equal(orders, 0); assert.equal(f.provider.native.chargeCount, 1);
+});
+
+test('a completion-queue outage does not turn a captured payment into a false failure or repeat the charge', async () => {
+  const f = fixture({}, { completion: { async enqueueCheckout() { throw new Error('PRIVATE_QUEUE_FAILURE'); } } });
+  const result = await paid(f);
+  assert.equal(result.status, 'succeeded'); assert.equal(f.provider.native.chargeCount, 1);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_QUEUE_FAILURE/);
+});
+
+test('trusted completion refreshes only original payment and records its order without buyer session or current catalog lease', async () => {
+  const completed = [];
+  const f = fixture({}, { orderWriteback: { async complete(id) { completed.push(id); return { state: 'recorded' }; } } });
+  const result = await paid(f), a = [...f.ledger.attempts.values()][0];
+  const before = { reads: f.state.nativeReads, tokens: f.provider.tokenReads, quotes: f.provider.native.quoteCalls.length };
+  f.state.noAuthority = true; f.node.price = '999.00'; f.reviewed.enabled = false;
+  const job = { id: 'internal-synthetic', source: 'internal', type: 'mulch.checkout.reconcile', checkoutId: result.id,
+    attemptId: a.id, storeId: f.row.id, accountId: f.binding.accountId, paymentId: a.payment_id };
+  assert.deepEqual(await f.checkout.reconcileCompletion(job), { paymentStatus: 'succeeded', orderState: 'recorded', retry: false });
+  assert.deepEqual(completed, [result.id]); assert.equal(f.provider.native.chargeCount, 1);
+  assert.equal(f.state.nativeReads, before.reads); assert.equal(f.provider.tokenReads, before.tokens);
+  assert.equal(f.provider.native.quoteCalls.length, before.quotes);
+  for (const changed of [{ accountId: 'biz_Foreign' }, { paymentId: 'pay_Foreign' }, { attemptId: randomUUID() }, { storeId: randomUUID() }]) {
+    await assert.rejects(() => f.checkout.reconcileCompletion({ ...job, ...changed }), error => error.code === 'shopper_checkout_changed');
+  }
+  assert.equal(completed.length, 1);
+});
+
+test('unpaid original payment never invokes order creation; fee collection can be pending independently from paid order recording', async () => {
+  let orders = 0;
+  const f = fixture({}, { orderWriteback: { async complete() { orders++; return { state: 'recorded' }; } } });
+  f.provider.native.pending = true;
+  const result = await paid(f), a = [...f.ledger.attempts.values()][0];
+  const job = { id: 'internal-synthetic', source: 'internal', type: 'mulch.checkout.reconcile', checkoutId: result.id,
+    attemptId: a.id, storeId: f.row.id, accountId: f.binding.accountId, paymentId: a.payment_id };
+  const waiting = await f.checkout.reconcileCompletion(job);
+  assert.equal(waiting.paymentStatus, 'pending'); assert.equal(waiting.orderState, 'not_required'); assert.equal(orders, 0);
+  const native = f.provider.native.payments.get(a.payment_id); native.status = 'paid'; native.paid_at = new Date().toISOString();
+  f.provider.native.feePending = true;
+  const captured = await f.checkout.reconcileCompletion(job);
+  assert.equal(captured.paymentStatus, 'pending'); assert.equal(captured.orderState, 'recorded'); assert.equal(captured.retry, true);
+  assert.equal(orders, 1); assert.equal(f.provider.native.chargeCount, 1); assert.equal(a.actual_fee_minor, undefined);
 });
 
 test('idempotent create uses original encrypted cart and performs no requote or owner/native refresh; changed body conflicts', async () => {

@@ -18,12 +18,20 @@ export function SubscriptionMetrics({ analytics }: { analytics: Analytics }) {
 }
 export function OrderTable({ items }: { items: Order[] }) {
   return <div className="table-scroll"><table>
-    <thead><tr><th>Order reference</th><th>Status</th><th>Captured gross</th><th>Refunded</th><th>Paid at</th><th>Evidence</th></tr></thead>
+    <thead><tr><th>Order reference</th><th>Status</th><th>Captured gross</th><th>Mulch fee</th><th>Refunded</th><th>Shopify order</th><th>Paid at</th><th>Evidence</th></tr></thead>
     <tbody>{items.map(item => <tr key={item.id}>
       <td>{item.orderReference || item.id}</td><td>{item.status}</td>
-      <td>{money(item.grossMinor)}</td><td>{money(item.refundedMinor)}</td><td>{item.paidAt || 'Not reported'}</td>
+      <td>{money(item.grossMinor)}</td>
+      <td>{item.collectedFeeMinor != null ? money(item.collectedFeeMinor) : 'Collection not yet verified'}
+        {item.expectedFeeMinor != null && <><br /><small>Expected: {money(item.expectedFeeMinor)}</small></>}</td>
+      <td>{money(item.refundedMinor)}</td>
+      <td>{item.shopifyOrder?.state === 'recorded' ? <>{item.shopifyOrder.shopifyOrderName || item.shopifyOrder.shopifyOrderId}<br /><small>Recorded · inventory managed by Shopify</small></>
+        : item.shopifyOrder?.state === 'review' ? 'Needs order review — do not repay'
+        : item.shopifyOrder?.state === 'unknown' || item.shopifyOrder?.state === 'submitting' ? 'Reconciling original order — do not repay'
+        : 'Not yet recorded in Shopify'}</td>
+      <td>{item.paidAt || 'Not reported'}</td>
       <td>{item.source === 'verified-fee-ledger' ? 'Verified fee ledger' : 'Source not reported'}<br />
-        {item.shopifyFulfillmentVerified === true ? 'Shopify fulfillment verified' : 'Shopify sync unverified'}</td>
+        {item.shopifyFulfillmentVerified === true ? 'Shopify fulfillment verified' : item.shopifyOrder?.state === 'recorded' ? 'Fulfillment handled in Shopify; not verified here' : 'Shopify sync unverified'}</td>
     </tr>)}</tbody>
   </table></div>;
 }

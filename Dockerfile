@@ -11,6 +11,7 @@ COPY server ./server
 COPY fee-service/src ./fee-service/src
 COPY fee-service/migrations ./fee-service/migrations
 COPY tools ./tools
+COPY storefront ./storefront
 RUN pnpm build
 USER node
 EXPOSE 3000

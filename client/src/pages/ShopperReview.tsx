@@ -2,6 +2,7 @@ import * as React from 'react';
 import type { Requester } from '../lib/api';
 import { describeError, storePath } from '../lib/api';
 import { Panel, Field, Notice } from '../components/UI';
+import { StorefrontConnectorInstall } from './StorefrontConnector';
 type Review = { id: string; storeId: string; accountId: string; productId: string; taxCodeId: string; taxMode: string; allowedVariants: string[]; shippingResourceId: string; shippingVersion: number; expiresAt: string };
 type Status = { sourceImplemented: boolean; schemaReady: boolean; canApprove: boolean; review: Review | null; storefrontUrl: string; message: string };
 export function ShopperReview({ storeId, csrf, api }: { storeId: string; csrf: string; api: Requester }) {
@@ -42,6 +43,7 @@ export function ShopperReview({ storeId, csrf, api }: { storeId: string; csrf: s
       <Field label="Portable storefront URL" hint="Use this URL in the Liquid connector. It is not a native Shopify checkout replacement until the connector is installed and reviewed."><input readOnly value={status.storefrontUrl} /></Field>
       <p className="muted">{status.message}</p>
       {status.review && <p className="fine-print">Whop product {status.review.productId}; tax classification {status.review.taxCodeId}; shipping version {status.review.shippingVersion}.</p>}
+      <StorefrontConnectorInstall key={storeId} storeId={storeId} />
       {status.canApprove ? <>
         <h3>Owner checkout review</h3>
         <p>Use the actual store-bound Whop product with the correct tax classification for every allowed physical variant. This form reads native store/account/product data; it cannot create a product or enable payments.</p>

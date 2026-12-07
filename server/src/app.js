@@ -16,6 +16,7 @@ import { createShopperCheckout } from './shopper-checkout.js';
 import { createShopperRoutes } from './shopper-routes.js';
 import { createShopperOrderWriteback } from './shopper-orders.js';
 import { createShopperCompletion } from './shopper-completion.js';
+import { createStorefrontConnectorPackage } from './storefront-connector.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -138,6 +139,17 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'storefront-connector') {
+        if (req.method !== 'GET' || part || resourceId || action) fail('not_found', 'API route not found.', 404);
+        if (url.search) fail('invalid_input', 'Connector downloads accept no query parameters.');
+        const archive = await createStorefrontConnectorPackage({ storeId: row.id, appOrigin: env.APP_ORIGIN });
+        // File reads do not extend the purchased store's ownership or access lease.
+        await models.storeRow(session.user.id, row.id);
+        res.writeHead(200, { 'Content-Type': archive.contentType, 'Content-Length': archive.body.length,
+          'Content-Disposition': `attachment; filename="${archive.filename}"`, 'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+        return res.end(archive.body);
+      }
       if (section === 'shopper-checkout' && !part && req.method === 'GET') {
         if (url.search) fail('invalid_input', 'Checkout review accepts no query parameters.');
         return send(res, 200, await shopperReview.status(row, session.user));

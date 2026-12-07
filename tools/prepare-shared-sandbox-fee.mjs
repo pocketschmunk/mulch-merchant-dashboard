@@ -20,7 +20,7 @@ export async function prepareSharedSandboxFee({ pool, env, entitlements, cart, m
   if (env.MULCH_SANDBOX_PREPARE_SHARED_FEE !== 'yes') return safe('not_requested');
   if (!sandboxCustomerEnabled(env) || !cart?.sharedBridgeEnabled || !merchant?.configured) return safe('configuration_unavailable');
   const client = await pool.connect();
-  let acquired = false, discard = false;
+  let acquired = false, discard = false, connectionStatus;
   try {
     acquired = (await client.query("SELECT pg_try_advisory_lock(hashtextextended('mulch-approved-shared-fee-v1',0)) AS locked")).rows[0]?.locked === true;
     if (!acquired) return safe('already_preparing');
@@ -38,6 +38,15 @@ export async function prepareSharedSandboxFee({ pool, env, entitlements, cart, m
     const previous = (await client.query('SELECT id,quote_id,state FROM mulch_sandbox_cart_checkouts WHERE store_id=$1 AND request_id=$2', [row.id, REQUEST])).rows[0];
     const pending = (await client.query('SELECT pending_checkout_id FROM mulch_sandbox_cart_fee_stores WHERE store_id=$1', [row.id])).rows[0]?.pending_checkout_id;
     if (pending && pending !== previous?.id) return { ...safe('prior_attempt_pending'), storeId: row.id, checkoutId: pending };
+    // Read only booleans, granted scope handles and callback times, never tokens,
+    // ciphertext, state hashes, session identifiers or raw provider messages.
+    connectionStatus = (await client.query(`SELECT c.status,c.generation,c.scopes,c.updated_at,
+      c.access_expires_at>clock_timestamp() AS access_current,
+      c.refresh_expires_at>clock_timestamp() AS refresh_current,
+      c.access_ciphertext IS NOT NULL AS access_present,c.refresh_ciphertext IS NOT NULL AS refresh_present,
+      (SELECT created_at FROM mulch_shopify_oauth_states WHERE store_id=c.store_id ORDER BY created_at DESC LIMIT 1) AS authorization_started_at,
+      (SELECT used_at FROM mulch_shopify_oauth_states WHERE store_id=c.store_id ORDER BY created_at DESC LIMIT 1) AS authorization_used_at
+      FROM mulch_shopify_connections c WHERE c.store_id=$1 AND c.owner_id=$2`, [row.id,row.owner_id])).rows[0];
     // Refresh only the existing bound child; never create an account or hosted KYC link.
     await merchant.connection(row, 'refresh');
     let quoteId = previous?.quote_id;
@@ -66,7 +75,7 @@ export async function prepareSharedSandboxFee({ pool, env, entitlements, cart, m
       buyerPaymentRequired: prepared.state !== 'order_created' };
   } catch (error) {
     const issue = typeof error?.code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(error.code) ? error.code : 'preparation_unavailable';
-    return { ...safe('blocked'), issue };
+    return { ...safe('blocked'), issue, ...(connectionStatus ? { connectionStatus } : {}) };
   } finally {
     if (acquired) { try { await client.query("SELECT pg_advisory_unlock(hashtextextended('mulch-approved-shared-fee-v1',0))"); } catch { discard = true; } }
     client.release(discard);

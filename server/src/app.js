@@ -276,5 +276,10 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   server.requestTimeout = 30000;
   server.headersTimeout = 15000;
   server.keepAliveTimeout = 5000;
+  if (sandboxCart?.sharedBridgeEnabled && sandboxCart.completion?.configured) {
+    server.on('listening', () => { sandboxCart.completion.start(); });
+    server.stopSandboxCompletion = () => sandboxCart.completion.stop();
+    server.on('close', () => { void server.stopSandboxCompletion(); });
+  }
   return server;
 }

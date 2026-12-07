@@ -18,6 +18,7 @@ async function close() {
   if (closing) return;
   closing = true;
   const deadline = setTimeout(() => process.exit(1), 10000).unref();
+  await server.stopSandboxCompletion?.();
   server.closeIdleConnections();
   await new Promise(resolve => server.close(resolve));
   await pool.end();

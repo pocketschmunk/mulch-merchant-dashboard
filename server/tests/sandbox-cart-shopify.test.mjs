@@ -86,19 +86,22 @@ function orderFromQuote(q, overrides = {}) {
     transactions: [{ test: true, kind: 'SALE', status: 'SUCCESS', gateway: C.gateway, amountSet: money(q.total) }], ...overrides };
 }
 function harness({ variants = [variant()], shop = identity(), quoteOptions = {}, lookupNodes = [], handler } = {}) {
-  const calls = []; const configs = []; let nativeQuote;
+  const calls = []; const configs = []; let nativeQuote; let createdOrder;
   const adapter = createSandboxCartShopify({ transportFactory: async (config, seam) => {
     configs.push(config); assert.equal(config.apiVersion, '2026-10'); assert.equal(config.storeDomain, C.shop); assert.equal(config.accessToken, TOKEN);
     assert.equal(config.retries, 0); assert.ok(seam.signal instanceof AbortSignal);
     return { request: async (query, options) => {
       calls.push({ query, variables: options.variables }); assert.equal(options.retries, 0);
-      if (handler) { const result = await handler(query, options.variables, seam); if (result !== undefined) return result; }
+      if (handler) { const result = await handler(query, options.variables, seam); if (result !== undefined) {
+        if (query === CREATE) createdOrder = result?.data?.orderCreate?.order;
+        return result;
+      } }
       if (query === IDENTITY) return shop;
       if (query === CATALOG) return { data: { productVariants: conn(variants) } };
       if (query === VARIANTS) return { data: { nodes: variants } };
       if (query === CALCULATE) return calculation(options.variables.input, variants, quoteOptions);
-      if (query === LOOKUP) return { data: { orders: conn(lookupNodes) } };
-      if (query === CREATE) return { data: { orderCreate: { userErrors: [], order: orderFromQuote(nativeQuote) } } };
+      if (query === LOOKUP) return { data: { orders: conn(lookupNodes.length ? lookupNodes : (createdOrder ? [createdOrder] : [])) } };
+      if (query === CREATE) { createdOrder = orderFromQuote(nativeQuote); return { data: { orderCreate: { userErrors: [], order: createdOrder } } }; }
       throw new Error('Unexpected offline operation');
     } };
   } });
@@ -332,7 +335,7 @@ test('TEST order has exact external sale, BYPASS, no receipts/customer/fulfillme
   assert.equal(v.order.test, true); assert.deepEqual(v.order.tags, ['mulch-whop-sandbox-cart', TAG]); assert.equal(v.order.sourceIdentifier, REF);
   assert.deepEqual(v.order.transactions, [{ test: true, kind: 'SALE', status: 'SUCCESS', gateway: C.gateway, amountSet: money('20.00') }]);
   assert.equal(/customer|email|phone|fulfillment|sellingPlan|paymentDetails/.test(JSON.stringify(v)), false);
-  assert.deepEqual(h.calls.filter(c => [IDENTITY, LOOKUP, CREATE].includes(c.query)).slice(-3).map(c => c.query), [IDENTITY, LOOKUP, CREATE]);
+  assert.deepEqual(h.calls.filter(c => [IDENTITY, LOOKUP, CREATE].includes(c.query)).slice(-4).map(c => c.query), [IDENTITY, LOOKUP, CREATE, LOOKUP]);
   const altered = structuredClone(q); altered.total = '20.01'; const stop = harness();
   await assert.rejects(stop.adapter.create(context(), { checkoutId: CHECKOUT, quote: altered }), code('sandbox_cart_quote_invalid')); assert.equal(stop.calls.length, 0);
   const address = structuredClone(q); address.destination = { ...DEST, address1: 'Actual private street' };
@@ -375,12 +378,35 @@ test('known null-order rejection has safe diagnostics, address text is suppresse
   const shipping = harness({ variants: [variant({ shipping: true })] }); const sq = await getQuote(shipping, cart({ destination: { ...DEST }, shippingRateHandle: 'native-rate-1' }));
   const privateRejected = harness({ handler: query => query === CREATE ? { data: { orderCreate: { order: null, userErrors: [{ field: ['order', 'shippingAddress'], message: 'Bad address 1 Actual Private Lane, PrivateTown ZZ 12345' }] } } } : undefined });
   await assert.rejects(privateRejected.adapter.create(context(), { checkoutId: CHECKOUT, quote: sq }), e => e.code === 'sandbox_shopify_rejected' && !JSON.stringify(e).includes('Private'));
-  for (const failure of [() => { throw new Error(`Provider private ${TOKEN}`); }, () => ({ errors: [{ message: `Provider private ${TOKEN}` }] }),
-    () => ({ data: { orderCreate: { order: null, userErrors: [] } } }), () => ({ data: { orderCreate: { order: orderFromQuote(q), userErrors: [{ field: null, message: 'Partial' }] } } })]) {
+  for (const [index, failure] of [() => { throw new Error(`Provider private ${TOKEN}`); }, () => ({ errors: [{ message: `Provider private ${TOKEN}` }] }),
+    () => ({ data: { orderCreate: { order: null, userErrors: [] } } }), () => ({ data: { orderCreate: { order: orderFromQuote(q), userErrors: [{ field: null, message: 'Partial' }] } } })].entries()) {
     const uncertain = harness({ handler: query => query === CREATE ? failure() : undefined });
     await assert.rejects(uncertain.adapter.create(context(), { checkoutId: CHECKOUT, quote: q }), e => code('sandbox_shopify_uncertain')(e) && e.details.uncertain === true && !e.details.noCreation);
-    assert.equal(count(uncertain, CREATE), 1); assert.equal(await uncertain.adapter.reconcile(context(), { checkoutId: CHECKOUT, quote: q }), null); assert.equal(count(uncertain, CREATE), 1);
+    assert.equal(count(uncertain, CREATE), 1);
+    const reconciled = await uncertain.adapter.reconcile(context(), { checkoutId: CHECKOUT, quote: q });
+    assert.equal(index === 3 ? reconciled?.test : reconciled, index === 3 ? true : null);
+    assert.equal(count(uncertain, CREATE), 1);
   }
+});
+
+test('create/reconcile accept only frozen inventory modes, preserve legacy BYPASS, and prove supplied payment authorization', async () => {
+  const qh = harness(); const q = await getQuote(qh);
+  const legacy = harness(); legacy.setQuote(q); await legacy.adapter.create(context(), { checkoutId: CHECKOUT, quote: q });
+  assert.equal(legacy.calls.find(c => c.query === CREATE).variables.options.inventoryBehaviour, 'BYPASS');
+  const decrement = harness(); decrement.setQuote(q); await decrement.adapter.create(context(), { checkoutId: CHECKOUT, quote: q, inventoryBehaviour: 'DECREMENT_OBEYING_POLICY' });
+  assert.equal(decrement.calls.find(c => c.query === CREATE).variables.options.inventoryBehaviour, 'DECREMENT_OBEYING_POLICY');
+  const invalid = harness(); await assert.rejects(invalid.adapter.create(context(), { checkoutId: CHECKOUT, quote: q, inventoryBehaviour: 'ALLOW' }), code('sandbox_shopify_input_invalid'));
+  assert.equal(invalid.calls.length, 0);
+  const paymentId = 'pay_sandboxoriginal';
+  const linked = harness({ handler(query, variables) {
+    if (query !== CREATE) return undefined;
+    const order = orderFromQuote(q); order.transactions[0].authorizationCode = paymentId;
+    return { data: { orderCreate: { userErrors: [], order } } };
+  } });
+  await linked.adapter.create(context(), { checkoutId: CHECKOUT, quote: q, paymentId });
+  const createCall = linked.calls.find(c => c.query === CREATE);
+  assert.equal(createCall.variables.order.transactions[0].authorizationCode, paymentId);
+  assert.equal(linked.calls.at(-1).query, LOOKUP);
 });
 
 test('deadlines abort hung SDK/factory and mutation timeout is uncertain, with no hidden second dispatch', async () => {
@@ -398,7 +424,7 @@ function response(body, status = 200, version = '2026-10') {
 async function mockedFetch(handler, work) { const previous = globalThis.fetch; globalThis.fetch = handler; try { return await work(); } finally { globalThis.fetch = previous; } }
 
 test('installed official SDK 2.0.1 is exercised offline: exact endpoint/version/token/redirect guard, calculation and single TEST mutation', async () => {
-  let q; const calls = []; const v = variant();
+  let q; let created; const calls = []; const v = variant();
   await mockedFetch(async (url, init) => {
     assert.equal(url, `https://${C.shop}/admin/api/2026-10/graphql.json`); assert.equal(init.method, 'POST'); assert.equal(init.redirect, 'error');
     assert.equal(new Headers(init.headers).get('X-Shopify-Access-Token'), TOKEN); assert.ok(init.signal instanceof AbortSignal);
@@ -406,14 +432,14 @@ test('installed official SDK 2.0.1 is exercised offline: exact endpoint/version/
     if (request.query === IDENTITY) return response(identity());
     if (request.query === VARIANTS) return response({ data: { nodes: [v] } });
     if (request.query === CALCULATE) return response(calculation(request.variables.input, [v]));
-    if (request.query === LOOKUP) return response({ data: { orders: conn([]) } });
+    if (request.query === LOOKUP) return response({ data: { orders: conn(created ? [created] : []) } });
     assert.equal(request.query, CREATE); assert.equal(request.variables.order.test, true); assert.equal(request.variables.options.inventoryBehaviour, 'BYPASS');
-    return response({ data: { orderCreate: { order: orderFromQuote(q), userErrors: [] } } });
+    created = orderFromQuote(q); return response({ data: { orderCreate: { order: created, userErrors: [] } } });
   }, async () => {
     const adapter = createSandboxCartShopify(); q = await adapter.quote(context(), cart());
     assert.equal((await adapter.create(context(), { checkoutId: CHECKOUT, quote: q })).total, '20.00');
   });
-  assert.deepEqual(calls, [IDENTITY, VARIANTS, CALCULATE, IDENTITY, LOOKUP, CREATE]);
+  assert.deepEqual(calls, [IDENTITY, VARIANTS, CALCULATE, IDENTITY, LOOKUP, CREATE, LOOKUP]);
 });
 
 test('installed SDK HTTP/version/body-size failures are safe and never retried; fetch seam blocks wrong URL and repeated fetch', async () => {

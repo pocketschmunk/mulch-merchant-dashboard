@@ -147,7 +147,7 @@ const ORDER = `id test currencyCode presentmentCurrencyCode sourceIdentifier tag
   lineItems(first: 11) { nodes { title quantity currentQuantity requiresShipping taxable isGiftCard sellingPlan { name }
     variant { id } product { id } originalUnitPriceSet { ${B} } originalTotalSet { ${B} } taxLines { ${T} } ${ALLOC}
   } pageInfo { hasNextPage } }
-  transactions(first: 2) { test kind status gateway amountSet { ${B} } }`;
+  transactions(first: 2) { test kind status gateway authorizationCode amountSet { ${B} } }`;
 export const SANDBOX_CART_ORDER_LOOKUP_QUERY = `query MulchSandboxCartLookup($query: String!) { orders(first: 2, query: $query) { nodes { ${ORDER} } pageInfo { hasNextPage } } }`;
 export const SANDBOX_CART_ORDER_CREATE_MUTATION = `mutation MulchSandboxCartOrderCreate($order: OrderCreateOrderInput!, $options: OrderCreateOptionsInput!) { orderCreate(order: $order, options: $options) { userErrors { code field message } order { ${ORDER} } } }`;
 
@@ -343,7 +343,8 @@ function validateTaxes(v) {
   }
 }
 function taxInputs(lines) { return lines.map(t => ({ title: t.title, rate: t.rate, channelLiable: t.channelLiable, priceSet: moneyBag(t.price) })); }
-function orderVariables(reference, q) {
+const INVENTORY_BEHAVIOURS = new Set(['BYPASS', 'DECREMENT_OBEYING_POLICY']);
+function orderVariables(reference, q, inventoryBehaviour, paymentId) {
   const d = q._native.discount;
   const s = q.shippingLine;
   return { order: {
@@ -356,8 +357,9 @@ function orderVariables(reference, q) {
     ...(q.destination !== null ? { shippingAddress: { ...q.destination, lastName: SANDBOX_CART_TEST_RECIPIENT_LAST_NAME } } : {}),
     ...(d ? { discountCode: d.kind === 'items-fixed' ? { itemFixedDiscountCode: { code: d.code, amountSet: moneyBag(d.amount) } }
       : { freeShippingDiscountCode: { code: d.code } } } : {}),
-    transactions: [{ test: true, kind: 'SALE', status: 'SUCCESS', gateway: C.gateway, amountSet: moneyBag(q.total) }],
-  }, options: { sendReceipt: false, sendFulfillmentReceipt: false, inventoryBehaviour: 'BYPASS' } };
+    transactions: [{ test: true, kind: 'SALE', status: 'SUCCESS', gateway: C.gateway, amountSet: moneyBag(q.total),
+      ...(paymentId === undefined ? {} : { authorizationCode: paymentId }) }],
+  }, options: { sendReceipt: false, sendFulfillmentReceipt: false, inventoryBehaviour } };
 }
 function connection(v, max, code = 'sandbox_shopify_unavailable') {
   if (!plain(v) || !Array.isArray(v.nodes) || v.nodes.length > max || typeof v.pageInfo?.hasNextPage !== 'boolean') fail(code);
@@ -371,7 +373,7 @@ function allocationSum(v, q) {
     return sum + bag(a.allocatedAmountSet);
   }, 0);
 }
-function proveOrder(n, reference, q) {
+function proveOrder(n, reference, q, paymentId) {
   gid(n?.id, 'Order');
   // One existing TEST order has an owner-confirmed manual address edit and an explicitly approved fixture repair.
   // This only recognizes the edited flag; every original/current amount, line, destination and TEST transaction stays mandatory.
@@ -423,7 +425,8 @@ function proveOrder(n, reference, q) {
   }
   const tx = n.transactions?.[0];
   if (!Array.isArray(n.transactions) || n.transactions.length !== 1 || tx.test !== true || tx.kind !== 'SALE' || tx.status !== 'SUCCESS'
-    || tx.gateway !== C.gateway || bag(tx.amountSet) !== cents(q.total)) fail('sandbox_cart_quote_invalid');
+    || tx.gateway !== C.gateway || bag(tx.amountSet) !== cents(q.total)
+    || paymentId !== undefined && tx.authorizationCode !== paymentId) fail('sandbox_cart_quote_invalid');
   return { id: n.id, name: `Sandbox order ${n.id.split('/').at(-1)}`, shop: C.shop, shopId: C.shopId, reference, sourceIdentifier: reference,
     test: true, currencyCode: 'USD', total: q.total, totalPrice: { amount: q.total, currencyCode: 'USD' },
     subtotalPrice: { amount: q.subtotal, currencyCode: 'USD' }, totalTax: { amount: q.tax, currencyCode: 'USD' },
@@ -551,27 +554,35 @@ export function createSandboxCartShopify({ transportFactory = officialDefault } 
     return normalizeCalculation(second, cart, variants, rates, selected);
   }
   function orderInput(value, intent) {
-    const context = contextInput(value); fields(intent, ['checkoutId', 'quote']);
+    const context = contextInput(value);
+    const allowed = ['checkoutId', 'quote', 'inventoryBehaviour', 'paymentId'];
+    if (!plain(intent) || Object.keys(intent).some(k => !allowed.includes(k)))
+      fail('sandbox_shopify_input_invalid');
+    if (typeof intent.checkoutId !== 'string' || !Object.hasOwn(intent, 'quote')) fail('sandbox_shopify_input_invalid');
+    const inventoryBehaviour = intent.inventoryBehaviour === undefined ? 'BYPASS' : intent.inventoryBehaviour;
+    if (!INVENTORY_BEHAVIOURS.has(inventoryBehaviour)) fail('sandbox_shopify_input_invalid');
+    const paymentId = intent.paymentId;
+    if (paymentId !== undefined && (typeof paymentId !== 'string' || !/^pay_[A-Za-z0-9]{1,100}$/.test(paymentId))) fail('sandbox_shopify_input_invalid');
     context.reference = sandboxCartCheckoutReference(intent.checkoutId);
-    return { context, q: quoteInput(intent.quote) };
+    return { context, q: quoteInput(intent.quote), inventoryBehaviour, paymentId };
   }
-  async function lookup(context, q) {
+  async function lookup(context, q, paymentId) {
     const query = `source_identifier:${context.reference} OR tag:${tag(context.reference)}`;
     const n = data(await request(context, SANDBOX_CART_ORDER_LOOKUP_QUERY, { query }, 'lookup'), 'lookup');
     const conn = connection(n.orders, 2);
     if (conn.nodes.length > 1 || conn.pageInfo.hasNextPage) fail('sandbox_shopify_duplicate', { reference: context.reference, stage: 'lookup', reason: 'duplicate' });
     if (!conn.nodes.length) return null;
-    try { return proveOrder(conn.nodes[0], context.reference, q); }
+    try { return proveOrder(conn.nodes[0], context.reference, q, paymentId); }
     catch { fail('sandbox_shopify_conflict', { reference: context.reference, stage: 'proof', reason: 'contract_mismatch' }); }
   }
   async function reconcile(value, intent) {
-    const { context, q } = orderInput(value, intent); await identity(context, 'reconcile'); return lookup(context, q);
+    const { context, q, paymentId } = orderInput(value, intent); await identity(context, 'reconcile'); return lookup(context, q, paymentId);
   }
   async function create(value, intent) {
-    const { context, q } = orderInput(value, intent); await identity(context, 'create');
-    const prior = await lookup(context, q); if (prior) return prior;
+    const { context, q, inventoryBehaviour, paymentId } = orderInput(value, intent); await identity(context, 'create');
+    const prior = await lookup(context, q, paymentId); if (prior) return prior;
     // Parent must durably serialize/mark the first write before invoking create. Never call create after an uncertain attempt.
-    const result = await request(context, SANDBOX_CART_ORDER_CREATE_MUTATION, orderVariables(context.reference, q), 'create', true);
+    const result = await request(context, SANDBOX_CART_ORDER_CREATE_MUTATION, orderVariables(context.reference, q, inventoryBehaviour, paymentId), 'create', true);
     const uncertain = () => fail('sandbox_shopify_uncertain', { reference: context.reference, uncertain: true, stage: 'proof', reason: 'invalid_response' });
     const payload = result?.data?.orderCreate;
     if (!plain(payload) || !userErrors(payload.userErrors)) uncertain();
@@ -581,7 +592,11 @@ export function createSandboxCartShopify({ transportFactory = officialDefault } 
       fail('sandbox_shopify_rejected', { reference: context.reference, noCreation: true, userErrorCount: payload.userErrors.length,
         ...safeShopifyDiagnostic({ ...diagnostic, reason: 'user_errors', validationMessage: validationMessage(payload.userErrors, context, q) }) });
     }
-    try { return proveOrder(payload.order, context.reference, q); } catch { uncertain(); }
+    // Never trust a mutation response as success: reread by the original deterministic source reference.
+    let readback;
+    try { readback = await lookup(context, q, paymentId); } catch { uncertain(); }
+    if (!readback) uncertain();
+    return readback;
   }
   return Object.freeze({ catalog, quote, create, reconcile });
 }

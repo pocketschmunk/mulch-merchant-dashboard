@@ -9,6 +9,7 @@ import { SANDBOX_CART_TEST_DESTINATION } from '../src/sandbox-cart-shopify.js';
 import { sandboxWhopConfiguration, SANDBOX_ORIGIN, SANDBOX_WHOP_BASE } from '../src/sandbox-whop.js';
 import { Models } from '../src/models.js';
 import { POLICY_VERSION } from '../src/fees.js';
+import { FeeEngine } from '../../fee-service/src/engine.js';
 
 // Synthetic data only. No listener, live transport, credentials, or production DB fallback.
 // The parent alone runs tools/test-isolated.sh, sequentially, with its disposable local PG.
@@ -53,10 +54,10 @@ function nativeQuote(input) {
 function error(code) { return Object.assign(new Error('Synthetic fixture rejection'), { code, status: 409 }); }
 async function until(predicate) {
   const deadline = Date.now() + 5000;
-  while (!predicate()) { assert.ok(Date.now() < deadline, 'Synthetic background intake must finish'); await wait(5); }
+  while (!(await predicate())) { assert.ok(Date.now() < deadline, 'Synthetic background intake must finish'); await wait(5); }
 }
 
-async function fixture(t, { legacy = false } = {}) {
+async function fixture(t, { legacy = false, sharedBridge = false } = {}) {
   assert.equal(process.env.TEST_ALLOW_ISOLATED_DATABASE, 'yes');
   const url = new URL(process.env.TEST_DATABASE_URL);
   assert.equal(url.hostname, '127.0.0.1', 'Only parent-authorized disposable localhost PG is permitted.');
@@ -70,7 +71,13 @@ async function fixture(t, { legacy = false } = {}) {
     bindingChecks: 0, nativeLocked: false, pauseProcessing: false, paused: 0, evidenceReady: true,
     createFailure: false, unknownWrite: false, foundOrder: null, nativePaymentPatch: null, actualFeeMinor: null, pendingFeeLine: false };
   f.refreshes = 0; f.quotePatch = null; f.quoteHook = null; f.refreshHook = null;
-  t.after(async () => { try { await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); } finally { await pool.end(); } });
+  const services = new Set();
+  t.after(async () => {
+    try {
+      for (const service of services) await service.completion?.stop();
+      await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    } finally { await pool.end(); }
+  });
   await pool.query(`CREATE SCHEMA ${schema}`);
   for (const file of ['../migrations/000_auth.sql', '../migrations/001_entitlements.sql', '../../fee-service/migrations/001_fee_ledger.sql',
     '../migrations/002_app.sql', '../migrations/003_shopify.sql', '../migrations/004_sandbox_customer_checkout.sql',
@@ -118,6 +125,7 @@ async function fixture(t, { legacy = false } = {}) {
     f.legacy = await f.attempt(id);
   }
   await pool.query(await readFile(new URL('../migrations/007_sandbox_cart_fees.sql', import.meta.url), 'utf8'));
+  if (sharedBridge) await pool.query(await readFile(new URL('../migrations/008_sandbox_cart_completion.sql', import.meta.url), 'utf8'));
   const models = new Models(pool, {});
   const entitlements = { access: async () => {
     if (f.pauseProcessing) f.paused++;
@@ -163,6 +171,20 @@ async function fixture(t, { legacy = false } = {}) {
   }
   const shopify = { status: async () => ({ connected: true, shopId: SHOP_ID, scopes: ['read_products', 'write_draft_orders', 'write_orders'] }),
     withSandboxCartAccess: nativeAccess, withSandboxOrderAccess: nativeAccess };
+  async function orderInput(input) {
+    const a = await f.attempt(input.checkoutId);
+    const obeying = sharedBridge && a.inventory_behaviour === 'DECREMENT_OBEYING_POLICY';
+    assert.deepEqual(Object.keys(input).sort(), obeying
+      ? ['checkoutId', 'inventoryBehaviour', 'paymentId', 'quote'] : ['checkoutId', 'quote']);
+    if (obeying) {
+      assert.equal(a.inventory_behaviour, 'DECREMENT_OBEYING_POLICY');
+      assert.equal(input.inventoryBehaviour, a.inventory_behaviour);
+      assert.equal(input.paymentId, a.payment_id, 'The adapter must receive the original verified payment, not a replacement.');
+      assert.match(input.paymentId, /^pay_[A-Za-z0-9]+$/);
+    }
+    assert.equal(hash(JSON.stringify(input.quote)), a.quote_hash);
+    return a;
+  }
   const adapter = {
     quote: async (context, input) => {
       assert.equal(context.shopId, SHOP_ID); f.quotes++;
@@ -170,15 +192,15 @@ async function fixture(t, { legacy = false } = {}) {
       return { ...nativeQuote(input), ...(f.quotePatch || {}) };
     },
     create: async (context, input) => {
-      assert.equal(context.shopId, SHOP_ID); assert.deepEqual(Object.keys(input).sort(), ['checkoutId', 'quote']);
-      const a = await f.attempt(input.checkoutId), fee = await f.fees.get(a);
+      assert.equal(context.shopId, SHOP_ID);
+      const a = await orderInput(input), fee = await f.fees.get(a);
       assert.ok(a.order_write_started_at, 'Irreversible marker is committed before native TEST write.');
       assert.equal(fee.ready, true, 'A verified exact application fee is required BEFORE any native TEST order.');
       assert.equal(hash(JSON.stringify(input.quote)), a.quote_hash);
       f.writes++; if (f.unknownWrite) throw new Error('fake-private-native-outcome');
       return { id: `gid://shopify/Order/${9000 + f.writes}`, name: 'Fictional TEST order', test: true, currencyCode: 'USD', total: input.quote.total };
     },
-    reconcile: async (context, input) => { assert.equal(context.shopId, SHOP_ID); assert.ok((await f.attempt(input.checkoutId)).order_write_started_at); f.reads++; return f.foundOrder; },
+    reconcile: async (context, input) => { assert.equal(context.shopId, SHOP_ID); assert.ok((await orderInput(input)).order_write_started_at); f.reads++; return f.foundOrder; },
   };
   const payments = new Map();
   f.nativePayment = a => {
@@ -232,9 +254,14 @@ async function fixture(t, { legacy = false } = {}) {
     f.paymentReads++;
     return Response.json({ ...payment, ...(f.nativePaymentPatch || {}) });
   };
-  f.restart = (changes = {}) => createSandboxCartCheckout({ pool, env: changes.env || env, models, entitlements, shopify, adapter,
-    merchantOnboarding: Object.hasOwn(changes, 'onboarding') ? changes.onboarding : onboarding,
-    whop: createSandboxCartWhop({ ...sandboxWhopConfiguration(changes.env || env), merchantFeesEnabled: true }, fetcher) });
+  f.restart = (changes = {}) => {
+    const currentEnv = sharedBridge ? { ...(changes.env || env), MULCH_SANDBOX_SHARED_BRIDGE_ENABLED: 'yes' } : (changes.env || env);
+    const service = createSandboxCartCheckout({ pool, env: currentEnv, models, entitlements, shopify, adapter,
+      merchantOnboarding: Object.hasOwn(changes, 'onboarding') ? changes.onboarding : onboarding,
+      whop: createSandboxCartWhop({ ...sandboxWhopConfiguration(currentEnv), merchantFeesEnabled: true }, fetcher) });
+    services.add(service);
+    return service;
+  };
   f.service = f.restart();
   f.draft = async () => {
     const q = await f.service.quote(row, cart());
@@ -291,10 +318,157 @@ async function fixture(t, { legacy = false } = {}) {
       assert.equal((await pool.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n, 0, 'No production fee-ledger writes.');
     }
   };
+  if (sharedBridge) {
+    f.jobs = async id => (await pool.query('SELECT * FROM mulch_sandbox_cart_completion_jobs WHERE checkout_id=$1 ORDER BY created_at,id', [id])).rows;
+    f.makeDue = async id => {
+      await f.service.completion.drain(); // Wait for an ACK-triggered worker to finish before advancing its backoff.
+      await pool.query("UPDATE mulch_sandbox_cart_completion_jobs SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE checkout_id=$1 AND state='pending'", [id]);
+    };
+  }
   return f;
 }
 
 test('isolated synthetic merchant-cart checkout contract', { skip: !enabled }, async t => {
+  // receiveVerified is the existing INTERNAL post-signature-verifier seam. These
+  // envelopes and all native responses below are fictional local fixtures, not
+  // a claim that a live native payment, fee, inventory delta or order succeeded.
+  await t.test('shared bridge durably queues the original payment before ACK and uses the unchanged fee engine with the sandbox ledger', async t => {
+    const f = await fixture(t, { sharedBridge: true });
+    assert.equal(f.service.sharedBridgeEnabled, true); assert.equal(f.service.completion.configured, true);
+    assert.equal(await f.service.completion.ready(), true);
+    const engineInputs = [], reconcile = FeeEngine.prototype.reconcile;
+    t.mock.method(FeeEngine.prototype, 'reconcile', async function (id) {
+      const a = await this.repository.getAttempt(id);
+      engineInputs.push({ id, paymentId: a.payment_id, gross: a.gross_minor, tax: a.tax_minor });
+      return reconcile.call(this, id); // Observe, never substitute, the production engine.
+    });
+    const { draft: d, attempt: a } = await f.payable(), event = await f.event(a);
+    const initialFee = await f.fees.get(a);
+    assert.equal(a.inventory_behaviour, 'DECREMENT_OBEYING_POLICY'); assert.equal(a.payment_id, null);
+    assert.equal(initialFee.payment_id, null); assert.equal(initialFee.counted_at, null);
+    assert.equal(initialFee.fee_minor, '28'); assert.equal(initialFee.ready, false);
+    assert.equal(Object.hasOwn(d, 'completion'), false);
+    assert.equal(Object.hasOwn(await f.service.status(f.row), 'completion'), false);
+    f.actualFeeMinor = '28';
+    await f.service.completion.stop();
+    assert.deepEqual(await f.service.receiveVerified(event), { accepted: true, duplicate: false });
+    const accepted = await f.attempt(d.id), jobs = await f.jobs(d.id);
+    assert.equal(accepted.payment_id, event.paymentId); assert.equal(accepted.state, 'payment_received');
+    assert.equal(jobs.length, 1); assert.equal(jobs[0].event_id, event.id);
+    assert.equal(jobs[0].checkout_id, d.id); assert.equal(jobs[0].payment_id, event.paymentId);
+    assert.equal(jobs[0].state, 'pending'); assert.equal(jobs[0].attempts, 0);
+    const receipts = (await f.pool.query('SELECT * FROM mulch_sandbox_cart_webhooks WHERE webhook_id=$1', [event.id])).rows;
+    assert.equal(receipts.length, 1); assert.equal(receipts[0].checkout_id, d.id); assert.equal(receipts[0].payment_id, event.paymentId);
+    assert.equal((await f.fees.get(accepted)).payment_id, null); assert.equal(f.writes, 0);
+    assert.equal(f.service.completion.start(), true);
+    await until(async () => (await f.jobs(d.id))[0]?.state === 'completed');
+    await f.service.completion.drain();
+    const final = await f.attempt(d.id), fee = await f.fees.get(final), summary = await f.summary();
+    assert.equal(final.state, 'order_created'); assert.equal(final.order_data.test, true);
+    assert.equal(final.payment_id, event.paymentId); assert.equal(final.inventory_behaviour, a.inventory_behaviour);
+    assert.equal(f.writes, 1); assert.equal(f.posts.length, 1); assert.ok(f.paymentReads > 0); assert.ok(f.feeReads > 0);
+    assert.deepEqual(engineInputs, [{ id: d.id, paymentId: event.paymentId, gross: '1000', tax: '80' }]);
+    assert.equal(fee.payment_id, event.paymentId); assert.equal(fee.actual_fee_minor, '28'); assert.equal(fee.ready, true);
+    assert.ok(fee.counted_at); assert.ok(fee.collected_at);
+    assert.equal(summary.lifetimeGrossMinor, '1000'); assert.equal(summary.capturedCount, 1);
+    assert.equal(summary.expectedFeeMinor, '28'); assert.equal(summary.collectedFeeMinor, '28'); assert.equal(summary.pendingCheckoutId, null);
+    assert.equal(summary.environment, 'sandbox'); assert.equal(summary.productionRevenue, false);
+    await f.productionEmpty();
+  });
+
+  await t.test('duplicate and distinct verified events share one original-payment TEST write and one gross capture', async t => {
+    const f = await fixture(t, { sharedBridge: true }), { draft: d, attempt: a } = await f.payable();
+    const event = await f.event(a), distinct = { ...event, id: randomUUID(), hash: hash('synthetic-distinct-signed-event') };
+    f.actualFeeMinor = '28'; await f.service.completion.stop();
+    assert.equal((await f.service.receiveVerified(event)).duplicate, false);
+    assert.equal((await f.service.receiveVerified(event)).duplicate, true);
+    assert.equal((await f.service.receiveVerified(distinct)).duplicate, false);
+    assert.equal((await f.jobs(d.id)).length, 2);
+    assert.equal((await f.pool.query('SELECT count(*)::int AS n FROM mulch_sandbox_cart_webhooks WHERE checkout_id=$1', [d.id])).rows[0].n, 2);
+    f.service.completion.start();
+    await until(async () => (await f.jobs(d.id)).every(job => job.state === 'completed'));
+    await f.service.completion.drain();
+    const final = await f.attempt(d.id), fee = await f.fees.get(final), summary = await f.summary();
+    assert.equal(final.state, 'order_created'); assert.equal(final.payment_id, event.paymentId);
+    assert.equal(fee.payment_id, event.paymentId); assert.equal(summary.capturedCount, 1);
+    assert.equal(summary.lifetimeGrossMinor, '1000'); assert.equal(summary.collectedFeeMinor, '28');
+    assert.equal(f.writes, 1); assert.equal(f.posts.length, 1);
+    assert.equal((await f.service.receiveVerified(event)).duplicate, true);
+    await f.service.completion.drain();
+    assert.equal((await f.jobs(d.id)).length, 2); assert.equal(f.writes, 1);
+    assert.deepEqual(await f.fees.get(await f.attempt(d.id)), fee); assert.deepEqual(await f.summary(), summary);
+    await f.productionEmpty();
+  });
+
+  await t.test('shared completion backs off a pending native fee and an explicit due-queue drain later creates one TEST order', async t => {
+    const f = await fixture(t, { sharedBridge: true }), { draft: d, attempt: a } = await f.payable(), event = await f.event(a);
+    f.pendingFeeLine = true;
+    await f.service.receiveVerified(event);
+    await until(async () => { const [job] = await f.jobs(d.id); return job?.state === 'pending' && job.attempts >= 1; });
+    await f.service.completion.drain();
+    const [pending] = await f.jobs(d.id), before = await f.attempt(d.id), fee = await f.fees.get(before), summary = await f.summary();
+    assert.equal(before.state, 'payment_verified'); assert.equal(before.order_id, null); assert.equal(before.order_write_started_at, null);
+    assert.equal(pending.last_issue, 'reconciliation_pending'); assert.equal(pending.attempts, 1);
+    assert.equal((await f.pool.query('SELECT next_attempt_at>clock_timestamp() AS backoff FROM mulch_sandbox_cart_completion_jobs WHERE id=$1', [pending.id])).rows[0].backoff, true);
+    assert.equal(f.writes, 0); assert.equal(fee.ready, false); assert.equal(fee.actual_fee_minor, null);
+    assert.equal(summary.capturedCount, 1); assert.equal(summary.lifetimeGrossMinor, '1000');
+    assert.equal(summary.collectedFeeMinor, '0'); assert.equal(summary.pendingCheckoutId, d.id);
+    f.actualFeeMinor = '28'; await f.makeDue(d.id);
+    assert.equal(await f.service.completion.drain(), 1);
+    await until(async () => (await f.jobs(d.id))[0]?.state === 'completed');
+    const final = await f.attempt(d.id), settled = await f.fees.get(final), [completed] = await f.jobs(d.id);
+    assert.equal(final.state, 'order_created'); assert.equal(final.payment_id, event.paymentId); assert.equal(f.writes, 1);
+    assert.equal(completed.attempts, 2); assert.equal(completed.last_issue, null); assert.ok(completed.finished_at);
+    assert.deepEqual(settled.counted_at, fee.counted_at); assert.equal(settled.actual_fee_minor, '28'); assert.equal(settled.ready, true);
+    assert.equal((await f.summary()).capturedCount, 1); assert.equal((await f.summary()).lifetimeGrossMinor, '1000');
+    assert.equal((await f.summary()).collectedFeeMinor, '28'); assert.equal((await f.summary()).pendingCheckoutId, null);
+    assert.equal(f.posts.length, 1); await f.productionEmpty();
+  });
+
+  await t.test('post-write uncertainty remains a read-only queue retry across restart without another write or capture', async t => {
+    const f = await fixture(t, { sharedBridge: true }), { draft: d, attempt: a } = await f.payable(), event = await f.event(a);
+    f.actualFeeMinor = '28'; f.unknownWrite = true;
+    await f.service.receiveVerified(event);
+    await until(async () => { const [job] = await f.jobs(d.id); return job?.state === 'pending' && job.last_issue === 'order_uncertain'; });
+    await f.service.completion.stop();
+    const uncertain = await f.attempt(d.id), fee = await f.fees.get(uncertain), summary = await f.summary();
+    assert.equal(uncertain.state, 'order_uncertain'); assert.ok(uncertain.order_write_started_at); assert.equal(f.writes, 1);
+    assert.equal(summary.capturedCount, 1); assert.equal(summary.collectedFeeMinor, '28');
+    f.unknownWrite = false; f.service = f.restart();
+    assert.equal(f.service.sharedBridgeEnabled, true); assert.equal(await f.service.completion.ready(), true);
+    await f.makeDue(d.id); assert.equal(await f.service.completion.drain(), 1);
+    const [retry] = await f.jobs(d.id);
+    assert.equal(retry.state, 'pending'); assert.equal(retry.last_issue, 'order_uncertain');
+    assert.equal(f.writes, 1); assert.equal(f.reads, 1);
+    assert.deepEqual((await f.attempt(d.id)).order_write_started_at, uncertain.order_write_started_at);
+    assert.deepEqual(await f.fees.get(await f.attempt(d.id)), fee); assert.deepEqual(await f.summary(), summary);
+    f.foundOrder = { id: 'gid://shopify/Order/9999', test: true, currencyCode: 'USD', total: '10.00' };
+    await f.makeDue(d.id); assert.equal(await f.service.completion.drain(), 1);
+    const final = await f.attempt(d.id), [completed] = await f.jobs(d.id);
+    assert.equal(completed.state, 'completed'); assert.equal(final.state, 'order_created'); assert.equal(final.order_id, f.foundOrder.id);
+    assert.equal(final.payment_id, event.paymentId); assert.equal(final.inventory_behaviour, 'DECREMENT_OBEYING_POLICY');
+    assert.deepEqual(final.order_write_started_at, uncertain.order_write_started_at);
+    assert.equal(f.writes, 1); assert.equal(f.reads, 2); assert.equal(f.posts.length, 1);
+    assert.deepEqual(await f.fees.get(final), fee); assert.deepEqual(await f.summary(), summary); await f.productionEmpty();
+  });
+
+  await t.test('migration 008 defaults historical rows to BYPASS while only new shared drafts freeze the immutable obeying mode', async t => {
+    const f = await fixture(t, { legacy: true, sharedBridge: true }), old = await f.attempt(f.legacy.id);
+    const { inventory_behaviour: mode, payment_flow: flow, ...history } = old;
+    assert.equal(mode, 'BYPASS'); assert.equal(flow, 'parent-v1'); assert.deepEqual(history, f.legacy);
+    assert.equal((await f.service.process(old.id)).order.id, old.order_id);
+    assert.equal(await f.fees.get(old), null); assert.equal((await f.jobs(old.id)).length, 0);
+    const d = await f.draft(), fresh = await f.attempt(d.id);
+    assert.equal(fresh.inventory_behaviour, 'DECREMENT_OBEYING_POLICY'); assert.equal(fresh.payment_flow, 'merchant-v1');
+    await assert.rejects(f.pool.query("UPDATE mulch_sandbox_cart_checkouts SET inventory_behaviour='DECREMENT_OBEYING_POLICY' WHERE id=$1", [old.id]), { code: '23514' });
+    await assert.rejects(f.pool.query("UPDATE mulch_sandbox_cart_checkouts SET inventory_behaviour='BYPASS' WHERE id=$1", [d.id]), { code: '23514' });
+    await assert.rejects(f.pool.query("UPDATE mulch_sandbox_cart_checkouts SET inventory_behaviour='foreign-policy' WHERE id=$1", [d.id]), { code: '23514' });
+    await f.pool.query('UPDATE mulch_sandbox_cart_checkouts SET inventory_behaviour=inventory_behaviour WHERE id=$1', [d.id]);
+    assert.deepEqual(await f.attempt(old.id), old); assert.deepEqual(await f.attempt(d.id), fresh);
+    assert.equal(f.writes, 0); assert.equal(f.posts.length, 0); assert.equal((await f.summary()).capturedCount, 0);
+    await f.productionEmpty();
+  });
+
   await t.test('explicit same-full-hash renewal refreshes only existing evidence and preserves every frozen ID, quote row, fee and slot', async t => {
     const f = await fixture(t), { draft: d, attempt: before, originalExpiresAt } = await f.expiredPrepared();
     const fee = await f.fees.get(before), summary = await f.summary();

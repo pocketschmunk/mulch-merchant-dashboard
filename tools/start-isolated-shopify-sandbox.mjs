@@ -6,6 +6,7 @@ import { createAuth } from '../server/src/auth.js';
 import { createEntitlements } from '../server/src/entitlements.js';
 import { fail } from '../server/src/security.js';
 import { provisionApprovedSandboxMerchant } from '../server/src/sandbox-merchant-provision.js';
+import { prepareSharedSandboxFee } from './prepare-shared-sandbox-fee.mjs';
 
 const PRODUCTION_DB_HOST = 'dpg-dc37b4vlot8c739aki40-a';
 const PRODUCTION_ACCOUNT = 'biz_9mMz04b8KEJcd7';
@@ -122,24 +123,38 @@ try {
       console.log(`Installed isolated sandbox merchant schema ${version}; no provider account or payment operation performed.`);
     }
   }
+  const sharedBridgeMode = process.env.MULCH_SANDBOX_SHARED_BRIDGE_ENABLED === 'yes';
+  if (sharedBridgeMode) {
+    const schema = await pool.query('SELECT 1 FROM mulch_schema_migrations WHERE version=8');
+    if (!schema.rows.length) {
+      if (process.env.MULCH_SANDBOX_INSTALL_SHARED_BRIDGE_SCHEMA !== 'yes') throw new Error('Explicit isolated shared-bridge schema installation is required.');
+      await pool.query(await readFile(new URL('../server/migrations/008_sandbox_cart_completion.sql', import.meta.url), 'utf8'));
+      console.log('Installed isolated shared fee-completion schema 8; no provider payment or order operation performed.');
+    }
+  }
   const auth = sandboxAuth(createAuth({ pool, env: process.env }), pool);
   const entitlements = createEntitlements({ pool, env: process.env });
-  let approvedVerification, resumeCart, provisionMerchant;
+  let approvedVerification, resumeCart, provisionMerchant, sandboxCart, sandboxMerchant, preparation;
   const server = createApp({ pool, env: process.env, auth, entitlements,
     onSandboxReady: checkout => { approvedVerification = () => checkout.runCorrectedVerification(); },
-    onSandboxCartReady: checkout => { if (checkout.configured) resumeCart = () => checkout.resumePending(); },
-    onSandboxMerchantReady: onboarding => { provisionMerchant = () => provisionApprovedSandboxMerchant({ pool, env: process.env, onboarding, entitlements }); } });
+    onSandboxCartReady: checkout => { sandboxCart = checkout; if (checkout.configured) resumeCart = () => checkout.resumePending(); },
+    onSandboxMerchantReady: onboarding => { sandboxMerchant = onboarding; provisionMerchant = () => provisionApprovedSandboxMerchant({ pool, env: process.env, onboarding, entitlements }); } });
   const port = Number(process.env.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid TCP port.');
   server.listen(port, '0.0.0.0', () => {
     console.log(`Mulch isolated Shopify sandbox ready on port ${port}. Account restricted to ${TARGET_EMAIL}; payment activation flags remain disabled.`);
-    if (provisionMerchant) setImmediate(() => {
+    if (sharedBridgeMode && process.env.MULCH_SANDBOX_PREPARE_SHARED_FEE === 'yes') setImmediate(() => {
+      preparation = prepareSharedSandboxFee({ pool, env: process.env, entitlements, cart: sandboxCart, merchant: sandboxMerchant })
+        .then(outcome => console.log('MULCH_SHARED_FEE_TEST ' + JSON.stringify(outcome)))
+        .catch(() => console.log('MULCH_SHARED_FEE_TEST ' + JSON.stringify({ state: 'preparation_unavailable', realMoney: false })));
+    });
+    if (!sharedBridgeMode && provisionMerchant) setImmediate(() => {
       void provisionMerchant().then(outcome => console.log('MULCH_SANDBOX_MERCHANT_PROVISION_OUTCOME ' + JSON.stringify(outcome)))
         .catch(() => console.log('MULCH_SANDBOX_MERCHANT_PROVISION_OUTCOME ' + JSON.stringify({ state: 'provider_or_paid_owner_check_unconfirmed',
           realChargePerformed: false, automaticReplayAllowed: false })));
     });
-    if (resumeCart) setImmediate(() => { void resumeCart().catch(() => console.log('Pending sandbox cart work stopped safely; no checkout creation or uncertain order replay.')); });
-    if (approvedVerification) setImmediate(() => {
+    if (!sharedBridgeMode && resumeCart) setImmediate(() => { void resumeCart().catch(() => console.log('Pending sandbox cart work stopped safely; no checkout creation or uncertain order replay.')); });
+    if (!sharedBridgeMode && approvedVerification) setImmediate(() => {
       void approvedVerification().then(view => console.log('MULCH_APPROVED_TAG_CORRECTION_OUTCOME ' + JSON.stringify({
         approval: 'owner-2026-12-01T23:11:28Z', attemptId: view.id, state: view.state,
         outcome: view.tagCorrection?.outcome || 'existing_order_verified',
@@ -151,7 +166,7 @@ try {
     });
   });
   let closing = false;
-  async function close() { if (closing) return; closing = true; const deadline = setTimeout(() => process.exit(1), 10000).unref(); server.closeIdleConnections(); await new Promise(resolve => server.close(resolve)); await pool.end(); clearTimeout(deadline); }
+  async function close() { if (closing) return; closing = true; const deadline = setTimeout(() => process.exit(1), 10000).unref(); await server.stopSandboxCompletion?.(); server.closeIdleConnections(); await new Promise(resolve => server.close(resolve)); await preparation; await pool.end(); clearTimeout(deadline); }
   process.on('SIGTERM', close); process.on('SIGINT', close);
 } catch (error) {
   await pool.end();

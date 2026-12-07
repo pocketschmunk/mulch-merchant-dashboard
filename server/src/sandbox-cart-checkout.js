@@ -5,6 +5,8 @@ import { shopifyConfiguration } from './shopify-security.js';
 import { createSandboxCartShopify, SANDBOX_CART_TEST_DESTINATION } from './sandbox-cart-shopify.js';
 import { createSandboxCartWhop, matchingCartMetadata } from './sandbox-cart-whop.js';
 import { createSandboxCartFees } from './sandbox-cart-fees.js';
+import { reconcileSandboxCartFee } from './sandbox-cart-fee-engine.js';
+import { createSandboxCartCompletion } from './sandbox-cart-completion.js';
 import { POLICY_VERSION } from './fees.js';
 import { requireSandboxMerchantCardEvidence } from './sandbox-merchant-onboarding.js';
 import { SANDBOX_QUOTE_REVALIDATION_MS, validatedSandboxQuoteRevalidation, sandboxCartPaymentInValidity, effectiveSandboxQuoteExpiresAt } from './sandbox-cart-validity.js';
@@ -159,7 +161,21 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
   const adapter = suppliedAdapter || createSandboxCartShopify();
   const whop = suppliedWhop || createSandboxCartWhop({ ...paymentConfig, merchantFeesEnabled: merchantFlowEnabled });
   const inFlight = new Set();
-  function ready() { if (!configured) fail('sandbox_cart_unconfigured', messages.unconfigured, 503); }
+  const sharedBridgeRequested = env.MULCH_SANDBOX_SHARED_BRIDGE_ENABLED === 'yes';
+  const sharedBridgeEnabled = sharedBridgeRequested && merchantFlowEnabled;
+  const completion = createSandboxCartCompletion({ pool, enabled: sharedBridgeEnabled, processJob: async job => {
+    // The durable ID-only job is not payment authority. Correlate its original
+    // signed receipt again before the existing locked native payment processor.
+    const bound = await pool.query(`SELECT 1 FROM mulch_sandbox_cart_checkouts c
+      JOIN mulch_sandbox_cart_webhooks w ON w.checkout_id=c.id AND w.payment_id=c.payment_id
+      WHERE c.id=$1 AND c.payment_id=$2 AND w.webhook_id=$3 AND c.redacted_at IS NULL`,
+    [job.checkoutId, job.paymentId, job.eventId]);
+    if (bound.rows.length !== 1) fail('sandbox_cart_completion_conflict', 'The original signed sandbox payment binding is unavailable.', 409);
+    return process(job.checkoutId);
+  } });
+  function ready() {
+    if (!configured || (sharedBridgeRequested && !sharedBridgeEnabled)) fail('sandbox_cart_unconfigured', messages.unconfigured, 503);
+  }
   function seal(value, storeId, id, purpose) {
     const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, iv);
     cipher.setAAD(Buffer.from(`mulch-sandbox-cart:v1:${SHOP}:${storeId}:${id}:${purpose}`));
@@ -266,6 +282,7 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     }
     return { id: a.id, state: a.state, expiresAt: new Date(a.buyer_expires_at).toISOString(), quote: loaded ? { ...safeQuote(loaded.quote, loaded.record), expiresAt: effectiveExpiry } : null,
       paymentPreparationStarted,
+      ...(a.inventory_behaviour === 'DECREMENT_OBEYING_POLICY' ? { sharedFeeEngine: true, inventoryBehaviour: a.inventory_behaviour } : {}),
       ...(canRevalidateQuote ? { canRevalidateQuote: true } : {}),
       ...(cart ? { cart } : {}), ...(a.purchase_url ? { purchaseUrl: a.purchase_url } : {}),
       ...(a.payment_id ? { paymentId: a.payment_id } : {}), ...(a.state === 'order_created' && a.order_id && a.order_data?.id === a.order_id ? { order: a.order_data } : {}),
@@ -316,6 +333,9 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     }
     if (merchantFlowRequested && !merchantFlowEnabled) fail('sandbox_merchant_cart_unconfigured',
       'Merchant-child sandbox checkout requires its separate onboarding and signed child webhook configuration. No root-account fallback is allowed.', 503);
+    if (sharedBridgeRequested && (!sharedBridgeEnabled || !(await completion.ready()))) {
+      fail('sandbox_cart_completion_unavailable', 'The isolated shared-bridge schema must be installed before a new TEST checkout.', 503);
+    }
     const count = (await client.query("SELECT count(*)::int AS count FROM mulch_sandbox_cart_checkouts WHERE store_id=$1 AND created_at>clock_timestamp()-interval '1 hour'", [row.id])).rows[0].count;
     if (count >= 30) fail('sandbox_cart_rate_limit', 'At most thirty new sandbox buyer sessions per store per hour are allowed.', 429);
     let record = null;
@@ -328,7 +348,9 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     const binding = merchantFlowEnabled ? await merchantOnboarding.paymentTestBinding(row, client) : null;
     const values = [id,row.id,row.owner_id,requestId,requestHash,record?.id || null,record?.quote_hash || null,cart ? seal(cart,row.id,id,'cart') : null,
       digest(token(identity)),new Date(Date.now()+7200000).toISOString(),binding ? binding.account_id : paymentConfig.accountId,messages.draft];
-    const query = binding
+    const query = binding && sharedBridgeEnabled
+      ? "INSERT INTO mulch_sandbox_cart_checkouts(id,store_id,owner_id,request_id,request_hash,quote_id,quote_hash,cart_input_ciphertext,buyer_token_hash,buyer_expires_at,account_id,safe_message,payment_flow,inventory_behaviour) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'merchant-v1','DECREMENT_OBEYING_POLICY') RETURNING *"
+      : binding
       ? "INSERT INTO mulch_sandbox_cart_checkouts(id,store_id,owner_id,request_id,request_hash,quote_id,quote_hash,cart_input_ciphertext,buyer_token_hash,buyer_expires_at,account_id,safe_message,payment_flow) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'merchant-v1') RETURNING *"
       : 'INSERT INTO mulch_sandbox_cart_checkouts(id,store_id,owner_id,request_id,request_hash,quote_id,quote_hash,cart_input_ciphertext,buyer_token_hash,buyer_expires_at,account_id,safe_message) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *';
     a = (await client.query(query, values)).rows[0];
@@ -551,6 +573,7 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     ready();
     if (!plain(event) || !/^[A-Za-z0-9_-]{1,128}$/.test(event.id || '') || !HASH.test(event.hash || '') || !/^pay_[A-Za-z0-9]+$/.test(event.paymentId || '')) fail('sandbox_cart_webhook_invalid', 'A verified signed sandbox payment envelope is required.', 401);
     uuid(event.checkoutId);
+    if (sharedBridgeEnabled && !(await completion.ready())) fail('sandbox_cart_completion_unavailable', 'Durable sandbox completion is not ready.', 503);
     const received = await locked(event.checkoutId, async client => {
       const a = await attempt(event.checkoutId,client);
       const fee = a.payment_flow === 'merchant-v1' ? await fees.get(a, client) : null;
@@ -574,12 +597,15 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
         if (old || (previous && (previous.event_hash !== event.hash || previous.checkout_id !== a.id || previous.payment_id !== event.paymentId))) fail('sandbox_cart_webhook_conflict', 'The signed event identifier conflicts with a durable payment receipt.', 409);
         await client.query('INSERT INTO mulch_sandbox_cart_webhooks(webhook_id,event_hash,checkout_id,payment_id) VALUES($1,$2,$3,$4) ON CONFLICT(webhook_id) DO NOTHING', [event.id,event.hash,a.id,event.paymentId]);
         await client.query("UPDATE mulch_sandbox_cart_checkouts SET payment_id=$2,state=CASE WHEN order_write_started_at IS NULL AND state IN ('creating','checkout_ready','blocked') THEN 'payment_received' ELSE state END,updated_at=clock_timestamp() WHERE id=$1", [a.id,event.paymentId]);
+        if (sharedBridgeEnabled) await completion.enqueue(client, { eventId: event.id, checkoutId: a.id, paymentId: event.paymentId });
         await client.query('COMMIT');
         return { accepted: true,duplicate: Boolean(previous) };
       } catch (error) { await client.query('ROLLBACK'); throw error; }
     });
-    // Only the receipt is acknowledged, and duplicates may re-kick pending readonly reconciliation.
-    setImmediate(() => { void kick(event.checkoutId).catch(() => {}); });
+    // Receipt, payment and job commit together before ACK. A lost wakeup or app
+    // restart is recovered by the existing-process leased worker, not the buyer.
+    if (sharedBridgeEnabled) completion.wake();
+    else setImmediate(() => { void kick(event.checkoutId).catch(() => {}); });
     return received;
   }
   async function process(rowOrId, suppliedId) {
@@ -605,7 +631,9 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
         await byAttempt(a,client);
         await client.query("UPDATE mulch_sandbox_cart_checkouts SET state=CASE WHEN order_write_started_at IS NULL THEN 'payment_verified' ELSE state END,payment_verified_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1", [id]);
         if (fee) {
-          const collection = await fees.capture(a, payment, payment.applicationFee);
+          const collection = a.inventory_behaviour === 'DECREMENT_OBEYING_POLICY'
+            ? await reconcileSandboxCartFee({ attempt: a, quote: loaded.quote, fee, payment, fees })
+            : await fees.capture(a, payment, payment.applicationFee);
           if (collection.ready !== true) {
             await client.query('UPDATE mulch_sandbox_cart_checkouts SET safe_message=$2,updated_at=clock_timestamp() WHERE id=$1',
               [id, 'Waiting for verified sandbox application-fee collection. No TEST order success is implied.']);
@@ -614,12 +642,20 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
         }
         const result = await shopify.withSandboxOrderAccess(row, async context => {
           await byAttempt(a,client); // Immediately before the guarded native call, not just at webhook intake/startup.
-          if (a.order_write_started_at) return adapter.reconcile(context,{ checkoutId: id,quote: loaded.quote });
+          const input = { checkoutId: id, quote: loaded.quote,
+            ...(a.inventory_behaviour === 'DECREMENT_OBEYING_POLICY'
+              ? { inventoryBehaviour: a.inventory_behaviour, paymentId: a.payment_id } : {}) };
+          if (a.order_write_started_at) return adapter.reconcile(context,input);
           // Commit the irreversible write marker BEFORE invoking the adapter. Any failure afterwards is read-only forever.
           await client.query("UPDATE mulch_sandbox_cart_checkouts SET state='order_creating',order_write_started_at=clock_timestamp(),safe_message=$2,updated_at=clock_timestamp() WHERE id=$1 AND order_write_started_at IS NULL", [id,messages.uncertain]);
-          return adapter.create(context,{ checkoutId: id,quote: loaded.quote });
+          return adapter.create(context,input);
         });
         const proof = orderProof(result,loaded.quote);
+        if (a.inventory_behaviour === 'DECREMENT_OBEYING_POLICY') {
+          proof.inventoryBehaviour = a.inventory_behaviour; // Requested policy, not a claim of observed stock delta.
+          proof.paymentId = a.payment_id;
+          proof.feeEngine = 'shared-reconcile-v1';
+        }
         const saved = (await client.query("UPDATE mulch_sandbox_cart_checkouts SET state='order_created',order_id=$2,order_data=COALESCE(order_data,'{}'::jsonb)||$3::jsonb,safe_message=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *", [id,proof.id,json(proof)])).rows[0];
         return viewOf(saved,client);
       } catch {
@@ -649,5 +685,5 @@ export function createSandboxCartCheckout({ pool, env = {}, models, shopify, ent
     for (const row of rows) { try { await kick(row.id); } catch { /* Fail closed on revoked paid leases and locked attempts. */ } }
     return { resumed: rows.length };
   }
-  return Object.freeze({ enabled,configured,merchantFlowEnabled,status,catalog,quote,create,start,view,buyerQuote,pay,receiveVerified,process,reconcile,resumePending });
+  return Object.freeze({ enabled,configured,merchantFlowEnabled,sharedBridgeEnabled,completion,status,catalog,quote,create,start,view,buyerQuote,pay,receiveVerified,process,reconcile,resumePending });
 }

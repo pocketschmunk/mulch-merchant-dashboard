@@ -17,6 +17,7 @@ import { createShopperRoutes } from './shopper-routes.js';
 import { createShopperOrderWriteback } from './shopper-orders.js';
 import { createShopperCompletion } from './shopper-completion.js';
 import { createStorefrontConnectorPackage } from './storefront-connector.js';
+import { createShopperOperations } from './shopper-operations.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -37,7 +38,7 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees, subscriberSetup: suppliedSubscriberSetup, shopperCheckout: suppliedShopperCheckout, shopperReview: suppliedShopperReview, shopperProvider: suppliedShopperProvider, shopperAuthority: suppliedShopperAuthority, shopperOrders: suppliedShopperOrders, shopperCompletion: suppliedShopperCompletion }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees, subscriberSetup: suppliedSubscriberSetup, shopperCheckout: suppliedShopperCheckout, shopperReview: suppliedShopperReview, shopperProvider: suppliedShopperProvider, shopperAuthority: suppliedShopperAuthority, shopperOrders: suppliedShopperOrders, shopperCompletion: suppliedShopperCompletion, shopperOperations: suppliedShopperOperations }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
@@ -46,6 +47,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const shopperProvider = suppliedShopperProvider ?? new ShopperWhopProvider(env);
   const shopperAuthority = suppliedShopperAuthority ?? createShopperAuthority({ pool, models, entitlements, shopify, merchantOnboarding, env });
   const shopperReview = suppliedShopperReview ?? createShopperReview({ pool, authority: shopperAuthority, provider: shopperProvider, env });
+  models.shopperReview = shopperReview;
   const shopperOrders = suppliedShopperOrders ?? createShopperOrderWriteback({ pool, models, shopify, env });
   models.orderWriteback = shopperOrders;
   let shopperCheckout;
@@ -61,6 +63,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const transactionFees = suppliedTransactionFees ?? { ...transactionBridge,
     charge: transactionCheckout ? transactionBridge.charge : shopperCheckout.chargeForMerchant };
   const subscriberSetup = suppliedSubscriberSetup ?? createSubscriberSetup({ models, shopify, merchantOnboarding });
+  const shopperOperations = suppliedShopperOperations ?? createShopperOperations({ pool, env });
   const server = createServer(async (req, res) => {
     const shopperPage = /^\/checkout\/(?:store|shopper)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
     securityHeaders(res, env, shopperPage);
@@ -139,6 +142,13 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (section === 'shopper-operations') {
+        if (req.method !== 'GET' || part || resourceId || action) fail('not_found', 'API route not found.', 404);
+        if (url.search) fail('invalid_input', 'Payment operations accepts no query parameters.');
+        const status = await shopperOperations.status(row);
+        await models.storeRow(session.user.id, row.id);
+        return send(res, 200, status);
+      }
       if (section === 'storefront-connector') {
         if (req.method !== 'GET' || part || resourceId || action) fail('not_found', 'API route not found.', 404);
         if (url.search) fail('invalid_input', 'Connector downloads accept no query parameters.');
@@ -296,7 +306,11 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   server.requestTimeout = 30000;
   server.headersTimeout = 15000;
   server.keepAliveTimeout = 5000;
-  server.once('listening', () => { Promise.resolve(shopperCompletion.start()).catch(() => {}); });
-  server.once('close', () => { Promise.resolve(shopperCompletion.stop()).catch(() => {}); });
+  server.stopBackgroundTasks = async () => { await Promise.all([shopperCompletion.stop(), shopperOperations.stop()]); };
+  server.once('listening', () => {
+    Promise.resolve(shopperCompletion.start()).catch(() => {});
+    Promise.resolve(shopperOperations.start()).catch(() => {});
+  });
+  server.once('close', () => { Promise.resolve(server.stopBackgroundTasks()).catch(() => {}); });
   return server;
 }

@@ -21,6 +21,89 @@ function assertBlockedGates(checks) {
   for (const key of liveCapabilities) assert.equal(available[key].available, false, key);
 }
 
+test('implemented checkout, review and order paths are distinguished from first-merchant live acceptance', () => {
+  const checks = setupChecks(store, fees, saved);
+  const byId = indexed(checks);
+  const available = capabilities(store.plan, store);
+  assert.match(byId.payments.detail, /payment and shared fee-service source are implemented/);
+  assert.match(byId.payments.detail, /disabled pending first-merchant production acceptance/);
+  assert.match(byId.runtime.detail, /Shopper checkout and paid Shopify order write-back are implemented/);
+  assert.match(byId.runtime.detail, /fulfillment remains in Shopify/);
+  assert.match(byId.review.detail, /exact-store review workflow is implemented/);
+  assert.match(byId.review.detail, /Use Payments to inspect the current catalog, product, tax and shipping review/);
+  assert.match(byId.shopify.detail, /implemented paid-order write-back requires its separate verified grant/);
+  for (const key of ['checkoutActivation', 'livePayments', 'customerCheckout']) {
+    assert.match(available[key].reason, /implemented/);
+    assert.match(available[key].reason, /first-merchant production acceptance/);
+  }
+  assert.match(available.storeReview.reason, /Use Payments to inspect the current/);
+  for (const shopify of ['verified', 'unverified', undefined]) {
+    const reason = capabilities(store.plan, { ...store, readiness: { ...store.readiness, shopify } }).shopifyConnection.reason;
+    assert.match(reason, /Paid Shopify order write-back is implemented/);
+    assert.doesNotMatch(reason, /not implemented|not configured/);
+  }
+  const explanations = [...checks.map(check => check.detail), ...Object.values(available).map(value => value.reason || '')].join('\n');
+  assert.doesNotMatch(explanations, /not implemented|not been implemented|runtime is not configured|adapter is not configured/);
+  assertBlockedGates(checks);
+});
+
+test('store readiness flags and plan selection never substitute for trusted live activation evidence', () => {
+  for (const plan of ['standard', 'premium']) {
+    for (const flags of [
+      {},
+      { shopify: 'verified', consent: true, payments: 'verified', storeReview: 'verified', runtime: 'verified' },
+      { shopify: 'verified', consent: true, livePayments: true, customerCheckout: true, refunds: true, renewalRuntime: true }
+    ]) {
+      const current = { ...store, plan, readiness: flags };
+      const available = capabilities(plan, current);
+      for (const key of liveCapabilities) assert.equal(available[key].available, false, `${plan}: ${key}`);
+      const byId = indexed(setupChecks(current, fees, saved));
+      for (const id of ['payments', 'review', 'runtime', 'ai-mcp']) assert.equal(byId[id].status, 'blocked', id);
+    }
+  }
+});
+
+test('only the validated exact approved review state exposes review readiness, never payment readiness', () => {
+  for (const plan of ['standard', 'premium']) {
+    for (const review of ['approved', 'verified', 'unknown', 'APPROVED', 'approved ', '', true, { approved: true }, null, undefined]) {
+      const current = { ...store, plan, readiness: { ...store.readiness, storeReview: review } };
+      const approved = review === 'approved';
+      const available = capabilities(plan, current);
+      const byId = indexed(setupChecks(current, fees, saved));
+      assert.equal(available.storeReview.available, approved);
+      assert.equal(byId.review.status, approved ? 'verified' : 'blocked');
+      for (const key of liveCapabilities.filter(key => key !== 'storeReview')) {
+        assert.equal(available[key].available, false, `${plan}: ${key}`);
+      }
+      for (const id of ['payments', 'runtime', 'ai-mcp']) assert.equal(byId[id].status, 'blocked', id);
+      if (approved) {
+        assert.match(byId.review.detail, /current saved exact-store product, tax, catalog and shipping review is approved/);
+        assert.match(available.storeReview.reason, /Use Payments to inspect the current review/);
+        assert.match(byId.review.detail, /Live customer payments remain disabled/);
+        assert.doesNotMatch(byId.review.detail, /native.*acceptance.*verified|payments.*enabled/);
+      } else {
+        assert.match(byId.review.detail, /exact-store review workflow is implemented/);
+        assert.match(byId.review.detail, /saved readiness or operator flags cannot approve/);
+      }
+    }
+  }
+});
+
+test('only the exact owner-admin access source uses the explicit paid-plan exception wording', () => {
+  for (const plan of ['standard', 'premium']) {
+    const admin = indexed(setupChecks({ ...store, plan, accessSource: 'owner-admin' }, fees, saved)).plan;
+    assert.equal(admin.status, 'verified');
+    assert.match(admin.detail, /Owner-admin access is authorized for this store and checked on every request/);
+    assert.match(admin.detail, /explicit exception does not attest to a paid membership/);
+    assert.doesNotMatch(admin.detail, /active paid .* membership is bound/);
+    for (const accessSource of [undefined, null, '', 'owner-admin ', 'OWNER-ADMIN', 'administrator', 'paid-entitlement']) {
+      const paid = indexed(setupChecks({ ...store, plan, accessSource }, fees, saved)).plan;
+      assert.equal(paid.status, 'verified');
+      assert.equal(paid.detail, `An active paid ${plan === 'premium' ? 'Premium' : 'Standard'} membership is bound to this store; its proof is checked on every request.`);
+    }
+  }
+});
+
 test('two-argument setup checks remain safe with disabled onboarding and distinguish declaration from verification', () => {
   for (const status of [undefined, null, {}]) {
     const checks = setupChecks(store, fees, status);

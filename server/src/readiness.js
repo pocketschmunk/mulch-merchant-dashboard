@@ -1,18 +1,23 @@
 import { PREMIUM_KINDS } from './validation.js';
 
-const NOT_READY = 'The external provider/deployment runtime is not implemented or verified; drafts do not enable live operations.';
+const NOT_READY = 'Live provider activation is unavailable; saved configuration and readiness flags do not enable live operations.';
+const CHECKOUT_NOT_READY = 'Shopper checkout and paid Shopify order write-back are implemented. Live customer payments remain disabled pending first-merchant production acceptance; fulfillment remains in Shopify.';
+const REVIEW_NOT_READY = 'The exact-store review workflow is implemented. Use Payments to inspect the current catalog, product, tax and shipping review; saved readiness or operator flags cannot approve a store.';
+const REVIEW_APPROVED = 'A current saved exact-store product, tax, catalog and shipping review is approved. Use Payments to inspect the current review. Live customer payments remain disabled pending first-merchant production acceptance.';
 export function capabilities(plan, store) {
   const data = {
     configuration: { available: true }, analytics: { available: true },
     'checkout-design': { available: true }, 'thank-you': { available: true }, offer: { available: true },
     discount: { available: true }, 'buy-link': { available: true }, survey: { available: true },
     experiment: { available: true }, general: { available: true }, shipping: { available: true }, integration: { available: true },
-    checkoutActivation: { available: false, reason: NOT_READY }, livePayments: { available: false, reason: NOT_READY },
+    checkoutActivation: { available: false, reason: CHECKOUT_NOT_READY }, livePayments: { available: false, reason: CHECKOUT_NOT_READY },
     shopifyConnection: store?.readiness?.shopify === 'verified'
-      ? { available: true, reason: 'Provider ownership verified for read-only products and recent orders. Paid-order write-back and payment activation remain unavailable.' }
-      : { available: false, reason: 'Authorize Shopify ownership before syncing read-only products and recent orders. Paid-order write-back is not implemented.' },
-    storeReview: { available: false, reason: 'A verified review adapter is not configured.' },
-    pixelDelivery: { available: false, reason: NOT_READY }, customerCheckout: { available: false, reason: NOT_READY },
+      ? { available: true, reason: 'Provider ownership is verified for products and recent orders. Paid Shopify order write-back is implemented but remains separately gated; live customer payments are disabled.' }
+      : { available: false, reason: 'Authorize Shopify ownership before syncing products and recent orders. Paid Shopify order write-back is implemented and requires its separate verified grant and payment gates.' },
+    // Only publicStore's validated current saved review supplies the exact approved state.
+    storeReview: store?.readiness?.storeReview === 'approved'
+      ? { available: true, reason: REVIEW_APPROVED } : { available: false, reason: REVIEW_NOT_READY },
+    pixelDelivery: { available: false, reason: NOT_READY }, customerCheckout: { available: false, reason: CHECKOUT_NOT_READY },
     customerPortalRuntime: { available: false, reason: NOT_READY }, renewalRuntime: { available: false, reason: NOT_READY },
     recoveryRuntime: { available: false, reason: NOT_READY }, experimentRuntime: { available: false, reason: NOT_READY },
     refunds: { available: false, reason: NOT_READY }, customDomainSsl: { available: false, reason: NOT_READY },
@@ -61,17 +66,17 @@ export function setupChecks(store, fees, merchantStatus = null) {
     : account ? 'Saved verification is incomplete or inconsistent. Explicitly refresh verification in Payments; customer payments remain disabled.'
     : 'Connect or resume this store’s permanent Whop account in Payments before requesting verification.';
   return [
-    { id: 'plan', label: 'Paid Mulch plan', status: 'verified', detail: `An active paid ${store.plan === 'premium' ? 'Premium' : 'Standard'} membership is bound to this store; its proof is checked on every request.` },
-    { id: 'shopify', label: 'Shopify ownership', status: store.readiness.shopify === 'verified' ? 'verified' : 'blocked', detail: store.readiness.shopify === 'verified' ? 'Provider shop identity and read-only authorization are verified. Product/order snapshots are visible in Store & Shopify; this does not verify payment processing or order write-back.' : 'A saved shop domain is not ownership proof. Complete Shopify authorization from Store & Shopify.' },
+    { id: 'plan', label: 'Paid Mulch plan', status: 'verified', detail: store.accessSource === 'owner-admin' ? 'Owner-admin access is authorized for this store and checked on every request. This explicit exception does not attest to a paid membership.' : `An active paid ${store.plan === 'premium' ? 'Premium' : 'Standard'} membership is bound to this store; its proof is checked on every request.` },
+    { id: 'shopify', label: 'Shopify ownership', status: store.readiness.shopify === 'verified' ? 'verified' : 'blocked', detail: store.readiness.shopify === 'verified' ? 'Provider shop identity and authorization are verified. Product/order snapshots are visible in Store & Shopify; implemented paid-order write-back requires its separate verified grant and payment gates.' : 'A saved shop domain is not ownership proof. Complete Shopify authorization from Store & Shopify.' },
     { id: 'country', label: 'Merchant country', status: countryVerified ? 'verified' : declaredCountry ? 'configured' : 'missing', detail: countryVerified ? 'Fresh saved Whop evidence confirms the merchant’s registered country. This does not enable customer payments.' : declaredCountry ? 'A country declaration is saved, not verified. Complete Whop onboarding and explicitly refresh identity and registered-country verification in Payments.' : 'Save a merchant country declaration, then complete Whop onboarding and explicitly refresh registered-country verification in Payments.' },
     { id: 'consent', label: 'Tax-inclusive fee consent', status: store.readiness.consent ? 'verified' : 'missing', detail: store.readiness.consent ? 'Current policy acceptance is durably recorded. This does not verify a payment connection.' : 'Accept the current 2.8% → 1.5% → 0.5% fee policy.' },
     { id: 'whop-onboarding', label: 'Whop infrastructure and schema', status: infrastructure ? 'configured' : 'blocked', detail: infrastructure ? 'Production merchant Whop configuration and database schema are ready for explicit onboarding. No customer payments are activated.' : production && merchantStatus.configured === true ? 'Ask the operator to complete merchant Whop database migrations and schema readiness before connecting this store.' : 'Ask the operator to enable and configure production merchant Whop onboarding. No account or customer payments are activated.' },
     { id: 'whop-account', label: 'Per-store Whop account', status: accountStatus, detail: accountDetail },
     { id: 'whop-verification', label: 'Fresh Whop identity and country verification', status: verified ? 'verified' : account && state === 'verification_pending' ? 'missing' : 'blocked', detail: verificationDetail },
-    { id: 'payments', label: 'Connected merchant payments', status: 'blocked', detail: 'Merchant onboarding and country verification do not enable customer payments. A separately verified payment, fee-service and checkout runtime is still required; no API-key/business-ID shortcut enables it.' },
-    { id: 'review', label: 'Store review', status: 'blocked', detail: 'Verified store-review runtime is not configured. Saved/operator flags cannot approve a store.' },
+    { id: 'payments', label: 'Connected merchant payments', status: 'blocked', detail: 'The payment and shared fee-service source are implemented. Live collection remains disabled pending first-merchant production acceptance; onboarding, store readiness flags and API-key/business-ID shortcuts cannot activate it.' },
+    { id: 'review', label: 'Store review', status: store.readiness.storeReview === 'approved' ? 'verified' : 'blocked', detail: store.readiness.storeReview === 'approved' ? REVIEW_APPROVED : REVIEW_NOT_READY },
     { id: 'ledger', label: 'Fee reconciliation', status: fees.reviewRequired || fees.unresolvedAttemptId ? 'blocked' : 'configured', detail: fees.reviewRequired || fees.unresolvedAttemptId ? 'An existing fee-ledger command needs reconciliation; do not create a replacement charge.' : 'Fee policy is shared with the tested ledger. No live fee collection is implied.' },
-    { id: 'runtime', label: 'Checkout and fulfillment runtime', status: 'blocked', detail: NOT_READY },
+    { id: 'runtime', label: 'Checkout and fulfillment runtime', status: 'blocked', detail: CHECKOUT_NOT_READY },
     { id: 'ai-mcp', label: 'AI & MCP', status: 'blocked', detail: 'Unverified feature scope; no AI or MCP service is activated.' }
   ];
 }

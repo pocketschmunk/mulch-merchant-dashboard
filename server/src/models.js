@@ -3,7 +3,7 @@ import { domain, country, text, uuid, object, integer, fail } from './security.j
 import { KINDS, PREMIUM_KINDS, kind, premium, requiresPremium, validateConfig } from './validation.js';
 import { FeeAdapter, POLICY_VERSION, PLANS } from './fees.js';
 import { storeOnboardingState } from './store-onboarding.js';
-import { OWNER_ADMIN_SQL } from './owner-admin.js';
+import { OWNER_ADMIN_SQL, OWNER_ADMIN_USER_ID } from './owner-admin.js';
 
 const ACTIVE = `((e.active=true AND e.status='active' AND e.verification_expires_at>clock_timestamp() AND e.paid_until>clock_timestamp()) OR (${OWNER_ADMIN_SQL}))`;
 const STORE_SQL = `SELECT s.*, e.id AS entitlement_id, CASE WHEN ${OWNER_ADMIN_SQL} THEN 'premium' ELSE e.plan END AS plan,
@@ -42,13 +42,19 @@ export class Models {
   async publicStore(row) {
     const fees = await this.fees.summary(row.id);
     const shopify = this.shopify ? await this.shopify.status(row) : null;
+    let review;
+    try { review = typeof this.shopperReview?.current === 'function' ? await this.shopperReview.current(row) : null; }
+    catch { review = null; }
+    const approved = review?.enabled === true && review.store_id === row.id && review.owner_id === row.owner_id
+      && review.shop_domain === row.shop_domain && review.approved_by === OWNER_ADMIN_USER_ID
+      && Number.isFinite(new Date(review.expires_at).getTime()) && new Date(review.expires_at).getTime() > Date.now();
     return {
       id: row.id, name: row.name, shopDomain: row.shop_domain, country: row.country,
       plan: row.plan, planStatus: 'active',
       accessSource: row.owner_admin_access === true ? 'owner-admin' : 'paid-membership',
       // Only the verified provider connection, not the declared shop domain,
       // supplies Shopify ownership evidence. Payment engines remain separate.
-      readiness: { shopify: shopify?.connected === true ? 'verified' : 'unconnected', payments: 'unconnected', storeReview: 'pending', consent: row.consent === true },
+      readiness: { shopify: shopify?.connected === true ? 'verified' : 'unconnected', payments: 'unconnected', storeReview: approved ? 'approved' : 'pending', consent: row.consent === true },
       lifetimeGrossMinor: fees.lifetimeGrossMinor, earnedBasisPoints: fees.earnedBasisPoints
     };
   }

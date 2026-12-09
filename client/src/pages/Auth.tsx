@@ -6,6 +6,30 @@ import { navigate } from '../lib/navigation';
 import { NEW_PASSWORD_GUIDANCE, validateNewPassword } from '../lib/password-policy';
 import { Brand, Field, Notice } from '../components/UI';
 import type { Session } from '../types';
+export type CheckoutPlan = 'standard' | 'premium';
+const DEFAULT_CHECKOUT_ORIGIN = 'https://pay.mulchcheckout.com';
+const PLAN_META: Record<CheckoutPlan, { name: string; price: string }> = {
+  standard: { name: 'Standard', price: '$150/mo' },
+  premium: { name: 'Premium', price: '$250/mo' },
+};
+export function parseCheckoutPlan(search: string): CheckoutPlan | null {
+  const value = new URLSearchParams(search).get('plan');
+  return value === 'standard' || value === 'premium' ? value : null;
+}
+export function currentCheckoutPlan(): CheckoutPlan | null {
+  return typeof window === 'undefined' ? null : parseCheckoutPlan(window.location.search);
+}
+export function deriveSignupName(email: string): string {
+  const local = email.trim().split('@')[0] ?? '';
+  const cleaned = local.replace(/[\u0000-\u001f\u007f<>]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return cleaned || 'Mulch Merchant';
+}
+export function checkoutRedirectUrl(plan: CheckoutPlan, origin?: string | null): string {
+  const base = origin && /^https:\/\/pay\.mulchcheckout\.com\/?$/i.test(origin) ? origin : DEFAULT_CHECKOUT_ORIGIN;
+  const url = new URL('/', base);
+  url.searchParams.set('plan', plan);
+  return url.href;
+}
 const headings: Record<string, string> = {
   '/login': 'Sign in to Mulch', '/signup': 'Create your Mulch account', '/forgot-password': 'Reset your password',
   '/reset-password': 'Choose a new password', '/verify-email': 'Verify your email',
@@ -21,22 +45,34 @@ export async function submitAuthForm<T>(path: string, api: Requester, { name, em
   const body = login ? { email, password } : signup ? { name, email, password } : reset ? { token, password } : verify ? { token } : { email };
   return api<T>(`/api/auth/${endpoint}`, { method: 'POST', body });
 }
-export function AuthPage({ path, api, configured, onLogin }: { path: string; api: Requester; configured: boolean | null; onLogin: (session: Session) => Promise<void> }) {
+export function AuthPage({ path, api, configured, onLogin, checkoutOrigin }: { path: string; api: Requester; configured: boolean | null; onLogin: (session: Session, checkoutPlan?: CheckoutPlan | null) => Promise<void>; checkoutOrigin?: string | null }) {
   const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [password, setPassword] = useState('');
   const [token, setToken] = useState(() => new URLSearchParams(window.location.search).get('token') ?? '');
+  const [selectedPlan, setSelectedPlan] = useState<CheckoutPlan | null>(() => parseCheckoutPlan(window.location.search));
   const [busy, setBusy] = useState(false); const [message, setMessage] = useState(''); const [error, setError] = useState('');
   const [done, setDone] = useState(false);
   const login = path === '/login', signup = path === '/signup', reset = path === '/reset-password', verify = path === '/verify-email';
+  const checkoutSignup = signup && selectedPlan !== null;
+  const planSuffix = selectedPlan ? `?plan=${selectedPlan}` : '';
+  function switchPlan(nextPlan: CheckoutPlan) {
+    setSelectedPlan(nextPlan);
+    window.history.replaceState(null, '', `${path}?plan=${nextPlan}`);
+  }
   async function submit(event: FormEvent) {
     event.preventDefault(); setError(''); setMessage(''); setBusy(true);
     try {
       if (login) {
         const response = await submitAuthForm<Session>(path, api, { name, email, password, token });
-        await onLogin(response);
+        await onLogin(response, selectedPlan);
       } else {
-        const response = await submitAuthForm<{ message: string }>(path, api, { name, email, password, token });
+        const effectiveName = checkoutSignup ? deriveSignupName(email) : name;
+        const response = await submitAuthForm<{ message: string }>(path, api, { name: effectiveName, email, password, token });
         setMessage(response.message); setDone(true); setPassword('');
         if (reset || verify) { setToken(''); window.history.replaceState(null, '', path); }
+        if (checkoutSignup && selectedPlan) {
+          window.location.assign(checkoutRedirectUrl(selectedPlan, checkoutOrigin));
+          return;
+        }
       }
     } catch (err) { setError(describeError(err)); } finally { setBusy(false); }
   }
@@ -45,18 +81,25 @@ export function AuthPage({ path, api, configured, onLogin }: { path: string; api
     try { const response = await api<{ message: string }>('/api/auth/resend-verification', { method: 'POST', body: { email } }); setMessage(response.message); }
     catch (err) { setError(describeError(err)); } finally { setBusy(false); }
   }
-  return <div className="auth-layout"><aside className="auth-story"><Brand /><div><span className="eyebrow">THE MULCH MERCHANT WORKSPACE</span><h1>Your money,<br />when you need it</h1><p>A clearer checkout. A connected store.<br />One paid membership per store.</p></div><small>Original Mulch checkout · Standard / Premium</small></aside><main className="auth-main"><div className="auth-card"><Brand /><h2>{headings[path] ?? headings['/login']}</h2><p className="muted">{verify ? 'Use your single-use email token. Verification does not sign you in or grant paid access.' : reset ? 'Your reset token is single-use. Resetting revokes existing sessions; sign in again afterward.' : 'Verify your email, sign in, then purchase a plan. No dashboard or configuration is available before verified payment.'}</p>
+  return <div className="auth-layout"><aside className="auth-story"><Brand /><div><span className="eyebrow">THE MULCH MERCHANT WORKSPACE</span><h1>Your money,<br />when you need it</h1><p>A clearer checkout. A connected store.<br />One paid membership per store.</p></div><small>Original Mulch checkout · Standard / Premium</small></aside><main className="auth-main"><div className="auth-card"><Brand /><h2>{headings[path] ?? headings['/login']}</h2>
+    {(signup || login) && selectedPlan && <div className="auth-plan-bar" role="status">
+      <div><span className="eyebrow">STEP 1 OF 2 · ACCOUNT</span><strong>{PLAN_META[selectedPlan].name} · {PLAN_META[selectedPlan].price}</strong></div>
+      <button type="button" className="link" onClick={() => switchPlan(selectedPlan === 'standard' ? 'premium' : 'standard')}>Switch to {selectedPlan === 'standard' ? 'Premium ($250/mo)' : 'Standard ($150/mo)'}</button>
+    </div>}
+    <p className="muted">{verify ? 'Use your single-use email token. Verification does not sign you in or grant paid access.' : reset ? 'Your reset token is single-use. Resetting revokes existing sessions; sign in again afterward.' : checkoutSignup ? 'Create your Mulch account with your email and password, then continue directly to secure Whop checkout. Use the same email at checkout.' : 'Verify your email, sign in, then purchase a plan. No dashboard or configuration is available before verified payment.'}</p>
     {configured === false && <Notice error>Email authentication is not configured on this server. No email or login has been confirmed.</Notice>}
     {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
     {(!done || login) && <form onSubmit={submit} className="form-stack">
-      {signup && <Field label="Your name"><input autoComplete="name" required maxLength={80} value={name} onChange={event => setName(event.target.value)} /></Field>}
+      {signup && !checkoutSignup && <Field label="Your name"><input autoComplete="name" required maxLength={80} value={name} onChange={event => setName(event.target.value)} /></Field>}
       {(!reset && !verify) && <Field label="Email address"><input type="email" autoComplete="email" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} /></Field>}
       {(reset || verify) && <Field label={reset ? 'Password-reset token' : 'Email-verification token'} hint="The token is submitted only when you press the button below."><input required autoComplete="off" spellCheck={false} value={token} onChange={event => setToken(event.target.value)} /></Field>}
       {(login || signup || reset) && <Field label="Password" hint={!login ? `${NEW_PASSWORD_GUIDANCE} Use a unique password.` : undefined}><input type="password" required minLength={login ? 1 : undefined} maxLength={login ? 256 : undefined} autoComplete={login ? 'current-password' : 'new-password'} value={password} onChange={event => setPassword(event.target.value)} /></Field>}
-      <button className="button primary" disabled={busy || configured === false}>{busy ? 'Submitting…' : login ? 'Sign in' : signup ? 'Create account & send verification' : reset ? 'Reset password' : verify ? 'Verify email' : 'Send reset instructions'}</button>
+      <button className="button primary" disabled={busy || configured === false}>{busy ? (checkoutSignup ? 'Creating account…' : 'Submitting…') : login ? (selectedPlan ? 'Sign in & continue to checkout' : 'Sign in') : checkoutSignup ? 'Create account & continue to checkout' : signup ? 'Create account & send verification' : reset ? 'Reset password' : verify ? 'Verify email' : 'Send reset instructions'}</button>
     </form>}
-    {done && !login && <button className="button primary" onClick={() => navigate('/login')}>Return to sign in</button>}
-    <div className="auth-links">{login ? <><button className="link" onClick={() => navigate('/signup')}>Create account</button><button className="link" onClick={() => navigate('/forgot-password')}>Forgot password?</button></> : <button className="link" onClick={() => navigate('/login')}>Back to sign in</button>}<button className="link" onClick={() => navigate('/verify-email')}>Verify email</button></div>
+    {done && !login && (checkoutSignup && selectedPlan
+      ? <a className="button primary" href={checkoutRedirectUrl(selectedPlan, checkoutOrigin)}>Continue to Whop checkout →</a>
+      : <button className="button primary" onClick={() => navigate('/login')}>Return to sign in</button>)}
+    <div className="auth-links">{login ? <><button className="link" onClick={() => navigate(`/signup${planSuffix}`)}>Create account</button><button className="link" onClick={() => navigate('/forgot-password')}>Forgot password?</button></> : <button className="link" onClick={() => navigate(`/login${planSuffix}`)}>{checkoutSignup ? 'Already have an account? Sign in' : 'Back to sign in'}</button>}<button className="link" onClick={() => navigate('/verify-email')}>Verify email</button></div>
     {(login || verify || signup) && <details className="resend"><summary>Need another verification email?</summary><Field label="Account email"><input type="email" value={email} onChange={event => setEmail(event.target.value)} autoComplete="email" /></Field><button className="button" disabled={busy || !email || configured === false} onClick={resend}>Resend verification</button></details>}
     <small className="muted">Mulch membership billing is separate from your customers’ checkout payments.</small>
   </div></main></div>;

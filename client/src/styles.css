@@ -65,6 +65,11 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
 .auth-card > .brand { display: none; margin-bottom: 36px; }
 .auth-card h2 { font-size: 1.8rem; line-height: 1.2; letter-spacing: -.05em; }
 .auth-card > p { font-size: .85rem; margin-bottom: 25px; }
+.auth-plan-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; margin: 14px 0 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.auth-plan-bar > div { display: flex; flex-direction: column; gap: 2px; }
+.auth-plan-bar .eyebrow { margin-bottom: 2px; }
+.auth-plan-bar strong { font-size: .92rem; letter-spacing: -.02em; }
+.auth-plan-bar .link { font-size: .74rem; white-space: nowrap; }
 .form-stack { display: flex; flex-direction: column; gap: 17px; }
 .field { display: flex; flex-direction: column; gap: 7px; font-size: .76rem; font-weight: 600; min-width: 0; }
 .field small { color: var(--muted); font-weight: 400; font-size: .7rem; line-height: 1.6; }

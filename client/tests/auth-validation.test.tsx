@@ -2,7 +2,7 @@ import * as React from 'react';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { AuthPage, submitAuthForm } from '../src/pages/Auth';
+import { AuthPage, checkoutRedirectUrl, deriveSignupName, parseCheckoutPlan, submitAuthForm } from '../src/pages/Auth';
 import { NEW_PASSWORD_GUIDANCE, validateNewPassword } from '../src/lib/password-policy';
 import { ApiError, describeError } from '../src/lib/api';
 import type { Requester } from '../src/lib/api';
@@ -143,4 +143,25 @@ test('API rejections retain existing useful error messages instead of implying s
     assert.equal(error, failure); assert.equal(describeError(error), failure.message); return true;
   });
   assert.equal(calls.length, 1);
+});
+
+test('checkout-plan signup renders email and password only and targets pay.mulchcheckout.com', () => {
+  assert.equal(parseCheckoutPlan('?plan=standard'), 'standard');
+  assert.equal(parseCheckoutPlan('?plan=premium'), 'premium');
+  assert.equal(parseCheckoutPlan('?plan=enterprise'), null);
+  assert.equal(deriveSignupName('founder+shop@example.com'), 'founder+shop');
+  assert.equal(deriveSignupName('<>@example.com'), 'Mulch Merchant');
+  assert.equal(checkoutRedirectUrl('premium'), 'https://pay.mulchcheckout.com/?plan=premium');
+  assert.equal(checkoutRedirectUrl('standard', 'https://evil.example'), 'https://pay.mulchcheckout.com/?plan=standard');
+
+  const original = globalThis.window;
+  Object.assign(globalThis, { window: { location: { search: '?plan=premium' } } });
+  try {
+    const html = renderToStaticMarkup(<AuthPage path="/signup" configured={true} api={async () => { assert.fail('SSR must never submit'); }} onLogin={async () => {}} />);
+    assert.match(html, /Premium · \$250\/mo/);
+    assert.match(html, /Create account &amp; continue to checkout/);
+    assert.doesNotMatch(html, /autoComplete="name"/);
+    assert.match(html, /type="email"/);
+    assert.match(html, /type="password"/);
+  } finally { Object.assign(globalThis, { window: original }); }
 });

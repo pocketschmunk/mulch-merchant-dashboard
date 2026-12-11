@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Pool } from 'pg';
 import { RUNTIME_SCHEMAS } from '../migrate-product-runtimes.mjs';
+import { createCustomerWhopAuth } from '../../server/src/customer-whop-auth.js';
 
 const allowed = process.env.TEST_ALLOW_ISOLATED_DATABASE === 'yes';
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -38,5 +39,13 @@ test('all new product schemas install into the real current PostgreSQL schema an
     }
     const preserved = await pool.query("SELECT to_regclass('public.mulch_shopper_completion_jobs') IS NOT NULL AS completion,to_regclass('public.mulch_fee_attempts') IS NOT NULL AS fees");
     assert.deepEqual(preserved.rows[0], { completion: true, fees: true });
+    const customerAuth = createCustomerWhopAuth({pool,
+      env:{APP_ORIGIN:'https://mulch-merchant-dashboard.onrender.com',MULCH_CUSTOMER_AUTH_ENABLED:'yes',MULCH_CUSTOMER_OAUTH_APP_ID:'app_kvKMQEHEskWmPe',MULCH_CUSTOMER_AUTH_KEY:'47'.repeat(32),PAYLOAD_ENCRYPTION_KEY:'38'.repeat(32)},
+      models:{async storeRow(){assert.fail('Schema check must not inspect real stores');}},
+      shopperCheckout:{async authorize(){assert.fail('Schema check must not inspect buyer checkouts');}},
+      authority:{async context(){assert.fail('No native authority during a schema check');},async withStore(){assert.fail('No native authority during a schema check');}},
+      fetcher:async()=>assert.fail('No provider request during a schema check')});
+    assert.equal(customerAuth.configured,true);
+    assert.equal(await customerAuth.ready(),true,'Exact migration17 columns, types, nullability, marker and immutable trigger must be usable');
   } finally { await pool.end(); }
 });

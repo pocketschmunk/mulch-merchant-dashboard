@@ -30,7 +30,7 @@ const samePermanent = (a, b) => permanentKeys.every(k => a?.[k] === b?.[k]);
 const unavailable = () => fail('customer_subscriptions_unavailable', 'Subscriptions require installed schema, dedicated approved payment configuration, verified customer authentication and current store authority.', 503);
 const conflict = () => fail('customer_subscription_identity_changed', 'The original subscription binding or consent changed. No replacement payment was submitted.', 409);
 const notFound = () => fail('not_found', 'Subscription or customer access not found.', 404);
-const publicRoute = /^\/api\/customer-subscriptions\/(?:enrollments|checkouts\/[^/]+\/offers\/[^/]+|[^/]+(?:\/(?:start|cancel|pause))?)$/;
+const publicRoute = /^\/api\/customer-subscriptions\/(?:enrollments|checkouts\/[^/]+\/offers(?:\/[^/]+)?|[^/]+(?:\/(?:start|cancel|pause))?)$/;
 export const matchesCustomerSubscriptionsPublic = pathname => typeof pathname === 'string' && publicRoute.test(pathname);
 
 export async function customerSubscriptionsSchemaReady(pool) {
@@ -54,7 +54,7 @@ export async function customerSubscriptionsSchemaReady(pool) {
  * membership or a Shopify selling-plan contract.
  */
 export function customerSubscriptionTerms(offer, checkoutRow, snapshot) {
-  if (offer?.kind !== 'subscription-rule' || offer.store_id !== checkoutRow.store_id) notFound();
+  if (offer?.kind !== 'subscription-rule' || offer.store_id !== checkoutRow.store_id || offer.status !== 'active') notFound();
   const config = validateConfig('subscription-rule', offer.config, 'premium');
   if (config.discountPercent !== 0 || config.trialDays !== 0 || !config.priceMinor) {
     fail('customer_subscription_offer_unsupported', 'Reviewed catalog-price offers without trials or discounts are supported. Discounted Shopify order lines require a separate verified implementation.', 409);
@@ -67,7 +67,7 @@ export function customerSubscriptionTerms(offer, checkoutRow, snapshot) {
   return Object.freeze({ version: 1, offerId: offer.id, offerVersion: offer.version, title: config.name,
     offerHash: hash({ config, version: offer.version }), storeId: checkoutRow.store_id,
     initialCheckoutId: checkoutRow.id, currency: 'usd', variantId: item.variantId, shopifyProductId: config.productId,
-    quantity: 1, goodsMinor: config.priceMinor, shippingMinor: snapshot.shippingMinor,
+    quantity: 1, goodsMinor: config.priceMinor, shippingMinor: (BigInt(snapshot.cart.priceMinor) - BigInt(config.priceMinor)).toString(),
     priceMinor: snapshot.cart.priceMinor, grossMinor: snapshot.cart.grossMinor, taxMinor: snapshot.cart.taxMinor,
     taxMode: config.taxMode, cadence: config.cadence, billingPeriodDays: PERIOD[config.cadence],
     maximumCycles: MAX_CYCLES, feePolicy: POLICY_VERSION, addedBuyerFeeMinor: '0',
@@ -158,7 +158,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
   async function scoped(accountId, deadline) {
     pin(); const result = await native.permissions(accountId, CUSTOMER_SUBSCRIPTION_SCOPES, deadline);
     if (!Array.isArray(result?.data) || CUSTOMER_SUBSCRIPTION_SCOPES.some(action => result.data.filter(v => v.action === action && v.granted === true).length !== 1)) {
-      fail('customer_subscription_scopes_required', 'The dedicated child-account credential must grant payment:charge, payment:basic:read, payment:setup_intent:read and member:basic:read.', 503);
+      fail('customer_subscription_scopes_required', 'The original shopper credential needs charge/payment reads; a separate parent-verified read-only subscription credential needs setup-intent/member reads.', 503);
     }
   }
   async function method(row, deadline) {
@@ -187,6 +187,48 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     const offer = (await pool.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='subscription-rule'", [offerId, row.store_id])).rows[0];
     const terms = customerSubscriptionTerms(offer, row, snapshot);
     return { row, snapshot, terms, termsHash: hash(terms) };
+  }
+  async function publishedOffers(id, token) {
+    uuid(id);
+    if (!(await ready())) return { available: false, offers: [], message: 'Customer subscriptions are not enabled for live collection.' };
+    const authorized = await shopperCheckout.authorize(id, token);
+    const context = await storeAuthority.context(authorized.store_id); premium(context.row.plan);
+    const value = await checkout(id);
+    if (value.row.id !== authorized.id || value.row.store_id !== context.row.id || value.row.owner_id !== context.row.owner_id
+      || value.snapshot.binding.shopDomain !== context.row.shop_domain || time(value.row.expires_at) <= Date.now()) conflict();
+    const resources = (await pool.query("SELECT * FROM mulch_app_resources WHERE store_id=$1 AND kind='subscription-rule' AND status='active' ORDER BY created_at,id LIMIT 100", [value.row.store_id])).rows;
+    const offers = [];
+    for (const resource of resources) {
+      try { const terms = customerSubscriptionTerms(resource, value.row, value.snapshot);
+        offers.push({ offerId: resource.id, title: terms.title, cadence: terms.cadence, grossMinor: terms.grossMinor,
+          url: `${settings.APP_ORIGIN}/customer-subscriptions/checkouts/${id}/offers/${resource.id}` });
+      } catch (error) { if (!(error instanceof AppError)) throw error; }
+    }
+    await models.storeRow(value.row.owner_id, value.row.store_id);
+    return { available: true, offers };
+  }
+  async function publishOffer(session, row, id, action, input) {
+    uuid(id); object(input, ['version','confirmed'], ['version','confirmed']);
+    if (input.confirmed !== true || !Number.isSafeInteger(input.version) || input.version < 1) fail('invalid_input', 'Confirm the current exact subscription rule version.', 400);
+    if (session?.user?.id !== row.owner_id) notFound();
+    return transaction(async client => {
+      const current = await models.storeRow(session.user.id, row.id, client, true); premium(current.plan);
+      if (current.shop_domain !== row.shop_domain) conflict();
+      const resource = (await client.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='subscription-rule' FOR UPDATE", [id,row.id])).rows[0];
+      if (!resource || resource.version !== input.version) conflict();
+      if (action === 'publish') {
+        const config = validateConfig('subscription-rule', resource.config, 'premium');
+        if (typeof models.references === 'function') await models.references(client,row.id,'subscription-rule',config,'premium');
+        if (!config.priceMinor || config.discountPercent !== 0 || config.trialDays !== 0) fail('customer_subscription_offer_unsupported', 'Publish only a priced catalog offer with no discounts or trials.', 409);
+      }
+      const target = action === 'publish' ? 'active' : 'configured';
+      if (resource.status !== target) {
+        if (!['draft','configured','active'].includes(resource.status)) conflict();
+        const updated = await client.query('UPDATE mulch_app_resources SET status=$3,updated_at=clock_timestamp() WHERE id=$1 AND store_id=$2 AND version=$4 RETURNING id', [id,row.id,target,input.version]);
+        if (updated.rows.length !== 1) conflict();
+      }
+      return { offerId:id, version:input.version, published:target === 'active', paymentsEnabled:configured, nativeVerified:false };
+    });
   }
   function projection(row) {
     return { id: row.id, storeId: row.store_id, offerId: row.offer_id, state: row.state, terms: row.terms,
@@ -554,10 +596,17 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       message: 'Controlled saved-card subscriptions use the shared exact-money fee engine per payment. Native automatic renewal variants cannot guarantee dynamic earned fees. Live activation and customer authentication remain independently required.' };
   }
   async function handle(req, res, url, context = {}) {
+    const publication = /^\/api\/stores\/([^/]+)\/customer-subscriptions\/offers\/([^/]+)\/(publish|unpublish)$/.exec(url.pathname);
     const merchant = /^\/api\/stores\/([^/]+)\/customer-subscriptions(?:\/([^/]+))?$/.exec(url.pathname);
-    if (!merchant && !matchesCustomerSubscriptionsPublic(url.pathname)) return false;
+    if (!publication && !merchant && !matchesCustomerSubscriptionsPublic(url.pathname)) return false;
     if (url.search) fail('invalid_input', 'Subscription routes accept no query parameters.', 400);
     try {
+      if (publication) {
+        if (req.method !== 'POST' || !context.row || context.row.id !== publication[1] || context.session?.user?.id !== context.row.owner_id) notFound();
+        send(res, 200, await publishOffer(context.session, context.row, publication[2], publication[3], await readBody(req))); return true;
+      }
+      const offersPath = /^\/api\/customer-subscriptions\/checkouts\/([^/]+)\/offers$/.exec(url.pathname);
+      if (offersPath && req.method === 'GET') { send(res, 200, await publishedOffers(offersPath[1], req.headers['x-mulch-checkout-token'])); return true; }
       if (merchant) {
         uuid(merchant[1]);
         if (req.method !== 'GET' || !context.row || context.row.id !== merchant[1] || context.session?.user?.id !== context.row.owner_id) notFound();
@@ -591,7 +640,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       unavailable();
     }
   }
-  return Object.freeze({ configured, handle, matchesPublic: matchesCustomerSubscriptionsPublic, status, ready,
+  return Object.freeze({ configured, publishedOffers, publishOffer, handle, matchesPublic: matchesCustomerSubscriptionsPublic, status, ready,
     readForCustomer, cancelForCustomer: (req, id, input) => changeForCustomer(req, id, input, 'cancel'),
     pauseForCustomer: (req, id, input) => changeForCustomer(req, id, input, 'pause'),
     paymentEvent, processSubscription, drain, startWorker, stopWorker });

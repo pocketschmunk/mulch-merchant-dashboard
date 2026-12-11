@@ -17,14 +17,14 @@ export const CUSTOMER_SUBSCRIPTION_SCOPES = Object.freeze(['payment:charge', 'pa
 const bad = () => { throw new FeeError('customer_subscriptions_provider_unavailable', 'Subscription provider access is unavailable.', 503); };
 const id = (value, prefix) => typeof value === 'string' && new RegExp(`^${prefix}_[A-Za-z0-9]{1,100}$`).test(value);
 
-/** No constructor network activity, no new payment credentials, no version
- * migration. Reuses the exact existing payment provider, gates and version pin.
- * These additional operations are GET only. Saving a method occurs in the
- * separately consented Whop setup surface; this module never creates setup intents.
- */
+/** No constructor network activity. Charging stays on the original provider.
+ * Setup/member GETs require an independently supplied read-only credential;
+ * never broaden, reuse or silently fall back to the shopper/onboarding/billing key.
+ * Parent identity is verified before any child-account reads. No setup POSTs. */
 export function createCustomerSubscriptionProvider({ paymentProvider, env = {}, fetcher = fetch } = {}) {
-  const settings = Object.freeze({ ...env });
-  const configured = paymentProvider instanceof WhopProvider && typeof fetcher === 'function';
+  const settings = Object.freeze({ ...env }), reader = settings.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY;
+  const configured = paymentProvider instanceof WhopProvider && typeof fetcher === 'function'
+    && typeof reader === 'string' && !!reader && !['WHOP_API_KEY','MULCH_MERCHANT_WHOP_API_KEY','MULCH_BILLING_API_KEY'].some(k => reader === settings[k]);
   function guard() {
     if (!configured || paymentProvider.mode !== 'production' || settings.WHOP_ENVIRONMENT !== 'production'
       || settings.WHOP_PLATFORM_ACCOUNT_ID !== MERCHANT_WHOP_PARENT || !settings.WHOP_API_KEY
@@ -33,24 +33,36 @@ export function createCustomerSubscriptionProvider({ paymentProvider, env = {}, 
       || settings.WHOP_API_KEY === settings.MULCH_MERCHANT_WHOP_API_KEY || settings.WHOP_API_KEY === settings.MULCH_BILLING_API_KEY) bad();
     paymentProvider.guard();
   }
-  async function read(path, deadline = Date.now() + 15000) {
-    guard();
-    if (!Number.isFinite(deadline) || deadline <= Date.now()) bad();
+  async function read(path, deadline = Date.now() + 15000, credential = reader, version = API_VERSION_DATE) {
+    guard(); if (!Number.isFinite(deadline) || deadline <= Date.now()) bad();
     let response;
     try { response = await fetcher(`https://api.whop.com/api/v1${path}`, {
-      method: 'GET', redirect: 'error', signal: AbortSignal.timeout(Math.max(1, Math.min(15000, deadline - Date.now()))),
-      headers: { Authorization: `Bearer ${settings.WHOP_API_KEY}`, 'Api-Version-Date': API_VERSION_DATE, Accept: 'application/json' }
+      method:'GET', redirect:'error', signal:AbortSignal.timeout(Math.max(1,Math.min(15000,deadline-Date.now()))),
+      headers:{Authorization:`Bearer ${credential}`,'Api-Version-Date':version,Accept:'application/json'}
     }); } catch { bad(); }
     if (!response.ok) bad();
     try { return await response.json(); } catch { bad(); }
   }
-  return Object.freeze({ configured, paymentProvider, guard,
-    async setupIntent(value, deadline) { if (!id(value, 'sint')) bad(); return read(`/setup_intents/${value}`, deadline); },
-    async member(value, deadline) { if (!id(value, 'mber')) bad(); return read(`/members/${value}`, deadline); },
-    async permissions(accountId, actions, deadline) {
-      if (!id(accountId, 'biz') || accountId === MERCHANT_WHOP_PARENT
-        || !Array.isArray(actions) || actions.some(action => !CUSTOMER_SUBSCRIPTION_SCOPES.includes(action))) bad();
-      return read(`/permissions?${new URLSearchParams({ resource_id: accountId, actions: actions.join(',') })}`, deadline);
+  let parentValidUntil = 0, parentPending = null;
+  async function parent(deadline) {
+    if (parentValidUntil > Date.now()) return;
+    if (!parentPending) parentPending = read('/accounts/me',deadline,reader,'2026-12-01').then(value => {
+      if (value?.id !== MERCHANT_WHOP_PARENT) bad(); parentValidUntil = Date.now()+60000;
+    }).finally(() => { parentPending = null; });
+    await parentPending;
+  }
+  async function ownedRead(path,deadline) { await parent(deadline); return read(path,deadline); }
+  return Object.freeze({ configured,paymentProvider,guard,
+    async setupIntent(value,deadline) { if (!id(value,'sint')) bad(); return ownedRead(`/setup_intents/${value}`,deadline); },
+    async member(value,deadline) { if (!id(value,'mber')) bad(); return ownedRead(`/members/${value}`,deadline); },
+    async permissions(accountId,actions,deadline) {
+      if (!id(accountId,'biz') || accountId === MERCHANT_WHOP_PARENT || !Array.isArray(actions)
+        || actions.some(action => !CUSTOMER_SUBSCRIPTION_SCOPES.includes(action))) bad();
+      await parent(deadline);
+      const groups = [actions.filter(a => ['payment:charge','payment:basic:read'].includes(a)),actions.filter(a => ['payment:setup_intent:read','member:basic:read'].includes(a))];
+      const results = await Promise.all(groups.map((subset,i) => subset.length ? read(`/permissions?${new URLSearchParams({resource_id:accountId,actions:subset.join(',')})}`,deadline,i === 0 ? settings.WHOP_API_KEY : reader) : {data:[]}));
+      if (results.some(r => !Array.isArray(r?.data))) bad();
+      return {data:results.flatMap(r => r.data)};
     }
   });
 }

@@ -1,0 +1,87 @@
+import { loadWhop } from '@whop/elements';
+import type { ShopperCard, WhopLoader } from './shopper-checkout';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TOKEN = /^[A-Za-z0-9_-]{16,512}$/;
+export type EnrollmentRoute = { checkoutId: string; offerId: string };
+export type EnrollmentSession = { signedIn: boolean; csrf: string; setupId?: string };
+export type EnrollmentTerms = { title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string };
+export type SetupState = { setupId: string; termsHash: string; status: string; nativeSetupIntentId?: string; clientSecret?: string };
+export type SubscriptionState = { id: string; state: string; nextRenewalAt?: string | null };
+const invalid = () => new Error('Customer enrollment could not be verified. Contact the merchant; do not submit another payment.');
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const string = (v: unknown, max = 512): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\p{Cc}\p{Cf}]/u.test(v);
+export function parseEnrollmentRoute(path: string): EnrollmentRoute | null {
+  const m = /^\/customer-subscriptions\/checkouts\/([^/]+)\/offers\/([^/]+)$/.exec(path);
+  return m && UUID.test(m[1]) && UUID.test(m[2]) ? { checkoutId: m[1].toLowerCase(), offerId: m[2].toLowerCase() } : null;
+}
+export function enrollmentCapability(route: EnrollmentRoute, fragment: string, storage: Pick<Storage,'getItem'|'setItem'>): string {
+  const key = `mulch-customer-enrollment:${route.checkoutId}:${route.offerId}:capability`;
+  const m = /^#token=([A-Za-z0-9_-]{16,512})$/.exec(fragment);
+  if (fragment && !m) throw invalid();
+  const token = m?.[1] || storage.getItem(key);
+  if (!token || !TOKEN.test(token)) throw invalid();
+  storage.setItem(key, token); return token;
+}
+export function enrollmentRequestId(route: EnrollmentRoute, purpose: 'setup'|'enroll', storage: Pick<Storage,'getItem'|'setItem'>, create = () => crypto.randomUUID()): string {
+  const key = `mulch-customer-enrollment:${route.checkoutId}:${route.offerId}:${purpose}`;
+  const old = storage.getItem(key); if (old) { if (!UUID.test(old)) throw invalid(); return old; }
+  const id = create(); if (!UUID.test(id)) throw invalid(); storage.setItem(key,id); return id;
+}
+export function safeCustomerAuthorizeUrl(value: unknown, appId?: string): string {
+  if (!string(value,4096)) throw invalid();
+  const u = new URL(value);
+  if (u.origin !== 'https://api.whop.com' || u.pathname !== '/oauth/authorize' || u.username || u.password || u.hash || u.searchParams.get('response_type') !== 'code'
+    || u.searchParams.get('code_challenge_method') !== 'S256' || !u.searchParams.get('state') || !u.searchParams.get('code_challenge')
+    || !/^app_[A-Za-z0-9]+$/.test(u.searchParams.get('client_id') || '') || (appId && u.searchParams.get('client_id') !== appId)) throw invalid();
+  const callback = new URL(u.searchParams.get('redirect_uri') || '');
+  if (callback.origin !== window.location.origin || callback.pathname !== '/api/customer-auth/callback' || callback.search || callback.hash) throw invalid();
+  return u.href;
+}
+export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetcher: typeof fetch = fetch) {
+  if (!UUID.test(route.checkoutId) || !UUID.test(route.offerId) || !TOKEN.test(token)) throw invalid();
+  const auth = `/api/customer-auth/checkouts/${route.checkoutId}/offers/${route.offerId}`;
+  let csrf = '';
+  async function request(path: string, method: 'GET'|'POST', signal: AbortSignal, body?: unknown) {
+    const response = await fetcher(path, { method, credentials:'same-origin', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer', signal,
+      headers:{Accept:'application/json','X-Mulch-Checkout-Token':token,...(csrf?{'X-Mulch-Customer-CSRF':csrf}:{}),...(method==='POST'?{'Content-Type':'application/json'}:{})},
+      ...(body === undefined ? {} : {body:JSON.stringify(body)}) });
+    if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw invalid();
+    const value: unknown = await response.json(); if (!record(value)) throw invalid(); return value;
+  }
+  function session(value: Record<string,unknown>): EnrollmentSession {
+    if (typeof value.signedIn !== 'boolean' || !string(value.csrf,512) || (value.setupId !== undefined && (!string(value.setupId,36)||!UUID.test(value.setupId)))) throw invalid();
+    csrf=value.csrf;return{signedIn:value.signedIn,csrf,...(value.setupId?{setupId:String(value.setupId)}:{})};
+  }
+  function setup(value: Record<string,unknown>): SetupState {
+    const status = value.status ?? value.state;
+    if (!string(value.termsHash,64) || !/^[a-f0-9]{64}$/.test(value.termsHash)) throw invalid();
+    if (!string(value.setupId,36) || !UUID.test(value.setupId) || !['reserved','submitting','unknown','processing','requires_action','succeeded','canceled','review','rejected'].includes(String(status))) throw invalid();
+    if (value.nativeSetupIntentId !== undefined && !/^sint_[A-Za-z0-9]{1,100}$/.test(String(value.nativeSetupIntentId))) throw invalid();
+    if (value.clientSecret !== undefined && (status!=='requires_action' || !string(value.clientSecret,4096))) throw invalid();
+    return{setupId:value.setupId,termsHash:value.termsHash,status:String(status),...(status==='succeeded'&&value.nativeSetupIntentId?{nativeSetupIntentId:String(value.nativeSetupIntentId)}:{}),...(value.clientSecret?{clientSecret:String(value.clientSecret)}:{})};
+  }
+  function subscription(value: Record<string,unknown>): SubscriptionState {
+    if (!string(value.id,36)||!UUID.test(value.id)||!['enrolled','active','paused','canceling','canceled','failed','review'].includes(String(value.state))) throw invalid();
+    return{id:value.id,state:String(value.state),...(typeof value.nextRenewalAt==='string'?{nextRenewalAt:value.nextRenewalAt}:{})};
+  }
+  return {
+    prepare: async(signal:AbortSignal)=>session(await request(auth+'/prepare','POST',signal,{})),
+    session: async(signal:AbortSignal)=>session(await request(auth+'/session','GET',signal)),
+    async signIn(signal:AbortSignal){const v=await request(auth+'/start','POST',signal,{});return safeCustomerAuthorizeUrl(v.authorizeUrl);},
+    async terms(signal:AbortSignal):Promise<EnrollmentTerms>{const v=await request(`/api/customer-subscriptions/checkouts/${route.checkoutId}/offers/${route.offerId}`,'GET',signal);if(!record(v.terms)||!string(v.termsHash,64)||!/^[a-f0-9]{64}$/.test(v.termsHash)||!string(v.terms.title,200)||!['weekly','monthly','quarterly'].includes(String(v.terms.cadence))||!['grossMinor','taxMinor','shippingMinor'].every(k=>/^(0|[1-9][0-9]{0,15})$/.test(String((v.terms as Record<string,unknown>)[k]))))throw invalid();return{title:v.terms.title,cadence:String(v.terms.cadence),grossMinor:String(v.terms.grossMinor),taxMinor:String(v.terms.taxMinor),shippingMinor:String(v.terms.shippingMinor),termsHash:v.termsHash};},
+    async save(input:{requestId:string;termsHash:string;confirmationToken:string;accepted:boolean;allowOffSession:boolean},signal:AbortSignal){if(input.accepted!==true||input.allowOffSession!==true||!UUID.test(input.requestId)||!/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken))throw invalid();return setup(await request(auth+'/setup','POST',signal,input));},
+    async setup(id:string,signal:AbortSignal){if(!UUID.test(id))throw invalid();return setup(await request(`/api/customer-auth/setups/${id}`,'GET',signal));},
+    async enroll(requestId:string,termsHash:string,nativeId:string,signal:AbortSignal){if(!UUID.test(requestId)||!/^sint_[A-Za-z0-9]{1,100}$/.test(nativeId))throw invalid();return subscription(await request('/api/customer-subscriptions/enrollments','POST',signal,{requestId,checkoutId:route.checkoutId,offerId:route.offerId,setupIntentId:nativeId,termsHash,accepted:true,allowOffSession:true}));},
+    async start(id:string,confirmationToken:string,signal:AbortSignal){if(!UUID.test(id)||!/^ctok_[A-Za-z0-9]{1,512}$/.test(confirmationToken))throw invalid();return subscription(await request(`/api/customer-subscriptions/${id}/start`,'POST',signal,{confirmationToken}));},
+    async subscription(id:string,signal:AbortSignal){if(!UUID.test(id))throw invalid();return subscription(await request(`/api/customer-subscriptions/${id}`,'GET',signal));}
+  };
+}
+export async function mountSubscriptionSetup(accountId:string,returnUrl:string,nodes:{email:HTMLElement;payment:HTMLElement;branding:HTMLElement},callbacks:{onReady:()=>void;onComplete:(v:boolean)=>void;onError:()=>void},signal:AbortSignal,loader:WhopLoader=loadWhop):Promise<ShopperCard>{
+  if(!/^biz_[A-Za-z0-9]+$/.test(accountId)||signal.aborted)throw invalid();
+  const make=await loader();if(signal.aborted)throw invalid();
+  const payments=make({environment:'production'}).payments.create({accountId,mode:'setup',currency:'usd',returnUrl,paymentMethodConfiguration:{enabled:['card'],disabled:['shop_pay'],include_platform_defaults:false}});
+  let destroyed=false;const destroy=()=>{if(destroyed)return;destroyed=true;signal.removeEventListener('abort',destroy);payments.destroy();};signal.addEventListener('abort',destroy,{once:true});
+  const ready=new Set<string>();const onReady=(kind:string)=>()=>{if(signal.aborted||destroyed)return;const prior=ready.size;ready.add(kind);if(prior!==3&&ready.size===3)callbacks.onReady();};
+  const onError=()=>{if(!signal.aborted&&!destroyed)callbacks.onError();};
+  try{payments.create('email',{onReady:onReady('email'),onError}).mount(nodes.email);payments.create('payment',{onReady:onReady('payment'),onError,onChange:e=>{if(!signal.aborted&&!destroyed)callbacks.onComplete(e.complete===true);}}).mount(nodes.payment);payments.create('branding',{onReady:onReady('branding'),onError}).mount(nodes.branding);if(signal.aborted){destroy();throw invalid();}return{createConfirmationToken:v=>{if(destroyed||signal.aborted)return Promise.reject(invalid());return payments.createConfirmationToken(v);},destroy};}catch(e){destroy();throw e;}
+}

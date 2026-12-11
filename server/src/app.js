@@ -74,7 +74,8 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const shopperOperations = suppliedShopperOperations ?? createShopperOperations({ pool, env });
   const server = createServer(async (req, res) => {
     const shopperPage = /^\/(?:checkout\/(?:store|shopper)|customer-offers\/(?:checkouts|cancellation-intents|acceptances))\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
-    securityHeaders(res, env, shopperPage);
+    const enrollmentPage = /^\/customer-subscriptions\/checkouts\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/offers\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
+    securityHeaders(res, env, shopperPage || enrollmentPage);
     try {
       const url = new URL(req.url, 'http://application.invalid');
       const pathname = url.pathname;

@@ -78,7 +78,7 @@ function fixture() {
   const approved = { id: reviewId, store_id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain, shop_id: binding.shopId,
     account_id: binding.accountId, product_id: 'prod_Test', tax_code_id: 'ptc_Test', tax_mode: 'exclusive', allowed_variants: [input.items[0].variantId],
     shipping_resource_id: shippingId, shipping_version: 1, expires_at: new Date(Date.now() + 3600000).toISOString(), approved_by: ownerId, enabled: true };
-  const offer = { id: offerId, store_id: storeId, kind: 'subscription-rule', version: 1, config: { name: 'Synthetic Catalog Subscription',
+  const offer = { id: offerId, store_id: storeId, kind: 'subscription-rule', status: 'active', version: 1, config: { name: 'Synthetic Catalog Subscription',
     cadence: 'monthly', discountPercent: 0, trialDays: 0, productId: 'gid://shopify/Product/1', priceMinor: '10000', currency: 'usd', taxMode: 'exclusive' } };
   const checkouts = new Map(), subscriptions = new Map(), cycles = new Map(), held = new Set(), queue = [], orders = [];
   const provider = new TestProvider();
@@ -125,6 +125,8 @@ function fixture() {
     else if (q.includes('FROM mulch_merchant_whop_accounts')) rows = [{ store_id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain, shop_id: binding.shopId,
       parent_account_id: MERCHANT_WHOP_PARENT, account_id: binding.accountId, external_id: `mulch-store:${storeId}`, state: 'bound' }];
     else if (q.includes('FROM mulch_app_stores')) rows = [{ id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain }];
+    else if (q.startsWith('UPDATE mulch_app_resources')) { if (p[0]===offer.id && p[1]===offer.store_id && p[3]===offer.version) {offer.status=p[2];rows=[{id:offer.id}];} }
+    else if (q.includes("FROM mulch_app_resources WHERE store_id=$1")) rows=p[0]===offer.store_id && offer.status==='active'?[offer]:[];
     else if (q.includes('FROM mulch_app_resources')) rows = p[0] === offerId ? [offer] : p[0] === shippingId ? [shipping] : [];
     else if (q.includes('FROM mulch_app_consents')) rows = [{ id: randomUUID() }];
     else if (q.startsWith('INSERT INTO mulch_customer_')) {
@@ -192,7 +194,7 @@ function fixture() {
   const shopperOrders = { async complete(id) { const row = checkouts.get(id), a = [...ledger.attempts.values()].find(a => a.command_key === `mulch-checkout-${id}`);
     verifyCapturedCheckout(row, a, ledger.store); const payload = buildShopperOrderPayload(row, a, openOrderSnapshot(row, env.PAYLOAD_ENCRYPTION_KEY));
     if (!orders.some(v => v.id === id)) orders.push({ id, payload }); return { state: 'recorded' }; } };
-  const options = { pool, env, models: { fees: { repository: ledger }, async storeRow() { return clone(appRow); } }, provider, shopperCheckout,
+  const options = { pool, env, models: { fees: { repository: ledger }, async storeRow() { if (!access) throw new FeeError('subscription_required','Synthetic expired lease',402); return clone(appRow); } }, provider, shopperCheckout,
     shopperOrders, customers, authority, review, subscriptionProvider, completion: { async enqueueCheckout(id) { queue.push(id); return true; } } };
   const controller = createCustomerSubscriptions(options);
   const req = { headers: { 'x-mulch-checkout-token': 'SYNTHETIC_BUYER_CAPABILITY' } };
@@ -321,9 +323,9 @@ test('all existing payment approval flags and dedicated key isolation are requir
   }
 });
 test('pinned helper only issues scoped GET reads and cannot silently switch provider credentials', async () => {
-  const p = new TestProvider(), calls = []; const helper = createCustomerSubscriptionProvider({ paymentProvider: p, env, fetcher: async (url, init) => { calls.push({ url, init }); return { ok: true, async json() { return { data: [] }; } }; } });
+  const p = new TestProvider(), calls = []; const helper = createCustomerSubscriptionProvider({ paymentProvider: p, env: {...env,MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY:'SYNTHETIC_SEPARATE_READER_ONLY'}, fetcher: async (url, init) => { calls.push({ url, init }); return { ok: true, async json() { return String(url).endsWith('/accounts/me') ? {id:MERCHANT_WHOP_PARENT} : { data: [] }; } }; } });
   await helper.permissions('biz_SyntheticChild', CUSTOMER_SUBSCRIPTION_SCOPES); await helper.setupIntent('sint_SyntheticSetup'); await helper.member('mber_SyntheticBuyer');
-  assert.equal(calls.length, 3); assert.ok(calls.every(c => c.init.method === 'GET' && c.init.headers['Api-Version-Date'] === API_VERSION_DATE));
+  assert.equal(calls.length, 5); assert.ok(calls.every(c => c.init.method === 'GET' && c.init.headers['Api-Version-Date'] === (c.url.endsWith('/accounts/me')?'2026-12-01':API_VERSION_DATE)));
   await assert.rejects(() => helper.permissions(MERCHANT_WHOP_PARENT, CUSTOMER_SUBSCRIPTION_SCOPES));
   const other = createCustomerSubscriptionProvider({ paymentProvider: p, env: { ...env, WHOP_API_KEY: 'DIFFERENT_TEST_ONLY' }, fetcher: () => assert.fail('Must not call') }); await assert.rejects(() => other.member('mber_SyntheticBuyer'));
 });
@@ -366,4 +368,46 @@ test('missed renewal window never produces catchup charges or resets earned rate
     const result = await f.controller.processSubscription(id); assert.equal(result.state, 'review'); assert.equal(result.issue, 'missed_renewal_window');
     assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(f.ledger.store.earned_basis_points, 150);
   });
+});
+
+test('drafts cannot enroll or appear in buyer discovery; explicit publication preserves the current content version',async()=>{
+ const f=fixture();f.offer.status='draft';await http(f,async request=>{
+  assert.equal((await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers/${f.offer.id}`)).status,404);
+  assert.deepEqual((await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers`)).data.offers,[]);
+  const path=`/api/stores/${f.appRow.id}/customer-subscriptions/offers/${f.offer.id}/publish`;
+  assert.equal((await request(path,{method:'POST',body:{version:1,confirmed:false}})).status,400);
+  const publication=await request(path,{method:'POST',body:{version:1,confirmed:true}});assert.equal(publication.status,200);assert.equal(publication.data.published,true);assert.equal(f.offer.version,1);
+  const found=await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers`);assert.equal(found.data.offers.length,1);assert.equal(found.data.offers[0].offerId,f.offer.id);assert.ok(!JSON.stringify(found.data).includes('SYNTHETIC_BUYER_CAPABILITY'));
+  assert.equal((await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers/${f.offer.id}`)).data.terms.shippingMinor,'0');
+ });assert.equal(f.provider.fixture.payments.size,0);
+});
+test('edited drafts require explicit current-version publication and unpublication stops only new offer discovery',async()=>{
+ const f=fixture();await http(f,async request=>{const base=`/api/stores/${f.appRow.id}/customer-subscriptions/offers/${f.offer.id}`;
+  f.offer.version=2;f.offer.status='draft';assert.equal((await request(base+'/publish',{method:'POST',body:{version:1,confirmed:true}})).status,409);
+  assert.equal((await request(base+'/publish',{method:'POST',body:{version:2,confirmed:true}})).status,200);
+  assert.equal((await request(base+'/unpublish',{method:'POST',body:{version:2,confirmed:true}})).data.published,false);
+  assert.deepEqual((await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers`)).data.offers,[]);
+ });assert.equal(f.provider.fixture.payments.size,0);
+});
+test('publication cannot bypass the fresh paid owner or Premium gate',async()=>{
+ const f=fixture();f.setAccess(false);await assert.rejects(f.controller.publishOffer({user:{id:f.appRow.owner_id}},f.appRow,f.offer.id,'publish',{version:1,confirmed:true}));
+ f.setAccess(true);f.appRow.plan='standard';await assert.rejects(f.controller.publishOffer({user:{id:f.appRow.owner_id}},f.appRow,f.offer.id,'publish',{version:1,confirmed:true}));
+ assert.equal(f.provider.fixture.payments.size,0);
+});
+const readerEnv={...env,MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY:'SYNTHETIC_SEPARATE_READER_ONLY'};
+test('saved-method reads never reuse the shopper, billing or onboarding key',async()=>{
+ for(const value of [undefined,env.WHOP_API_KEY,env.MULCH_BILLING_API_KEY,env.MULCH_MERCHANT_WHOP_API_KEY]){
+  let count=0;const native=createCustomerSubscriptionProvider({paymentProvider:new WhopProvider(env),env:{...env,MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY:value},fetcher:async()=>{count++;assert.fail('No network expected');}});
+  assert.equal(native.configured,false);await assert.rejects(native.setupIntent('sint_Fixture'));assert.equal(count,0);
+ }
+});
+test('a reader for a different parent is rejected before child reads',async()=>{
+ const calls=[];const native=createCustomerSubscriptionProvider({paymentProvider:new WhopProvider(readerEnv),env:readerEnv,fetcher:async(url,init)=>{calls.push({url,init});return new Response(JSON.stringify({id:'biz_WrongParent'}));}});
+ await assert.rejects(native.member('mber_Fixture'));assert.equal(calls.length,1);assert.match(calls[0].url,/accounts\/me$/);assert.equal(calls[0].init.headers['Api-Version-Date'],'2026-12-01');
+});
+test('read-only and payment permissions use distinct credentials with exact pinned GETs',async()=>{
+ const calls=[];const native=createCustomerSubscriptionProvider({paymentProvider:new WhopProvider(readerEnv),env:readerEnv,fetcher:async(url,init)=>{calls.push({url,init});const u=new URL(url);return new Response(JSON.stringify(u.pathname.endsWith('/accounts/me')?{id:MERCHANT_WHOP_PARENT}:u.pathname.endsWith('/permissions')?{data:u.searchParams.get('actions').split(',').map(action=>({action,granted:true}))}:{id:'sint_Fixture'}));}});
+ assert.equal((await native.permissions('biz_ChildFixture',CUSTOMER_SUBSCRIPTION_SCOPES)).data.length,4);await native.setupIntent('sint_Fixture');
+ for(const call of calls){assert.equal(call.init.method,'GET');if(call.url.includes('actions=payment%3Acharge'))assert.equal(call.init.headers.Authorization,`Bearer ${env.WHOP_API_KEY}`);else assert.equal(call.init.headers.Authorization,`Bearer ${readerEnv.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY}`);}
+ assert.equal(calls.filter(c=>c.url.endsWith('/accounts/me')).length,1);
 });

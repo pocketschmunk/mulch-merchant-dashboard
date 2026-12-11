@@ -1,3 +1,4 @@
+import { createCustomerWhopAuth, isCustomerWhopAuthPublicPath } from './customer-whop-auth.js';
 import { createCustomerSubscriptions, matchesCustomerSubscriptionsPublic } from './customer-subscriptions.js';
 import { createCustomerPortal, isCustomerPortalPublicPath } from './customer-portal.js';
 import { createCustomerSubscriptionPortalAdapter } from './customer-subscription-portal-adapter.js';
@@ -13,7 +14,7 @@ import { fail, send, uuid } from './security.js';
 const PRIVATE_SECTIONS = new Set(['customer-subscriptions','customer-portal','customer-upsells','customer-engagement','customer-tracking','customer-refunds','checkout-domain','ai-mcp']);
 const PRESENTATION = /^\/api\/customer-presentation\/checkouts\/([^/]+)$/;
 export const isProductRuntimePublicPath = pathname => PRESENTATION.test(pathname)
-  || [matchesCustomerSubscriptionsPublic,isCustomerPortalPublicPath,isCustomerUpsellsPublicPath,isCustomerEngagementPublicPath,isCustomerTrackingPublicPath,isMerchantAiMcpPublicPath].some(match => match(pathname))
+  || [isCustomerWhopAuthPublicPath,matchesCustomerSubscriptionsPublic,isCustomerPortalPublicPath,isCustomerUpsellsPublicPath,isCustomerEngagementPublicPath,isCustomerTrackingPublicPath,isMerchantAiMcpPublicPath].some(match => match(pathname))
   || pathname === '/api/checkout-domain/store' || /^\/api\/checkout-domain\/checkouts(?:\/[^/]+(?:\/pay)?)?$/.test(pathname);
 
 export function createProductRuntimes(options) {
@@ -44,7 +45,8 @@ export function createProductRuntimes(options) {
     }
   });
   const shared = {...options,shopperCheckout:checkout,shopperAuthority:authority,shopperReview:review};
-  const subscriptions = supplied.subscriptions ?? createCustomerSubscriptions({...shared,customers:supplied.customers,subscriptionProvider:supplied.subscriptionProvider});
+  const customerWhopAuth = supplied.customerWhopAuth ?? createCustomerWhopAuth({...shared,shopperCheckout:original,authority});
+  const subscriptions = supplied.subscriptions ?? createCustomerSubscriptions({...shared,customers:supplied.customers ?? customerWhopAuth,subscriptionProvider:supplied.subscriptionProvider});
   const portalAdapter = supplied.portalAdapter ?? createCustomerSubscriptionPortalAdapter({pool,models,env});
   const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:supplied.customerAuth});
   engagement = supplied.engagement ?? createCustomerEngagement(shared);
@@ -66,7 +68,7 @@ export function createProductRuntimes(options) {
   const refunds = supplied.refunds ?? createCustomerRefunds({...shared,provider:supplied.refundProvider});
   const domains = supplied.domains ?? createCheckoutDomains({...shared,provider:supplied.domainProvider});
   const ai = supplied.ai ?? createMerchantAiMcp({...shared,provider:supplied.aiProvider});
-  const controllers = {subscriptions,portal,upsells,engagement,tracking,refunds,domains,ai};
+  const controllers = {customerWhopAuth,subscriptions,portal,upsells,engagement,tracking,refunds,domains,ai};
   let worker=null,working=null;
   async function handle(req,res,url,context={}) {
     if (PRESENTATION.test(url.pathname)) {
@@ -81,7 +83,7 @@ export function createProductRuntimes(options) {
     }
     if(context.row){const section=url.pathname.split('/')[4];if(!PRIVATE_SECTIONS.has(section))return false;}
     else if(!isProductRuntimePublicPath(url.pathname))return false;
-    for(const controller of Object.values(controllers)) if(await controller.handle(req,res,url,context))return true;
+    for(const controller of Object.values(controllers)) if(typeof controller.handle === 'function' && await controller.handle(req,res,url,context))return true;
     return false;
   }
   async function completed(job,result) {

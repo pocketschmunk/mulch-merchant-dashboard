@@ -1,6 +1,7 @@
 export const customerPortalPolicy = 'mulch-customer-portal-2026-12-10';
 export type PortalTransport = typeof fetch;
 export type PortalSession = { token: string; csrfToken: string; expiresAt: string; policyVersion: string };
+export type PortalSignInSession = { authenticated: false } | { authenticated: true; csrfToken: string; expiresAt: string };
 export type PortalSubscription = { id: string; title: string; status: string; currentPeriodEnd: string | null;
   cancelAtPeriodEnd: boolean; paused: boolean; capabilities: { cancelAtPeriodEnd: boolean; pause: boolean; resume: boolean; delivery: boolean }; pauseReason: string | null };
 export type PortalAddress = { name: string; line1: string; line2?: string; city: string; region?: string; postalCode: string; country: string };
@@ -21,6 +22,16 @@ function storePath(storeId: string) {
   return `/api/customer-portal/stores/${storeId}`;
 }
 function resourceId(id: string) { storePath(id); return id; }
+export function readPortalSignInSession(value: unknown): PortalSignInSession {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new CustomerPortalError('portal_unavailable', 503);
+  const data = value as Record<string, unknown>;
+  if (data.authenticated === false) return { authenticated: false };
+  if (data.authenticated !== true || typeof data.csrfToken !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(data.csrfToken)
+    || typeof data.expiresAt !== 'string' || !Number.isFinite(Date.parse(data.expiresAt)) || Date.parse(data.expiresAt) <= Date.now()) {
+    throw new CustomerPortalError('portal_unavailable', 503);
+  }
+  return { authenticated: true, csrfToken: data.csrfToken, expiresAt: new Date(data.expiresAt).toISOString() };
+}
 export function createCustomerPortalClient(storeId: string, transport: PortalTransport = fetch) {
   const base = storePath(storeId);
   async function request<T>(path: string, session?: PortalSession, method = 'GET', body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
@@ -35,7 +46,8 @@ export function createCustomerPortalClient(storeId: string, transport: PortalTra
   }
   return {
     exchange: (access: string) => request<PortalSession>('exchange', undefined, 'POST', { access, accepted: true, policyVersion: customerPortalPolicy }),
-    signIn: (csrf: string) => request<PortalSession>('sign-in', undefined, 'POST', { accepted: true, policyVersion: customerPortalPolicy }, { 'X-CSRF-Token': csrf }),
+    signInSession: async () => readPortalSignInSession(await request<unknown>('sign-in-session')),
+    signIn: (csrf: string) => request<PortalSession>('sign-in', undefined, 'POST', { accepted: true, policyVersion: customerPortalPolicy }, { 'X-Mulch-Customer-CSRF': csrf }),
     subscriptions: (session: PortalSession) => request<{ subscriptions: PortalSubscription[]; nativeVerified: boolean }>('subscriptions', session),
     deliveries: (session: PortalSession, subscriptionId: string) => request<{ deliveries: PortalDelivery[] }>(`subscriptions/${resourceId(subscriptionId)}/deliveries`, session),
     perform: (session: PortalSession, action: PendingPortalAction) => {

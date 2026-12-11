@@ -16,3 +16,16 @@ test('setup requires explicit future-use consent and strips raw provider records
 test('an unknown setup cannot promote a returned native ID or client secret into success',async()=>{const fetcher=(async()=>new Response(JSON.stringify({setupId,status:'unknown',termsHash,nativeSetupIntentId:'sint_Fixture'}),{headers:{'content-type':'application/json'}})) as typeof fetch;const result=await createEnrollmentApi(route,token,fetcher).setup(setupId,new AbortController().signal);assert.equal(result.nativeSetupIntentId,undefined);});
 test('hosted setup mode has no charge amount and can never submit a shopper payment',async()=>{let options:unknown;let confirmationCount=0,destroyCount=0;const events:Record<string,()=>void>={};const loader=(async()=>()=>({payments:{create:(input:unknown)=>{options=input;return{create:(kind:string,settings:{onReady:()=>void})=>{events[kind]=settings.onReady;return{mount(){}};},destroy(){destroyCount++;},async createConfirmationToken(){confirmationCount++;return{type:'card',confirmationToken:'ctok_Fixture'};}};}}})) as never;let ready=false;const c=new AbortController();const element=await mountSubscriptionSetup('biz_Fixture','https://merchant.example.test/customer-subscriptions', {email:{} as HTMLElement,payment:{} as HTMLElement,branding:{} as HTMLElement},{onReady(){ready=true;},onComplete(){},onError(){}},c.signal,loader);assert.equal((options as {mode:string}).mode,'setup');assert.ok(!('amount' in (options as object)));assert.equal(confirmationCount,0);events.email();events.email();events.email();assert.equal(ready,false);events.payment();assert.equal(ready,false);events.branding();assert.equal(ready,true);c.abort();element.destroy();assert.equal(destroyCount,1);await assert.rejects(element.createConfirmationToken({}));});
 test('initial page shows verification, never a fictitious live subscription or customer refund action',()=>{const html=renderToStaticMarkup(<CustomerSubscriptionEnrollment/>);assert.match(html,/Checking the current subscription/);assert.doesNotMatch(html,/Subscription status: active|Refund yourself|Payment verified/);});
+
+
+test('enrollment terms expose only a validated store UUID for same-origin portal navigation', async () => {
+  const signal = new AbortController().signal;
+  const terms = { storeId: setupId, title: 'Fixture subscription', cadence: 'monthly', grossMinor: '10800', taxMinor: '800', shippingMinor: '0' };
+  const fetcher = (async () => new Response(JSON.stringify({ terms, termsHash }), { headers: { 'content-type': 'application/json' } })) as typeof fetch;
+  const value = await createEnrollmentApi(route, token, fetcher).terms(signal);
+  assert.equal(value.storeId, setupId);
+  for (const storeId of ['https://provider.invalid/private', 'user_Public', '', '../other']) {
+    const invalid = (async () => new Response(JSON.stringify({ terms: { ...terms, storeId }, termsHash }), { headers: { 'content-type': 'application/json' } })) as typeof fetch;
+    await assert.rejects(createEnrollmentApi(route, token, invalid).terms(signal));
+  }
+});

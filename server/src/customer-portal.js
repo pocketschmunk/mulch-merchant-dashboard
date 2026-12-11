@@ -3,7 +3,7 @@ import { AppError, fail, object, readBody, send, text, uuid } from './security.j
 import { premium } from './validation.js';
 
 export const CUSTOMER_PORTAL_POLICY = 'mulch-customer-portal-2026-12-10';
-const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}))$/i;
+const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|sign-in-session|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}))$/i;
 const MERCHANT = /^\/api\/stores\/([0-9a-f-]{36})\/customer-portal(?:\/(access-links|revoke))?$/i;
 export function isCustomerPortalPublicPath(pathname) { return typeof pathname === 'string' && PUBLIC.test(pathname); }
 export const matchesCustomerPortalPublic = isCustomerPortalPublicPath;
@@ -370,6 +370,18 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         send(res, 201, { url: `${env.APP_ORIGIN}/customer-portal/${storeId}#access=${id}.${token}`, expiresAt, singleUse: true }); return true;
       }
       const route = customer[2];
+      if (route === 'sign-in-session') {
+        if (req.method !== 'GET') fail('not_found', 'Portal route not found.', 404);
+        let value;
+        try {
+          if (typeof customerAuth?.portalSession === 'function') value = await customerAuth.portalSession(req, { storeId });
+        } catch { /* Anonymous, expired or unrelated cookies do not create portal authority. */ }
+        if (value?.authenticated === true && validToken(value.csrfToken)
+          && typeof value.expiresAt === 'string' && Number.isFinite(Date.parse(value.expiresAt)) && Date.parse(value.expiresAt) > Date.now()) {
+          send(res, 200, { authenticated: true, csrfToken: value.csrfToken, expiresAt: iso(value.expiresAt) });
+        } else send(res, 200, { authenticated: false });
+        return true;
+      }
       if (['exchange', 'sign-in'].includes(route)) {
         if (req.method !== 'POST') fail('not_found', 'Portal route not found.', 404);
         const input = await readBody(req);

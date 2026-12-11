@@ -136,17 +136,27 @@ function fixture(overrides = {}) {
       assert.equal(body.client_id, APP); assert.equal(body.redirect_uri, `${ORIGIN}/api/customer-auth/callback`);
       assert.equal(body.grant_type, 'authorization_code'); assert.equal(body.client_secret, undefined);
       if (f.throwToken) throw new Error(`DO_NOT_EXPOSE ${f.access}`);
-      value = { access_token: f.access, refresh_token: f.refresh, expires_in: f.tokenExpires, token_type: 'Bearer', scope: f.scopes };
-    } else if (path === '/oauth/userinfo') value = f.userinfo || { sub: f.subject, email: 'same-email@example.test', name: 'DO_NOT_EXPOSE' };
+      value = { access_token: f.access, refresh_token: f.refresh, expires_in: f.tokenExpires, token_type: 'Bearer', scope: f.scopes, ...f.tokenOverride };
+    } else if (path === '/oauth/userinfo') {
+      assert.equal(init.headers.Authorization, `Bearer ${f.access}`);
+      if (f.throwUserinfo) throw new Error('Synthetic lost native identity DO_NOT_EXPOSE');
+      value = f.userinfo || { sub: f.subject, email: 'same-email@example.test', name: 'DO_NOT_EXPOSE' };
+    }
     else if (path === '/oauth/revoke') { if (f.throwRevoke) throw new Error('DO_NOT_EXPOSE'); value = {}; }
     else if (path === '/api/v1/setup_intents' && init.method === 'POST') {
       const row = [...data[names[2]].values()][0]; assert.equal(row.state, 'submitting'); assert.ok(row.submitted_at);
       assert.equal(init.headers['Idempotency-Key'], row.idempotency_key); assert.equal(init.headers['Api-Version-Date'], VERSION);
       assert.equal(init.headers.Authorization, `Bearer ${f.access}`);
       if (f.throwSetup) throw new Error('Synthetic lost POST response DO_NOT_EXPOSE'); value = nativeSetup();
+    } else if (path === '/api/v1/accounts/me' && init.method === 'GET') {
+      assert.equal(init.headers['Api-Version-Date'], '2026-12-01');
+      assert.equal(init.headers.Authorization, `Bearer ${env.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY}`);
+      if (f.throwParent) throw new Error('Synthetic unreadable reader parent DO_NOT_EXPOSE');
+      value = { id: f.readerParent ?? PARENT };
     } else if (path === '/api/v1/setup_intents/sint_Test' && init.method === 'GET') {
       assert.equal(init.headers['Api-Version-Date'], VERSION);
-      assert.equal(init.headers.Authorization, `Bearer ${env.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY || f.access}`);
+      assert.equal(init.headers.Authorization, `Bearer ${env.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY}`);
+      assert.equal(calls.at(-2).path, '/api/v1/accounts/me');
       if (f.throwRead) throw new Error('Synthetic missing native permission DO_NOT_EXPOSE'); value = nativeSetup();
     } else assert.fail(`Unexpected native path ${path}`);
     return new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -356,9 +366,129 @@ test('known-ID reconciliation is buyer-bound, read-only, capped at twelve and ex
   for (let i = 0; i < 12; i++) assert.equal((await f.call(path)).value.clientSecret, 'sint_secret_EPHEMERAL');
   assert.equal((await f.call(path)).value.clientSecret, undefined); assert.equal(count(f, '/api/v1/setup_intents/sint_Test'), 12); assert.equal(f.setupRow().read_count, 12);
   assert.equal(count(f, '/api/v1/setup_intents', 'POST'), 1);
-  const buyer = fixture(); await buyer.signIn(); buyer.nativeStatus = 'requires_action'; const pending = await buyer.call('setup', { body: buyer.command() });
+  const buyer = fixture({ MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY: 'DEDICATED_SYNTHETIC_READ' }); await buyer.signIn(); buyer.nativeStatus = 'requires_action'; const pending = await buyer.call('setup', { body: buyer.command() });
   buyer.throwRead = true; assert.equal((await buyer.call('/api/customer-auth/setups/' + pending.value.setupId)).value.nativeSetupIntentId, undefined);
   buyer.throwRead = false; buyer.nativeStatus = 'succeeded'; const done = await buyer.call('/api/customer-auth/setups/' + pending.value.setupId);
   assert.equal(done.value.status, 'succeeded'); assert.equal(done.value.clientSecret, undefined); assert.equal(done.value.nativeSetupIntentId, 'sint_Test'); noPrivate(done.value);
   assert.equal((await buyer.call('/api/customer-auth/setups/' + pending.value.setupId)).value.status, 'succeeded'); assert.equal(count(buyer, '/api/v1/setup_intents/sint_Test'), 2);
+});
+
+
+test('setup scope authority comes only from an explicit well-formed token grant, never the requested scope or redirect', async () => {
+  for (const scopes of [undefined, '', 'openid', 'member:payment_methods:use', 'openid member:payment_methods:use:other', 'OPENID member:payment_methods:use']) {
+    const f = fixture(); f.scopes = scopes;
+    const signed = await f.signIn();
+    assert.equal(new URL(signed.started.value.authorizeUrl).searchParams.get('scope'), 'openid member:payment_methods:use');
+    const session = [...f.data[names[1]].values()][0];
+    const stored = new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY).open(session.private_ciphertext, `mulch-customer-session:${session.id}`);
+    assert.deepEqual(stored.scopes, (scopes || '').split(' ').filter(Boolean));
+    const blocked = await f.call('setup', { body: f.command() });
+    assert.equal(blocked.status, 403); assert.equal(blocked.value.error, 'customer_setup_scope_required');
+    assert.equal(count(f, '/api/v1/setup_intents', 'POST'), 0); assert.equal(f.data[names[2]].size, 0);
+    assert.equal((await f.controller.portalSession(f.authReq(), { storeId: f.store.id })).authenticated, true);
+  }
+  const explicit = fixture(); explicit.scopes = 'member:payment_methods:use openid openid'; await explicit.signIn();
+  assert.equal((await explicit.call('setup', { body: explicit.command() })).value.status, 'succeeded');
+  for (const scopes of [null, ['openid', 'member:payment_methods:use'], { scope: 'openid member:payment_methods:use' },
+    'openid\tmember:payment_methods:use', 'openid\nmember:payment_methods:use', 'openid  member:payment_methods:use', ' openid', 'openid ', 'a'.repeat(8001)]) {
+    const f = fixture(); f.scopes = scopes; await f.call('prepare');
+    const start = await f.call('start'), state = new URL(start.value.authorizeUrl).searchParams.get('state');
+    const result = await f.call(`/api/customer-auth/callback?state=${state}&code=x`);
+    assert.equal(result.status, 401); assert.equal(f.data[names[1]].size, 0); noPrivate(result.value);
+    assert.equal(count(f, '/oauth/userinfo'), 0); assert.equal(count(f, '/oauth/token'), 1);
+    assert.equal((await f.call(`/api/customer-auth/callback?state=${state}&code=x`)).status, 401);
+    assert.equal(count(f, '/oauth/token'), 1);
+  }
+});
+
+test('dedicated reader must prove exact parent before any setup GET and never falls back after missing or failed authority', async () => {
+  for (const mode of ['missing', 'wrong-parent', 'child-parent', 'unreadable-parent', 'denied-read']) {
+    const f = fixture(mode === 'missing' ? {} : { MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY: 'DEDICATED_SYNTHETIC_READ',
+      WHOP_API_KEY: 'OTHER_APP_KEY', MULCH_MERCHANT_WHOP_API_KEY: 'OTHER_MERCHANT_KEY', MULCH_BILLING_API_KEY: 'OTHER_BILLING_KEY' });
+    await f.signIn(); f.nativeStatus = 'requires_action'; const created = await f.call('setup', { body: f.command() });
+    const row = f.setupRow(), path = '/api/customer-auth/setups/' + created.value.setupId;
+    if (mode === 'wrong-parent') f.readerParent = 'biz_Other';
+    if (mode === 'child-parent') f.readerParent = f.binding.accountId;
+    if (mode === 'unreadable-parent') f.throwParent = true;
+    if (mode === 'denied-read') f.throwRead = true;
+    const result = await f.call(path); assert.equal(result.value.status, 'requires_action');
+    assert.equal(result.value.clientSecret, undefined); assert.equal(result.value.nativeSetupIntentId, undefined); noPrivate(result.value);
+    assert.equal(row.read_count, mode === 'denied-read' ? 1 : 0);
+    assert.equal(count(f, '/api/v1/setup_intents/sint_Test'), mode === 'denied-read' ? 1 : 0);
+    assert.equal(count(f, '/api/v1/accounts/me'), mode === 'missing' ? 0 : 1);
+    assert.equal(count(f, '/api/v1/setup_intents', 'POST'), 1);
+    for (const call of f.calls.filter(c => c.path.startsWith('/api/v1/') && c.init.method === 'GET')) {
+      assert.equal(call.init.headers.Authorization, 'Bearer DEDICATED_SYNTHETIC_READ');
+      assert.doesNotMatch(JSON.stringify(call.init), /OTHER_.*KEY|SYNTHETIC_NATIVE_ACCESS/);
+    }
+  }
+});
+
+test('server portal bridge exposes only native current-cookie identity and a separate minimal CSRF discovery DTO', async () => {
+  const f = fixture(); f.scopes = undefined; await f.signIn();
+  const before = { flows: f.data[names[0]].size, sessions: f.data[names[1]].size, setups: f.data[names[2]].size };
+  const req = f.authReq('POST', { authorization: 'Bearer user_Forged', 'x-whop-user-token': 'user_Forged', 'x-customer-id': 'user_Forged' });
+  const identity = await f.controller.verify(req, { storeId: f.store.id });
+  assert.deepEqual(identity, { verified: true, storeId: f.store.id, customerId: f.subject, expiresAt: [...f.data[names[1]].values()][0].expires_at });
+  assert.equal(Object.isFrozen(identity), true); assert.equal(await f.controller.verifyCsrf(req, identity), true);
+  const discovery = await f.controller.portalSession(f.authReq(), { storeId: f.store.id });
+  assert.deepEqual(discovery, { authenticated: true, csrfToken: f.csrf, expiresAt: identity.expiresAt });
+  noPrivate(discovery); assert.deepEqual(Object.keys(discovery), ['authenticated', 'csrfToken', 'expiresAt']);
+  assert.doesNotMatch(JSON.stringify(identity), /SYNTHETIC_NATIVE|mber_|payt_|provider|accountId|csrf/);
+  assert.deepEqual({ flows: f.data[names[0]].size, sessions: f.data[names[1]].size, setups: f.data[names[2]].size }, before);
+  assert.equal(f.calls.filter(c => c.init.method === 'POST' && c.path !== '/oauth/token').length, 0);
+  assert.equal(await f.controller.verifyCsrf(req, { ...identity }), false); // Public identity data is not a server-issued proof.
+  assert.equal(await f.controller.verifyCsrf(f.authReq('POST'), identity), false); // Proof is for this exact request.
+  await assert.rejects(f.controller.verify(req, { storeId: f.store.id, customerId: 'user_Forged' }));
+});
+
+test('portal bridge rejects email/public subject/browser token, duplicate or expired cookies and cross-store requests', async () => {
+  const f = fixture(); await f.signIn();
+  for (const headers of [{ cookie: undefined }, { cookie: `${COOKIE}=${secret()}` }, { cookie: f.cookie + '; ' + f.cookie }]) {
+    const req = f.authReq('GET', { ...headers, authorization: `Bearer ${f.access}`, 'x-whop-user-token': f.access,
+      'x-customer-id': f.subject, 'x-customer-email': 'same-email@example.test' });
+    const before = f.calls.length;
+    await assert.rejects(f.controller.verify(req, { storeId: f.store.id }));
+    await assert.rejects(f.controller.portalSession(req, { storeId: f.store.id }));
+    assert.equal(f.calls.length, before);
+    assert.equal(await f.controller.verifyCsrf(req, { verified: true, storeId: f.store.id, customerId: f.subject, expiresAt: new Date(Date.now() + 60000).toISOString() }), false);
+  }
+  await assert.rejects(f.controller.verify(f.authReq(), { storeId: randomUUID() }));
+  await assert.rejects(f.controller.portalSession(f.authReq(), { storeId: randomUUID() }));
+  await assert.rejects(f.controller.verify(f.authReq('GET', { 'x-mulch-checkout-token': secret() }), { storeId: f.store.id }));
+  for (const info of [{ sub: 'user_Other', email: 'same-email@example.test' }, { email: 'same-email@example.test' }, { sub: 'mber_Public' }]) {
+    f.userinfo = info;
+    await assert.rejects(f.controller.verify(f.authReq(), { storeId: f.store.id }));
+    await assert.rejects(f.controller.portalSession(f.authReq(), { storeId: f.store.id }));
+  }
+  f.userinfo = undefined; f.throwUserinfo = true;
+  await assert.rejects(f.controller.portalSession(f.authReq(), { storeId: f.store.id })); f.throwUserinfo = false;
+  [...f.data[names[1]].values()][0].expires_at = new Date(Date.now() - 1).toISOString();
+  await assert.rejects(f.controller.verify(f.authReq(), { storeId: f.store.id }));
+  await assert.rejects(f.controller.portalSession(f.authReq(), { storeId: f.store.id }));
+});
+
+test('portal CSRF proof rechecks same current cookie, native user and original owned Premium child/cart binding', async () => {
+  const f = fixture(); await f.signIn();
+  const req = f.authReq('POST'), identity = await f.controller.verify(req, { storeId: f.store.id });
+  assert.equal(await f.controller.verifyCsrf(req, identity), true);
+  for (const headers of [{ origin: undefined }, { origin: 'https://evil.example.test' }, { 'x-mulch-customer-csrf': undefined },
+    { 'x-mulch-customer-csrf': secret() }, { cookie: `${COOKIE}=${secret()}` }]) {
+    const original = { ...req.headers }; Object.assign(req.headers, headers);
+    assert.equal(await f.controller.verifyCsrf(req, identity), false); req.headers = original;
+  }
+  for (const override of [{ accountId: 'biz_Other' }, { parentAccountId: 'biz_Other' }, { shopId: 'gid://shopify/Shop/2' }, { ownerId: randomUUID() }]) {
+    f.bindingOverride = override;
+    assert.equal(await f.controller.verifyCsrf(req, identity), false);
+    await assert.rejects(f.controller.portalSession(req, { storeId: f.store.id }));
+  }
+  f.bindingOverride = undefined;
+  f.store.plan = 'basic'; assert.equal(await f.controller.verifyCsrf(req, identity), false);
+  await assert.rejects(f.controller.verify(req, { storeId: f.store.id })); f.store.plan = 'premium';
+  f.store.consent = false; assert.equal(await f.controller.verifyCsrf(req, identity), false); f.store.consent = true;
+  const expiry = f.c.capability_expires_at; f.c.capability_expires_at = new Date(Date.now() - 1).toISOString();
+  assert.equal(await f.controller.verifyCsrf(req, identity), false); f.c.capability_expires_at = expiry;
+  f.userinfo = { sub: 'user_Other', email: 'same-email@example.test' }; assert.equal(await f.controller.verifyCsrf(req, identity), false);
+  f.userinfo = undefined; [...f.data[names[1]].values()][0].revoked_at = new Date().toISOString();
+  assert.equal(await f.controller.verifyCsrf(req, identity), false);
 });

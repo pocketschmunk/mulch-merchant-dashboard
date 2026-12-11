@@ -7,12 +7,14 @@ import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 const TERMINAL = new Set(['canceled', 'failed', 'review']);
 const STATUS = Object.freeze({ enrolled: 'scheduled', active: 'active', paused: 'active',
   canceling: 'unresolved', canceled: 'canceled', failed: 'past_due', review: 'unresolved' });
+const PERIOD = Object.freeze({ weekly: 7, monthly: 30, quarterly: 90 });
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 const digest = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 const unavailable = () => fail('portal_unavailable', 'The durable controlled subscription binding could not be verified.', 503);
 const notFound = () => fail('not_found', 'Subscription or bound customer not found.', 404);
 const unsupported = reason => fail('portal_action_unsupported', reason, 409);
+const conflict = () => fail('portal_idempotency_conflict', 'This action identity is already bound to a different controlled schedule command.', 409);
 const date = value => {
   if (value == null) return null;
   const parsed = new Date(value);
@@ -21,21 +23,19 @@ const date = value => {
 };
 
 /**
- * Local adapter for migration 009's already-enrolled controlled saved-card
- * schedules, NOT native Whop memberships. No constructor I/O, credentials,
- * activation gates, provider calls, payment retries or new enrollment authority.
- * `configured` means the injected durable dependencies are present; schema/data
- * verification still happens on every operation. Models.storeRow is the existing
- * paid/owner-admin authority, not a caller-supplied plan assertion.
+ * Local adapter for already-enrolled controlled saved-card schedules, NOT native
+ * Whop memberships. No constructor I/O, credentials, activation switches,
+ * provider calls, retries or new enrollment authority. Migration 018 must be
+ * operator-installed for changes and exact-action reconciliation.
  *
- * The portal MUST first verify an owner-issued customer capability/sign-in and
- * CSRF. Matching a public user_ identifier to SQL is record binding, never proof
- * that the caller possesses that customer's identity. Do not expose these methods
- * as unauthenticated routes. The portal owns durable action idempotency.
+ * The portal MUST first verify owner-issued customer possession/sign-in and CSRF.
+ * A public user_ identifier is SQL record binding, never customer authentication.
+ * Models.storeRow retains current paid Premium/owner-admin authority. The portal
+ * reserves its action UUID; this adapter atomically receipts the local mutation.
  */
 export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {} } = {}) {
-  // Deliberately independent of env's charge/start/renewal activation switches.
-  // Stopping an existing schedule must not require enabling new charges.
+  // Schedule changes are independent of financial activation. In particular,
+  // stopping a schedule must not require enabling charges or loading credentials.
   void env;
   const configured = Boolean(typeof pool?.query === 'function' && typeof pool?.connect === 'function'
     && typeof models?.storeRow === 'function');
@@ -65,8 +65,8 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
   }
   async function bound(input, client = pool, lock = false, subscriptionId) {
     inputScope(input);
-    // Re-read authoritative paid Premium and ownership, including inside the
-    // mutation transaction. The optional model lock fences owner/entitlement changes.
+    // Re-read authoritative paid Premium and ownership inside every mutation.
+    // The model lock also fences ownership/entitlement changes until commit.
     const row = await models.storeRow(input.row.owner_id, input.storeId, client, lock);
     if (row?.id !== input.storeId || row.owner_id !== input.row.owner_id
       || row.shop_domain !== input.row.shop_domain) unavailable();
@@ -98,10 +98,9 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
   const binding = context => ({ verified: true, storeId: context.storeId, customerId: context.customerId, accountId: context.accountId });
 
   async function periodEnd(saved, client = pool) {
-    // next_renewal_at is the exact paid-cycle boundary while the schedule is live.
+    // A live schedule exposes its next boundary. Pause/cancel clear that column;
+    // recover the already-paid period only from immutable cycle/capture evidence.
     if (saved.next_renewal_at != null) return date(saved.next_renewal_at);
-    // Pause/cancel clear that scheduling column. Recover the already-paid boundary
-    // from immutable cycles, never accepted_at/now or an invented billing date.
     const cycles = (await client.query(`SELECT c.*,a.counted_at AS captured_at
       FROM mulch_customer_subscription_cycles c LEFT JOIN mulch_fee_attempts a
       ON a.id=c.attempt_id AND a.store_id=$2::text AND a.payment_id=c.payment_id
@@ -115,23 +114,88 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     const days = saved.terms.billingPeriodDays;
     if (!Number.isSafeInteger(days) || days < 1 || days > 90) unavailable();
     const anchor = paid.cycle_number === 0 ? paid.captured_at : paid.due_at;
-    if (anchor == null) return null; // No exact initial capture proof, no invented date.
+    if (anchor == null) return null;
     return date(new Date(Date.parse(date(anchor)) + days * 86400000));
+  }
+  async function resumePlan(saved, client = pool) {
+    const denied = reason => ({ reason, at: null });
+    if (TERMINAL.has(saved.state)) return denied('terminal_subscription');
+    if (saved.canceled_at != null || saved.state === 'canceling') return denied('cancellation_already_requested');
+    if (saved.state !== 'paused') return denied('subscription_not_paused');
+    if (saved.terms.pauseFutureRenewals !== true) return denied('terms_do_not_allow_pause');
+    if (saved.current_cycle >= 120) return denied('cycle_limit');
+    const days = saved.terms.billingPeriodDays;
+    if (PERIOD[saved.terms.cadence] !== days || saved.terms.maximumCycles !== 120
+      || saved.terms.noCatchupCharges !== true || saved.terms.failedPaymentRetries !== false) return denied('accepted_terms_do_not_allow_safe_resume');
+    if (saved.issue != null || saved.next_renewal_at != null) return denied('schedule_requires_reconciliation');
+    // Advertising resume without the atomic receipt schema would be dishonest.
+    let schema;
+    try {
+      schema = (await client.query(`SELECT to_regclass('mulch_customer_subscription_portal_changes') AS changes,
+        EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=18) AS installed`)).rows[0];
+    } catch { return denied('controlled_schedule_receipts_unavailable'); }
+    if (!schema?.changes || schema.installed !== true) return denied('controlled_schedule_receipts_unavailable');
+    const cycles = (await client.query(`SELECT c.*,a.counted_at AS captured_at,a.status AS capture_status,
+      a.gross_minor::text AS captured_gross_minor,a.tax_minor::text AS captured_tax_minor,
+      a.fee_minor::text AS expected_fee_minor,a.actual_fee_minor::text AS captured_fee_minor
+      FROM mulch_customer_subscription_cycles c LEFT JOIN mulch_fee_attempts a
+      ON a.id=c.attempt_id AND a.store_id=$2::text AND a.payment_id=c.payment_id
+      AND a.command_key='mulch-checkout-' || c.checkout_id::text
+      AND a.order_reference='mulch-checkout:' || c.checkout_id::text
+      WHERE c.subscription_id=$1 ORDER BY c.cycle_number LIMIT 122`, [saved.id, saved.store_id])).rows;
+    // No unresolved, failed, unknown or even pre-created unpaid future cycle can
+    // be reused at an old due_at. Resume never alters those immutable cycle dates.
+    if (cycles.some(c => c.state !== 'paid')) return denied('unpaid_cycle_requires_reconciliation');
+    if (cycles.length !== saved.current_cycle + 1) return denied('missing_paid_cycle_proof');
+    for (const [number, cycle] of cycles.entries()) {
+      if (cycle.subscription_id !== saved.id || cycle.cycle_number !== number
+        || !/^pay_[A-Za-z0-9]{1,100}$/.test(cycle.payment_id || '') || !cycle.attempt_id || !cycle.checkout_id
+        || cycle.capture_status !== 'succeeded' || cycle.captured_at == null
+        || cycle.captured_gross_minor !== saved.terms.grossMinor || cycle.captured_tax_minor !== saved.terms.taxMinor
+        || !/^(0|[1-9][0-9]*)$/.test(cycle.expected_fee_minor || '')
+        || cycle.captured_fee_minor !== cycle.expected_fee_minor) return denied('missing_paid_cycle_proof');
+      uuid(cycle.id); uuid(cycle.attempt_id); uuid(cycle.checkout_id);
+    }
+    const first = cycles[0], latest = cycles.at(-1), step = days * 86400000;
+    if (first.checkout_id !== saved.initial_checkout_id) return denied('missing_paid_cycle_proof');
+    const originalAnchor = Date.parse(date(first.captured_at));
+    const paidAnchor = latest.cycle_number === 0 ? originalAnchor : Date.parse(date(latest.due_at));
+    // Initial due_at is enrollment time, NOT the first capture. Every later paid
+    // due_at must already be on that original captured cadence, including skips.
+    if (paidAnchor < originalAnchor || (paidAnchor - originalAnchor) % step !== 0) return denied('paid_cycle_cadence_mismatch');
+    let previousDue = originalAnchor;
+    for (const cycle of cycles.slice(1)) {
+      const due = Date.parse(date(cycle.due_at));
+      if (due <= previousDue || (due - originalAnchor) % step !== 0 || due > paidAnchor) return denied('paid_cycle_cadence_mismatch');
+      previousDue = due;
+    }
+    const now = Date.parse(date((await client.query('SELECT clock_timestamp() AS observed_at')).rows[0]?.observed_at));
+    if (!Number.isFinite(now) || paidAnchor > now) return denied('paid_cycle_time_unverified');
+    if (cycles.some(cycle => {
+      const captured = Date.parse(date(cycle.captured_at));
+      return captured > now || captured < Date.parse(date(cycle.due_at));
+    })) return denied('paid_cycle_time_unverified');
+    // Now only chooses which ORIGINAL cadence boundary is still in the future.
+    // It is never an anchor; missed boundaries never generate catch-up cycles.
+    const next = paidAnchor + (Math.floor((now - paidAnchor) / step) + 1) * step;
+    if (!Number.isSafeInteger(next) || next <= now) return denied('paid_cycle_time_unverified');
+    return { at: date(new Date(next)), reason: null };
   }
   async function normalize(saved, context, client = pool) {
     const terminal = TERMINAL.has(saved.state);
     const canceled = saved.canceled_at != null || ['canceling', 'canceled'].includes(saved.state);
     const canCancel = !terminal && !canceled && saved.terms.cancelFutureRenewals === true;
     const canPause = !terminal && !canceled && saved.state !== 'paused' && saved.terms.pauseFutureRenewals === true;
+    const resume = await resumePlan(saved, client);
     return { ...binding(context), id: saved.id,
       title: typeof saved.terms.title === 'string' ? saved.terms.title : 'Subscription',
       status: STATUS[saved.state], currentPeriodEnd: await periodEnd(saved, client),
       cancelAtPeriodEnd: canceled, paused: saved.state === 'paused',
-      capabilities: { cancelAtPeriodEnd: canCancel, pause: canPause, resume: false, delivery: false },
+      capabilities: { cancelAtPeriodEnd: canCancel, pause: canPause, resume: resume.at !== null, delivery: false },
       capabilityReasons: {
         ...(!canCancel ? { cancelAtPeriodEnd: terminal ? 'terminal_subscription' : canceled ? 'cancellation_already_requested' : 'terms_do_not_allow_cancellation' } : {}),
         ...(!canPause ? { pause: terminal ? 'terminal_subscription' : canceled ? 'cancellation_already_requested' : saved.state === 'paused' ? 'already_paused' : 'terms_do_not_allow_pause' } : {}),
-        resume: 'controlled_schedule_resume_not_implemented',
+        ...(resume.reason ? { resume: resume.reason } : {}),
         delivery: 'controlled_schedule_delivery_updates_not_implemented_billed_orders_immutable',
       } };
   }
@@ -154,74 +218,138 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     const { context, subscriptions } = await bound(input, pool, false, input.subscriptionId);
     return subscriptions[0] ? normalize(subscriptions[0], context) : null;
   }
-  async function change(input, action) {
+  function actionHash(input, type, reconcile = false) {
     inputScope(input); uuid(input.subscriptionId); uuid(input.actionId);
     if (!/^biz_[A-Za-z0-9]{1,100}$/.test(input.accountId || '')) unavailable();
-    if (input.idempotencyKey !== input.actionId) unsupported('A portal-owned durable action identity is required.');
-    if (action === 'cancel' && input.cancelAtPeriodEnd !== true) unsupported('Explicit cancellation of future renewals is required.');
+    if (!['cancel', 'pause', 'resume'].includes(type)) unsupported('This controlled schedule action is not supported.');
+    const allowed = ['row', 'storeId', 'customerId', 'accountId', 'subscriptionId', 'actionId', 'idempotencyKey', 'type', 'deliveryId', 'cancelAtPeriodEnd'];
+    if (Object.keys(input).some(key => !allowed.includes(key)) || input.deliveryId != null
+      || (input.type !== undefined && input.type !== type)) unsupported('Only the exact local schedule command is supported.');
+    if ((!reconcile || input.idempotencyKey !== undefined) && input.idempotencyKey !== input.actionId) unsupported('A portal-owned durable action identity is required.');
+    if (type === 'cancel' ? (!reconcile || input.cancelAtPeriodEnd !== undefined) && input.cancelAtPeriodEnd !== true
+      : input.cancelAtPeriodEnd !== undefined) unsupported('Only explicit cancellation of future renewals accepts a cancellation flag.');
+    // Hash every supported semantic input. The supplied row's transient plan and
+    // timestamps are NOT authority/command inputs; its owner is bound separately.
+    return digest({ type, subscriptionId: input.subscriptionId, storeId: input.storeId,
+      ownerId: input.row.owner_id, accountId: input.accountId, customerId: input.customerId,
+      command: type === 'cancel' ? { cancelAtPeriodEnd: true } : {} });
+  }
+  async function receipt(input, type, inputHash, client = pool, strict = false) {
+    const rows = (await client.query('SELECT * FROM mulch_customer_subscription_portal_changes WHERE action_id=$1', [input.actionId])).rows;
+    if (rows.length > 1) unavailable();
+    const saved = rows[0];
+    if (!saved) return null;
+    if (saved.action_id !== input.actionId || saved.subscription_id !== input.subscriptionId
+      || saved.store_id !== input.storeId || saved.owner_id !== input.row.owner_id
+      || saved.account_id !== input.accountId || saved.customer_subject !== input.customerId
+      || saved.type !== type || saved.input_hash !== inputHash) {
+      if (strict) conflict();
+      return null;
+    }
+    const result = saved.result, subscription = result?.subscription;
+    const matches = value => value?.verified === true && value.storeId === input.storeId
+      && value.customerId === input.customerId && value.accountId === input.accountId;
+    if (!matches(result) || result.actionId !== input.actionId || !matches(subscription)
+      || subscription.id !== input.subscriptionId || digest(result) !== saved.result_hash
+      || !['scheduled', 'active', 'unresolved', 'canceled', 'past_due'].includes(subscription.status)
+      || (type === 'cancel' ? subscription.cancelAtPeriodEnd !== true
+        : type === 'pause' ? subscription.paused !== true
+          : subscription.paused !== false || subscription.cancelAtPeriodEnd !== false || subscription.status !== 'active')) unavailable();
+    date(saved.committed_at);
+    if (saved.committed_at == null) unavailable();
+    return structuredClone(result);
+  }
+  async function change(input, action) {
+    const inputHash = actionHash(input, action);
     const client = await pool.connect();
     let committed = false;
     try {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout='5s'");
-      // Transaction-scoped and worker session-scoped locks share the SAME key and
-      // conflict in PostgreSQL. No cancellation can race a payment-cycle process.
+      // Exactly the renewal worker's session advisory key, transaction-scoped.
       const locked = (await client.query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS locked',
         [`mulch-customer-subscription:${input.subscriptionId}`])).rows[0]?.locked === true;
       if (!locked) fail('customer_subscription_busy', 'The subscription is processing. No duplicate action was submitted.', 409);
-      const { subscriptions } = await bound(input, client, true, input.subscriptionId);
-      const saved = subscriptions[0];
+      const { context, subscriptions } = await bound(input, client, true, input.subscriptionId);
+      let saved = subscriptions[0];
       if (!saved) notFound();
-      if (TERMINAL.has(saved.state)) unsupported('Terminal controlled subscriptions cannot be changed.');
-      // Never let a pause turn canceling back into a live/paused schedule, nor
-      // finalize canceling early: the original cycle's reconciliation owns that.
-      if (action === 'pause' && (saved.canceled_at != null || saved.state === 'canceling')) {
-        unsupported('Cancellation is already requested; pause cannot reverse it.');
+      // Receipt replay precedes lifecycle/capability checks: later resume/cancel
+      // must never cause a replayed historical command to mutate the schedule.
+      const old = await receipt(input, action, inputHash, client, true);
+      if (!old) {
+        if (TERMINAL.has(saved.state)) unsupported('Terminal controlled subscriptions cannot be changed.');
+        if (action !== 'cancel' && (saved.canceled_at != null || saved.state === 'canceling')) unsupported('Cancellation is already requested; this action cannot reverse it.');
+        if (action === 'cancel' ? saved.terms.cancelFutureRenewals !== true : saved.terms.pauseFutureRenewals !== true) unsupported('The accepted controlled subscription terms do not support this action.');
+        let updated;
+        if (action === 'cancel' && saved.state !== 'canceling') {
+          if (saved.canceled_at != null) unsupported('Cancellation is already requested; its state cannot be replaced.');
+          const pending = (await client.query(`SELECT id FROM mulch_customer_subscription_cycles
+            WHERE subscription_id=$1 AND submission_started_at IS NOT NULL
+            AND state IN ('submitting','pending','unknown') LIMIT 1`, [saved.id])).rows.length > 0;
+          updated = await client.query(`UPDATE mulch_customer_subscriptions SET state=$2,next_renewal_at=NULL,
+            canceled_at=COALESCE(canceled_at,clock_timestamp()),updated_at=clock_timestamp()
+            WHERE id=$1 AND store_id=$3 AND customer_subject=$4 AND owner_id=$5 AND account_id=$6
+            AND state IN ('enrolled','active','paused') AND canceled_at IS NULL RETURNING *`,
+          [saved.id, pending ? 'canceling' : 'canceled', input.storeId, input.customerId, saved.owner_id, input.accountId]);
+        } else if (action === 'pause' && saved.state !== 'paused') {
+          updated = await client.query(`UPDATE mulch_customer_subscriptions SET state='paused',next_renewal_at=NULL,updated_at=clock_timestamp()
+            WHERE id=$1 AND store_id=$2 AND customer_subject=$3 AND owner_id=$4 AND account_id=$5
+            AND state IN ('enrolled','active') AND canceled_at IS NULL RETURNING *`,
+          [saved.id, input.storeId, input.customerId, saved.owner_id, input.accountId]);
+        } else if (action === 'resume') {
+          const plan = await resumePlan(saved, client);
+          if (!plan.at) unsupported(`Controlled schedule resume is unsafe: ${plan.reason}.`);
+          updated = await client.query(`UPDATE mulch_customer_subscriptions SET state='active',next_renewal_at=$2,updated_at=clock_timestamp()
+            WHERE id=$1 AND store_id=$3 AND customer_subject=$4 AND owner_id=$5 AND account_id=$6
+            AND state='paused' AND canceled_at IS NULL AND next_renewal_at IS NULL AND $2::timestamptz>clock_timestamp() RETURNING *`,
+          [saved.id, plan.at, input.storeId, input.customerId, saved.owner_id, input.accountId]);
+        }
+        if (updated) {
+          if (updated.rows.length !== 1 || updated.rowCount !== 1) unavailable();
+          saved = updated.rows[0]; verifySubscription(saved, context);
+        }
+        // Only state/scheduling/cancel timestamps change. Consent, current_cycle,
+        // paid cycles, money, immutable snapshots, fee ledger/orders stay untouched.
+        const subscription = await normalize(saved, context, client);
+        if (action === 'cancel' ? !subscription.cancelAtPeriodEnd : action === 'pause' ? !subscription.paused
+          : subscription.paused || subscription.cancelAtPeriodEnd || subscription.status !== 'active') unavailable();
+        const result = { ...binding(context), actionId: input.actionId, subscription };
+        const inserted = await client.query(`INSERT INTO mulch_customer_subscription_portal_changes
+          (action_id,subscription_id,store_id,owner_id,account_id,customer_subject,type,input_hash,result,result_hash)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) ON CONFLICT(action_id) DO NOTHING RETURNING *`,
+        [input.actionId, saved.id, input.storeId, saved.owner_id, input.accountId, input.customerId, action, inputHash, JSON.stringify(result), digest(result)]);
+        // Another subscription may have raced the same UUID under its own lock.
+        // Its receipt wins; rollback THIS mutation, never commit without a receipt.
+        if (inserted.rows.length !== 1 || inserted.rowCount !== 1) conflict();
       }
-      if (action === 'cancel' ? saved.terms.cancelFutureRenewals !== true : saved.terms.pauseFutureRenewals !== true) {
-        unsupported('The accepted controlled subscription terms do not support this action.');
-      }
-      if (action === 'cancel' && saved.state !== 'canceling') {
-        if (saved.canceled_at != null) unsupported('Cancellation is already requested; its state cannot be replaced.');
-        const pending = (await client.query(`SELECT id FROM mulch_customer_subscription_cycles
-          WHERE subscription_id=$1 AND submission_started_at IS NOT NULL
-          AND state IN ('submitting','pending','unknown') LIMIT 1`, [saved.id])).rows.length > 0;
-        await client.query(`UPDATE mulch_customer_subscriptions SET state=$2,next_renewal_at=NULL,
-          canceled_at=COALESCE(canceled_at,clock_timestamp()),updated_at=clock_timestamp()
-          WHERE id=$1 AND store_id=$3 AND customer_subject=$4 AND owner_id=$5 AND account_id=$6
-          AND state IN ('enrolled','active','paused') AND canceled_at IS NULL`,
-        [saved.id, pending ? 'canceling' : 'canceled', input.storeId, input.customerId, saved.owner_id, input.accountId]);
-      } else if (action === 'pause' && saved.state !== 'paused') {
-        await client.query(`UPDATE mulch_customer_subscriptions SET state='paused',next_renewal_at=NULL,updated_at=clock_timestamp()
-          WHERE id=$1 AND store_id=$2 AND customer_subject=$3 AND owner_id=$4 AND account_id=$5
-          AND state IN ('enrolled','active') AND canceled_at IS NULL`,
-        [saved.id, input.storeId, input.customerId, saved.owner_id, input.accountId]);
-      }
-      // Only state/scheduling/cancellation timestamps change. Current-cycle,
-      // consent, money, snapshots, paid cycles, fee ledger and orders are untouched.
       await client.query('COMMIT'); committed = true;
     } catch (error) {
       if (!committed) { try { await client.query('ROLLBACK'); } catch {} }
       throw error;
     } finally { client.release(); }
-    // A RETURNING row or a pre-commit value is not proof. Re-read committed state
-    // and recheck current paid/store/child/customer binding before reporting success.
-    const subscription = await getSubscription(input);
-    if (!subscription || (action === 'cancel' ? subscription.cancelAtPeriodEnd !== true : subscription.paused !== true)) unavailable();
-    return { ...binding(input), actionId: input.actionId, subscription };
+    // Never report a pre-commit RETURNING row as success. Re-read the committed
+    // exact receipt and current binding, not the potentially changed live state.
+    const result = await reconcileAction({ ...input, type: action });
+    if (!result) unavailable();
+    return result;
   }
   async function listDeliveries(input) {
     if (!(await getSubscription(input))) notFound();
-    // Migration 009 has billing cycles, not an editable future delivery model.
+    // Billing cycles are not editable future deliveries. Billed orders immutable.
     return [];
   }
-  // Migration 009 has no exact portal-action marker. Current canceled/paused
-  // state cannot prove WHICH prior action caused it; even after a lost commit
-  // response, the portal must retain unknown rather than fabricate reconciliation.
-  async function reconcileAction() { return null; }
+  async function reconcileAction(input) {
+    // No transaction, advisory lock, writes, retries or inferred status success.
+    // Delivery has no receipt/model here and remains honestly unsupported.
+    if (!['cancel', 'pause', 'resume'].includes(input?.type)) return null;
+    const inputHash = actionHash(input, input.type, true);
+    const { subscriptions } = await bound(input, pool, false, input.subscriptionId);
+    if (!subscriptions.length) return null;
+    return receipt(input, input.type, inputHash);
+  }
   return Object.freeze({ configured, nativeVerified: false, resolveCustomer, listSubscriptions, getSubscription,
     cancelAtPeriodEnd: input => change(input, 'cancel'), pause: input => change(input, 'pause'),
-    listDeliveries, reconcileAction });
+    resume: input => change(input, 'resume'), listDeliveries, reconcileAction });
 }
 
 export default createCustomerSubscriptionPortalAdapter;

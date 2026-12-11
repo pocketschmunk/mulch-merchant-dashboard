@@ -27,6 +27,7 @@ function fixture() {
   const initialCheckoutId = randomUUID();
   const terms = { version: 1, storeId, initialCheckoutId, title: 'Isolated controlled subscription',
     collectionMode: 'mulch-controlled-saved-method', billingPeriodDays: 30, cancelFutureRenewals: true, pauseFutureRenewals: true,
+    cadence: 'monthly', maximumCycles: 120, noCatchupCharges: true,
     priceMinor: '10000', grossMinor: '10800', taxMinor: '800', failedPaymentRetries: false };
   const subscription = { id: subscriptionId, store_id: storeId, owner_id: ownerId, customer_subject: customerId,
     account_id: accountId, parent_account_id: MERCHANT_WHOP_PARENT, shop_domain: row.shop_domain, shop_id: account.shop_id,
@@ -39,9 +40,11 @@ function fixture() {
   const captured = new Date(Date.now() - 86400000).toISOString();
   const cycles = [{ id: randomUUID(), subscription_id: subscriptionId, cycle_number: 0, due_at: new Date(Date.now() - 2 * 86400000).toISOString(),
     checkout_id: initialCheckoutId, submission_started_at: captured, state: 'paid', payment_id: 'pay_IsolatedPaid', attempt_id: randomUUID(),
-    captured_at: captured, reconcile_count: 0 }];
-  const log = [], held = new Set();
-  let paid = true, accounts = [account], ignoreUpdate = false, afterCommit = null, modelHook = null, connectionId = 0;
+    captured_at: captured, capture_status: 'succeeded', captured_gross_minor: '10800', captured_tax_minor: '800',
+    expected_fee_minor: '302', captured_fee_minor: '302', reconcile_count: 0 }];
+  const log = [], held = new Set(), receipts = new Map();
+  let paid = true, accounts = [account], ignoreUpdate = false, afterCommit = null, beforeCommit = null,
+    modelHook = null, connectionId = 0, schemaInstalled = true, ignoreReceipt = false, observedAt = null;
   const models = { async storeRow(owner, id, client, lock) {
     log.push({ model: true, owner, id, client: client?.id || 'pool', lock });
     if (modelHook) await modelHook({ owner, id, client, lock });
@@ -52,19 +55,36 @@ function fixture() {
     const q = sql.replace(/\s+/g, ' ').trim();
     log.push({ sql: q, params: clone(params), client: client?.id || 'pool' });
     let rows = [];
-    if (q === 'BEGIN') { assert.ok(client); client.snapshot = clone([...subscriptions]); }
+    if (q === 'BEGIN') { assert.ok(client); client.snapshot = clone([...subscriptions]); client.receiptSnapshot = clone([...receipts]); }
     else if (q.startsWith('SET LOCAL')) assert.ok(client?.snapshot);
     else if (q.includes('pg_try_advisory_xact_lock')) {
       assert.ok(client?.snapshot); const locked = !held.has(params[0]);
       if (locked) { held.add(params[0]); client.lockKey = params[0]; }
       rows = [{ locked }];
     } else if (q === 'COMMIT') {
-      assert.ok(client?.snapshot); client.snapshot = null;
+      assert.ok(client?.snapshot); if (beforeCommit) await beforeCommit();
+      client.snapshot = null; client.receiptSnapshot = null;
       if (client.lockKey) held.delete(client.lockKey);
       if (afterCommit) await afterCommit();
     } else if (q === 'ROLLBACK') {
       if (client.snapshot) { subscriptions.clear(); for (const [id, saved] of client.snapshot) subscriptions.set(id, saved); }
+      if (client.receiptSnapshot) { receipts.clear(); for (const [id, saved] of client.receiptSnapshot) receipts.set(id, saved); }
       client.snapshot = null; if (client.lockKey) held.delete(client.lockKey);
+    } else if (q.startsWith("SELECT to_regclass('mulch_customer_subscription_portal_changes')")) {
+      rows = [{ changes: schemaInstalled ? 'mulch_customer_subscription_portal_changes' : null, installed: schemaInstalled }];
+    } else if (q === 'SELECT clock_timestamp() AS observed_at') {
+      rows = [{ observed_at: observedAt ?? new Date().toISOString() }];
+    } else if (q.startsWith('SELECT * FROM mulch_customer_subscription_portal_changes')) {
+      assert.match(q, /WHERE action_id=\$1$/); rows = receipts.has(params[0]) ? [receipts.get(params[0])] : [];
+    } else if (q.startsWith('INSERT INTO mulch_customer_subscription_portal_changes')) {
+      assert.ok(client?.snapshot && client.lockKey, 'Receipt must be atomic with the worker-locked mutation');
+      assert.match(q, /ON CONFLICT\(action_id\) DO NOTHING RETURNING \*/);
+      if (!ignoreReceipt && !receipts.has(params[0])) {
+        const [action_id, subscription_id, store_id, owner_id, account_id, customer_subject, type, input_hash, result, result_hash] = params;
+        const receipt = { action_id, subscription_id, store_id, owner_id, account_id, customer_subject, type, input_hash,
+          result: JSON.parse(result), result_hash, committed_at: new Date().toISOString() };
+        receipts.set(action_id, receipt); rows = [receipt];
+      }
     } else if (q.startsWith('SELECT * FROM mulch_merchant_whop_accounts')) {
       rows = accounts.filter(a => a.store_id === params[0] && a.owner_id === params[1]);
     } else if (q.startsWith('SELECT * FROM mulch_customer_subscriptions')) {
@@ -74,7 +94,10 @@ function fixture() {
     } else if (q.startsWith('SELECT c.*,a.counted_at AS captured_at')) {
       assert.match(q, /a.store_id=\$2::text AND a.payment_id=c.payment_id/);
       assert.match(q, /a.command_key='mulch-checkout-' \|\| c.checkout_id::text/);
-      rows = cycles.filter(c => c.subscription_id === params[0] && c.cycle_number <= params[2]).sort((a, b) => b.cycle_number - a.cycle_number);
+      if (q.includes('a.status AS capture_status')) {
+        assert.match(q, /a.order_reference='mulch-checkout:' \|\| c.checkout_id::text/);
+        rows = cycles.filter(c => c.subscription_id === params[0]).sort((a, b) => a.cycle_number - b.cycle_number).slice(0, 122);
+      } else rows = cycles.filter(c => c.subscription_id === params[0] && c.cycle_number <= params[2]).sort((a, b) => b.cycle_number - a.cycle_number);
     } else if (q.startsWith('SELECT id FROM mulch_customer_subscription_cycles')) {
       rows = cycles.filter(c => c.subscription_id === params[0] && c.submission_started_at && ['submitting', 'pending', 'unknown'].includes(c.state)).slice(0, 1);
     } else if (q.startsWith('UPDATE mulch_customer_subscriptions')) {
@@ -84,11 +107,13 @@ function fixture() {
       assert.doesNotMatch(q.split(' WHERE ')[0], /current_cycle|issue=|terms|snapshot|payment|amount|price|tax/);
       const s = subscriptions.get(params[0]);
       if (!ignoreUpdate && s) {
-        const cancel = q.includes('state=$2');
-        const scope = cancel ? params.slice(2) : params.slice(1);
+        const cancel = q.includes('state=$2'), resume = q.includes("SET state='active'");
+        const scope = cancel || resume ? params.slice(2) : params.slice(1);
         if (s.store_id === scope[0] && s.customer_subject === scope[1] && s.owner_id === scope[2] && s.account_id === scope[3]
-          && (cancel ? ['enrolled', 'active', 'paused'] : ['enrolled', 'active']).includes(s.state) && !s.canceled_at) {
-          s.state = cancel ? params[1] : 'paused'; s.next_renewal_at = null; s.updated_at = new Date().toISOString();
+          && (cancel ? ['enrolled', 'active', 'paused'] : resume ? ['paused'] : ['enrolled', 'active']).includes(s.state) && !s.canceled_at
+          && (!resume || (s.next_renewal_at == null && Date.parse(params[1]) > Date.parse(observedAt ?? new Date().toISOString())))) {
+          s.state = cancel ? params[1] : resume ? 'active' : 'paused';
+          s.next_renewal_at = resume ? params[1] : null; s.updated_at = new Date().toISOString();
           if (cancel) s.canceled_at ??= new Date().toISOString(); rows = [s];
         }
       }
@@ -104,10 +129,12 @@ function fixture() {
   } };
   const scope = { row: clone(row), storeId, customerId, accountId, subscriptionId };
   const adapter = createCustomerSubscriptionPortalAdapter({ pool, models, env: {} });
-  const action = () => { const actionId = randomUUID(); return { ...scope, actionId, idempotencyKey: actionId, cancelAtPeriodEnd: true }; };
-  return { adapter, pool, models, scope, row, account, subscription, subscriptions, cycles, log, held, action,
+  const action = (type = 'cancel') => { const actionId = randomUUID(); return { ...scope, actionId, idempotencyKey: actionId,
+    ...(type === 'cancel' ? { cancelAtPeriodEnd: true } : {}) }; };
+  return { adapter, pool, models, scope, row, account, subscription, subscriptions, cycles, log, held, receipts, action,
     setPaid(value) { paid = value; }, setAccounts(value) { accounts = value; }, ignoreUpdate(value = true) { ignoreUpdate = value; },
-    onCommit(hook) { afterCommit = hook; }, onModel(hook) { modelHook = hook; } };
+    onCommit(hook) { afterCommit = hook; }, beforeCommit(hook) { beforeCommit = hook; }, onModel(hook) { modelHook = hook; },
+    setNow(value) { observedAt = value; }, setSchema(value) { schemaInstalled = value; }, ignoreReceipt(value = true) { ignoreReceipt = value; } };
 }
 const writes = f => f.log.filter(entry => entry.sql?.startsWith('UPDATE'));
 const immutable = s => Object.fromEntries(Object.entries(s).filter(([key]) => !['state', 'next_renewal_at', 'canceled_at', 'updated_at'].includes(key)));
@@ -177,10 +204,10 @@ test('list/get normalize local UUID records without native secrets and keep unsu
   assert.equal(s.id, f.subscription.id); assert.equal(s.status, 'active'); assert.equal(s.verified, true);
   assert.equal(s.currentPeriodEnd, f.subscription.next_renewal_at); assert.equal(s.cancelAtPeriodEnd, false); assert.equal(s.paused, false);
   assert.deepEqual(s.capabilities, { cancelAtPeriodEnd: true, pause: true, resume: false, delivery: false });
-  assert.match(s.capabilityReasons.resume, /resume_not_implemented/); assert.match(s.capabilityReasons.delivery, /not_implemented.*billed_orders_immutable/);
+  assert.equal(s.capabilityReasons.resume, 'subscription_not_paused'); assert.match(s.capabilityReasons.delivery, /not_implemented.*billed_orders_immutable/);
   assert.doesNotMatch(JSON.stringify(s), /ISOLATED_IMMUTABLE_SNAPSHOT|payt_IsolatedCard|sint_IsolatedSetup|mber_IsolatedBuyer|prod_IsolatedPhysicalProduct/);
   assert.deepEqual(await f.adapter.getSubscription(f.scope), s); assert.deepEqual(await f.adapter.listDeliveries(f.scope), []);
-  assert.equal(typeof f.adapter.resume, 'undefined'); assert.equal(typeof f.adapter.updateFutureDelivery, 'undefined');
+  assert.equal(typeof f.adapter.resume, 'function'); assert.equal(typeof f.adapter.updateFutureDelivery, 'undefined');
 });
 test('all durable lifecycle states map to portal statuses without inventing a native membership', async () => {
   const mappings = { enrolled: 'scheduled', active: 'active', paused: 'active', canceling: 'unresolved', canceled: 'canceled', failed: 'past_due', review: 'unresolved' };
@@ -201,7 +228,7 @@ test('pause/cancel cleared scheduling dates recover only an exact already-paid p
   assert.equal(s.currentPeriodEnd, new Date(Date.parse(f.cycles[1].due_at) + 30 * 86400000).toISOString());
   f.cycles[1].state = 'pending'; assert.equal((await f.adapter.getSubscription(f.scope)).currentPeriodEnd, null);
 });
-test('cancel uses the worker advisory key, locks current authority and re-reads committed state', async () => {
+test('cancel uses the worker advisory key, locks current authority and re-reads its committed receipt', async () => {
   const f = fixture(); const before = immutable(f.subscription), cycles = clone(f.cycles), input = f.action();
   const result = await f.adapter.cancelAtPeriodEnd(input);
   assert.equal(result.actionId, input.actionId); assert.equal(result.verified, true); assert.equal(result.accountId, f.scope.accountId);
@@ -213,15 +240,17 @@ test('cancel uses the worker advisory key, locks current authority and re-reads 
   assert.ok(f.log.some(entry => entry.sql?.includes('mulch_customer_subscriptions') && entry.sql.endsWith('FOR UPDATE')));
   const commit = f.log.findIndex(entry => entry.sql === 'COMMIT');
   assert.ok(f.log.slice(commit + 1).some(entry => entry.sql?.startsWith('SELECT * FROM mulch_customer_subscriptions') && entry.client === 'pool'));
+  assert.ok(f.log.slice(commit + 1).some(entry => entry.sql?.startsWith('SELECT * FROM mulch_customer_subscription_portal_changes') && entry.client === 'pool'));
+  assert.deepEqual(f.receipts.get(input.actionId).result, result);
   assert.equal(f.held.size, 0); assert.equal(writes(f).length, 1);
 });
 test('pause updates only the local schedule and leaves paid/current-cycle and cancellation markers immutable', async () => {
   const f = fixture(); const before = immutable(f.subscription), cycles = clone(f.cycles);
-  const result = await f.adapter.pause(f.action()); assert.equal(result.subscription.paused, true); assert.equal(result.subscription.status, 'active');
+  const result = await f.adapter.pause(f.action('pause')); assert.equal(result.subscription.paused, true); assert.equal(result.subscription.status, 'active');
   assert.equal(result.subscription.cancelAtPeriodEnd, false); assert.equal(f.subscription.canceled_at, null);
   assert.deepEqual(immutable(f.subscription), before); assert.deepEqual(f.cycles, cycles);
   assert.doesNotMatch(writes(f)[0].sql, /canceled_at=/);
-  const count = writes(f).length; await f.adapter.pause(f.action()); assert.equal(writes(f).length, count);
+  const count = writes(f).length; await f.adapter.pause(f.action('pause')); assert.equal(writes(f).length, count);
 });
 test('every in-flight submitted cycle makes cancellation canceling without modifying paid or pending cycles', async () => {
   for (const state of ['submitting', 'pending', 'unknown']) {
@@ -238,7 +267,7 @@ test('a merely planned unsubmitted future cycle does not fabricate an in-flight 
 test('canceling never reverts via pause or another cancel, even after pending rows change', async () => {
   const f = fixture(); f.subscription.state = 'canceling'; f.subscription.canceled_at = new Date().toISOString(); f.subscription.next_renewal_at = null;
   const before = clone(f.subscription);
-  await assert.rejects(() => f.adapter.pause(f.action()), code('portal_action_unsupported'));
+  await assert.rejects(() => f.adapter.pause(f.action('pause')), code('portal_action_unsupported'));
   assert.deepEqual(f.subscriptions.get(f.scope.subscriptionId), before);
   await f.adapter.cancelAtPeriodEnd(f.action()); assert.equal(writes(f).length, 0);
   assert.deepEqual(f.subscriptions.get(f.scope.subscriptionId), before);
@@ -246,12 +275,12 @@ test('canceling never reverts via pause or another cancel, even after pending ro
 test('a cancellation marker prevents pause even if an inconsistent row still looks active', async () => {
   const f = fixture(); f.subscription.canceled_at = new Date().toISOString();
   const s = await f.adapter.getSubscription(f.scope); assert.equal(s.capabilities.pause, false); assert.equal(s.capabilityReasons.pause, 'cancellation_already_requested');
-  await assert.rejects(() => f.adapter.pause(f.action()), code('portal_action_unsupported')); assert.equal(writes(f).length, 0);
+  await assert.rejects(() => f.adapter.pause(f.action('pause')), code('portal_action_unsupported')); assert.equal(writes(f).length, 0);
 });
 test('terminal canceled/failed/review subscriptions are never updated, including timestamps', async () => {
-  for (const state of ['canceled', 'failed', 'review']) for (const method of ['cancelAtPeriodEnd', 'pause']) {
+  for (const state of ['canceled', 'failed', 'review']) for (const method of ['cancelAtPeriodEnd', 'pause', 'resume']) {
     const f = fixture(); f.subscription.state = state; const before = clone(f.subscription);
-    await assert.rejects(() => f.adapter[method](f.action()), code('portal_action_unsupported'));
+    await assert.rejects(() => f.adapter[method](f.action(method === 'cancelAtPeriodEnd' ? 'cancel' : method)), code('portal_action_unsupported'));
     assert.deepEqual(f.subscriptions.get(f.scope.subscriptionId), before); assert.equal(writes(f).length, 0); assert.equal(f.held.size, 0);
   }
 });
@@ -264,10 +293,10 @@ test('worker lock contention rejects before binding writes and never submits rep
 test('paid or permanent child authority lost inside the mutation transaction cannot change the schedule', async () => {
   for (const scenario of ['paid', 'child']) {
     const f = fixture(); f.onModel(({ lock }) => { if (lock) scenario === 'paid' ? f.setPaid(false) : f.account.state = 'blocked'; });
-    await assert.rejects(() => f.adapter.pause(f.action())); assert.equal(writes(f).length, 0); assert.equal(f.held.size, 0);
+    await assert.rejects(() => f.adapter.pause(f.action('pause'))); assert.equal(writes(f).length, 0); assert.equal(f.held.size, 0);
   }
 });
-test('explicit cancel flag and portal action identity are mandatory, without adapter-owned idempotency writes', async () => {
+test('explicit cancel flag and portal action identity are mandatory before receipt or schedule writes', async () => {
   const f = fixture();
   for (const change of [{ cancelAtPeriodEnd: false }, { cancelAtPeriodEnd: undefined }, { idempotencyKey: randomUUID() }]) {
     await assert.rejects(() => f.adapter.cancelAtPeriodEnd({ ...f.action(), ...change }), code('portal_action_unsupported'));
@@ -278,26 +307,31 @@ test('accepted terms can disable cancellation or pause without inventing capabil
   for (const [term, method, capability] of [['cancelFutureRenewals', 'cancelAtPeriodEnd', 'cancelAtPeriodEnd'], ['pauseFutureRenewals', 'pause', 'pause']]) {
     const f = fixture(); f.subscription.terms[term] = false; f.subscription.terms_hash = digest(f.subscription.terms);
     assert.equal((await f.adapter.getSubscription(f.scope)).capabilities[capability], false);
-    await assert.rejects(() => f.adapter[method](f.action()), code('portal_action_unsupported')); assert.equal(writes(f).length, 0);
+    await assert.rejects(() => f.adapter[method](f.action(method === 'pause' ? 'pause' : 'cancel')), code('portal_action_unsupported')); assert.equal(writes(f).length, 0);
   }
 });
-test('a zero-row write, missing committed row or lost post-commit paid authority cannot claim verified success', async () => {
+test('a zero-row write rolls back without a receipt; lost post-commit binding cannot claim verified success', async () => {
   for (const scenario of ['zero', 'missing', 'paid']) {
     const f = fixture();
     if (scenario === 'zero') f.ignoreUpdate();
     else f.onCommit(() => scenario === 'missing' ? f.subscriptions.clear() : f.setPaid(false));
-    await assert.rejects(() => f.adapter.pause(f.action())); assert.equal(f.held.size, 0);
-    assert.ok(f.log.some(entry => entry.sql === 'COMMIT'));
+    await assert.rejects(() => f.adapter.pause(f.action('pause'))); assert.equal(f.held.size, 0);
+    assert.equal(f.log.some(entry => entry.sql === 'COMMIT'), scenario !== 'zero');
+    assert.equal(f.receipts.size, scenario === 'zero' ? 0 : 1);
   }
 });
-test('reconcileAction is strictly unknown without an exact durable action marker, including lost commit response', async () => {
+test('lost commit response reconciles only the exact durable action receipt across adapter restart', async () => {
   const f = fixture(); f.onCommit(() => { throw Error('Isolated lost commit response'); });
-  const input = f.action(); await assert.rejects(() => f.adapter.pause(input));
+  const input = f.action('pause'); await assert.rejects(() => f.adapter.pause(input));
   assert.equal(f.subscriptions.get(f.scope.subscriptionId).state, 'paused');
   const before = f.log.length;
-  for (const type of ['pause', 'cancel', 'resume', 'delivery']) assert.equal(await f.adapter.reconcileAction({ ...input, type }), null);
+  const result = await f.adapter.reconcileAction({ ...input, type: 'pause' });
+  assert.equal(result.subscription.paused, true);
+  for (const type of ['cancel', 'resume', 'delivery']) assert.equal(await f.adapter.reconcileAction({ ...input, type }), null);
   const restarted = createCustomerSubscriptionPortalAdapter({ pool: f.pool, models: f.models });
-  assert.equal(await restarted.reconcileAction({ ...input, type: 'pause' }), null); assert.equal(f.log.length, before);
+  assert.deepEqual(await restarted.reconcileAction({ ...input, type: 'pause' }), result);
+  assert.ok(f.log.slice(before).every(entry => !entry.sql || entry.sql.startsWith('SELECT')));
+  assert.equal(writes(f).length, 1);
 });
 test('bounded listing refuses more than the portal maximum rather than silently truncating authority', async () => {
   const f = fixture();
@@ -380,17 +414,331 @@ test('actual portal requires customer possession and CSRF before invoking the du
   assert.equal(result.data.result.subscription.cancelAtPeriodEnd, true);
   f.restart(); assert.equal((await f.request(route, { body, session })).data.state, 'succeeded'); assert.equal(writes(f).length, 1);
 }));
-test('portal keeps a lost-commit action unknown across restart instead of inferring it from paused status', async () => withPortal(async f => {
+test('portal resolves a lost-commit action across restart using its exact committed local receipt', async () => withPortal(async f => {
   const session = await f.login(); f.onCommit(() => { throw Error('Isolated ambiguous commit'); });
   const route = f.pub(`subscriptions/${f.scope.subscriptionId}/pause`), body = { requestId: randomUUID(), confirmed: true };
   const result = await f.request(route, { body, session }); assert.equal(result.status, 202); assert.equal(result.data.state, 'unknown');
   assert.equal(f.subscriptions.get(f.scope.subscriptionId).state, 'paused');
   f.restart(); const action = await f.request(f.pub(`actions/${result.data.id}`), { session });
-  assert.equal(action.status, 200); assert.equal(action.data.state, 'unknown');
-  assert.equal((await f.request(route, { body, session })).data.state, 'unknown'); assert.equal(writes(f).length, 1);
+  assert.equal(action.status, 200); assert.equal(action.data.state, 'succeeded');
+  assert.equal(action.data.result.subscription.paused, true);
+  assert.equal((await f.request(route, { body, session })).data.state, 'succeeded'); assert.equal(writes(f).length, 1);
 }));
 test('source contains no schema writes, provider calls or alternate authorization/gate implementation', async () => {
   const source = await readFile(new URL('../src/customer-subscription-portal-adapter.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /\b(?:fetch|createPayment|createCustomerSubscriptions|customerSubscriptionsSchemaReady|setInterval|CREATE TABLE|ALTER TABLE|GRANT|INSERT INTO|DELETE FROM)\s*\(/);
+  assert.doesNotMatch(source, /\b(?:fetch|createPayment|createCustomerSubscriptions|customerSubscriptionsSchemaReady|setInterval|CREATE TABLE|ALTER TABLE|GRANT|DELETE FROM)\s*\(/);
+  assert.equal((source.match(/INSERT INTO /g) || []).length, 1);
+  assert.match(source, /INSERT INTO mulch_customer_subscription_portal_changes/);
   assert.doesNotMatch(source, /WHOP_API_KEY|PAYLOAD_ENCRYPTION_KEY|LIVE_PAYMENT_ACTIVATION_APPROVED/);
+});
+
+// Resume/receipt fixtures exercise only local SQL contracts, never native or
+// real-PostgreSQL acceptance. The parent owns the separate real-PG integration.
+const DAY = 86400000;
+function paused(f) { f.subscription.state = 'paused'; f.subscription.next_renewal_at = null; return f; }
+function anchored(f, elapsedDays = 95) {
+  const anchor = Date.parse('2026-01-01T12:34:56.789Z');
+  f.cycles[0].captured_at = new Date(anchor).toISOString();
+  f.cycles[0].due_at = new Date(anchor - 2 * DAY).toISOString();
+  f.setNow(new Date(anchor + elapsedDays * DAY).toISOString());
+  return anchor;
+}
+
+test('resume restores only the local schedule at the next future original paid cadence boundary', async () => {
+  const f = paused(fixture()), anchor = anchored(f), input = f.action('resume');
+  const before = immutable(f.subscription), cycles = clone(f.cycles);
+  const available = await f.adapter.getSubscription(f.scope);
+  assert.equal(available.capabilities.resume, true); assert.equal(available.capabilityReasons.resume, undefined);
+  const result = await f.adapter.resume(input);
+  assert.equal(result.subscription.status, 'active'); assert.equal(result.subscription.paused, false);
+  assert.equal(result.subscription.cancelAtPeriodEnd, false); assert.equal(result.subscription.capabilities.resume, false);
+  assert.equal(f.subscription.next_renewal_at, new Date(anchor + 120 * DAY).toISOString());
+  assert.notEqual(f.subscription.next_renewal_at, new Date(anchor + 125 * DAY).toISOString(), 'Never anchor a first charge to now');
+  assert.equal(f.subscription.current_cycle, 0); assert.deepEqual(immutable(f.subscription), before); assert.deepEqual(f.cycles, cycles);
+  assert.deepEqual(f.receipts.get(input.actionId).result, result); assert.equal(writes(f).length, 1);
+  assert.match(writes(f)[0].sql, /state='paused'.*\$2::timestamptz>clock_timestamp\(\)/);
+  assert.equal(f.log.filter(e => e.sql?.startsWith('INSERT')).length, 1);
+  assert.ok(f.log.filter(e => e.sql?.startsWith('INSERT')).every(e => e.sql.includes('mulch_customer_subscription_portal_changes')));
+});
+
+test('resume accepts an exactly reconciled zero-rounded fee without changing the paid cycle', async () => {
+  const f = paused(fixture()), anchor = anchored(f);
+  f.cycles[0].expected_fee_minor = '0'; f.cycles[0].captured_fee_minor = '0';
+  const before = clone(f.cycles);
+  assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, true);
+  const result = await f.adapter.resume(f.action('resume'));
+  assert.equal(result.subscription.status, 'active');
+  assert.equal(f.subscription.next_renewal_at, new Date(anchor + 120 * DAY).toISOString());
+  assert.deepEqual(f.cycles, before); assert.equal(f.receipts.size, 1);
+});
+
+test('resume skips elapsed boundaries without catch-up, including exactly-on-boundary clocks and all accepted cadences', async () => {
+  for (const [cadence, days] of Object.entries({ weekly: 7, monthly: 30, quarterly: 90 })) {
+    for (const delta of [-1, 0, 1]) {
+      const f = paused(fixture()), anchor = anchored(f, 0);
+      f.subscription.terms.cadence = cadence; f.subscription.terms.billingPeriodDays = days;
+      f.subscription.terms_hash = digest(f.subscription.terms);
+      f.setNow(new Date(anchor + 4 * days * DAY + delta).toISOString());
+      await f.adapter.resume(f.action('resume'));
+      const boundary = delta < 0 ? 4 : 5;
+      assert.equal(f.subscription.next_renewal_at, new Date(anchor + boundary * days * DAY).toISOString());
+      assert.equal(f.cycles.length, 1); assert.equal(f.subscription.current_cycle, 0);
+    }
+  }
+});
+
+test('resume after a paid renewal uses immutable original due_at, not a late capture or a new now-based date', async () => {
+  for (const dueDays of [30, 90]) {
+    const f = paused(fixture()), anchor = anchored(f);
+    f.subscription.current_cycle = 1;
+    f.cycles.push({ ...clone(f.cycles[0]), id: randomUUID(), cycle_number: 1, checkout_id: randomUUID(), attempt_id: randomUUID(),
+      payment_id: 'pay_IsolatedRenewal', due_at: new Date(anchor + dueDays * DAY).toISOString(),
+      captured_at: new Date(anchor + (dueDays + 2) * DAY).toISOString() });
+    const before = clone(f.cycles); await f.adapter.resume(f.action('resume'));
+    assert.equal(f.subscription.next_renewal_at, new Date(anchor + 120 * DAY).toISOString());
+    assert.equal(f.subscription.current_cycle, 1); assert.deepEqual(f.cycles, before);
+  }
+});
+
+test('resume never starts enrolled/active schedules, reverses cancellation or repairs terminal/issue states', async () => {
+  for (const change of [{ state: 'enrolled' }, { state: 'active' }, { state: 'canceling' }, { state: 'canceled' },
+    { state: 'failed' }, { state: 'review' }, { canceled_at: new Date().toISOString() }, { issue: 'outcome_unknown' },
+    { current_cycle: 120 }, { next_renewal_at: future() }]) {
+    const f = paused(fixture()); Object.assign(f.subscription, change);
+    const before = clone(f.subscription);
+    assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, false);
+    await assert.rejects(() => f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
+    assert.deepEqual(f.subscriptions.get(f.scope.subscriptionId), before); assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+  }
+});
+
+test('resume requires original accepted pause/no-catchup/no-retry cadence terms and installed receipt schema', async () => {
+  for (const change of [{ pauseFutureRenewals: false }, { noCatchupCharges: false }, { failedPaymentRetries: true },
+    { cadence: 'weekly' }, { billingPeriodDays: 0 }, { maximumCycles: 121 }]) {
+    const f = paused(fixture()); Object.assign(f.subscription.terms, change); f.subscription.terms_hash = digest(f.subscription.terms);
+    // Invalid days also invalidate period reporting; neither path claims safety.
+    if (change.billingPeriodDays === 0) await assert.rejects(() => f.adapter.getSubscription(f.scope), code('portal_unavailable'));
+    else assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, false);
+    await assert.rejects(() => f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
+    assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+  }
+  const f = paused(fixture()); f.setSchema(false);
+  const s = await f.adapter.getSubscription(f.scope);
+  assert.equal(s.capabilities.resume, false); assert.equal(s.capabilityReasons.resume, 'controlled_schedule_receipts_unavailable');
+  await assert.rejects(() => f.adapter.resume(f.action('resume')), code('portal_action_unsupported')); assert.equal(writes(f).length, 0);
+});
+
+test('resume rejects any pending/unknown/submitting/failed/review/planned cycle even when submission markers are absent', async () => {
+  for (const state of ['pending', 'unknown', 'submitting', 'failed', 'review', 'planned']) {
+    for (const submission_started_at of [null, new Date().toISOString()]) {
+      const f = paused(fixture());
+      f.cycles.push({ ...clone(f.cycles[0]), id: randomUUID(), cycle_number: 1, checkout_id: randomUUID(), state, submission_started_at });
+      const before = clone(f.cycles);
+      const s = await f.adapter.getSubscription(f.scope); assert.equal(s.capabilities.resume, false);
+      assert.equal(s.capabilityReasons.resume, 'unpaid_cycle_requires_reconciliation');
+      await assert.rejects(() => f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
+      assert.deepEqual(f.cycles, before); assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+    }
+  }
+});
+
+test('resume requires exact immutable paid capture/store-checkout-ledger proof, never a previous paid fallback', async () => {
+  for (const change of [{ captured_at: null }, { capture_status: 'pending' }, { captured_gross_minor: '10801' },
+    { captured_tax_minor: '801' }, { expected_fee_minor: '0' }, { captured_fee_minor: '301' },
+    { payment_id: null }, { attempt_id: null }, { checkout_id: null }, { checkout_id: randomUUID() }]) {
+    const f = paused(fixture()); Object.assign(f.cycles[0], change);
+    await assert.rejects(() => f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
+    assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+  }
+  for (const scenario of ['missing', 'missing-current', 'missing-initial', 'off-cadence', 'future-paid-due']) {
+    const f = paused(fixture()), anchor = anchored(f);
+    if (scenario === 'missing') f.cycles.length = 0;
+    else {
+      f.subscription.current_cycle = 1;
+      if (scenario !== 'missing-current') f.cycles.push({ ...clone(f.cycles[0]), id: randomUUID(), checkout_id: randomUUID(), cycle_number: 1,
+        due_at: new Date(anchor + (scenario === 'off-cadence' ? 31 : scenario === 'future-paid-due' ? 120 : 30) * DAY).toISOString() });
+      if (scenario === 'missing-initial') f.cycles.shift();
+    }
+    assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, false);
+    await assert.rejects(() => f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
+    assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+  }
+});
+
+test('replayed pause/resume/cancel UUIDs return their own historical results without repeating later mutations', async () => {
+  const f = fixture(), pauseInput = f.action('pause');
+  const pauseResult = await f.adapter.pause(pauseInput);
+  const resumeInput = f.action('resume'), resumeResult = await f.adapter.resume(resumeInput);
+  assert.equal(f.subscription.state, 'active');
+  const beforeReplay = writes(f).length;
+  assert.deepEqual(await f.adapter.pause(pauseInput), pauseResult); assert.equal(f.subscription.state, 'active');
+  assert.deepEqual(await f.adapter.reconcileAction({ ...pauseInput, type: 'pause' }), pauseResult);
+  assert.equal(writes(f).length, beforeReplay);
+  const cancelInput = f.action(), cancelResult = await f.adapter.cancelAtPeriodEnd(cancelInput);
+  assert.equal(f.subscription.state, 'canceled');
+  const writesAfterCancel = writes(f).length;
+  for (const [type, input, expected, method] of [['pause', pauseInput, pauseResult, 'pause'], ['resume', resumeInput, resumeResult, 'resume'],
+    ['cancel', cancelInput, cancelResult, 'cancelAtPeriodEnd']]) {
+    assert.deepEqual(await f.adapter[method](input), expected);
+    assert.deepEqual(await f.adapter.reconcileAction({ ...input, type }), expected);
+  }
+  assert.equal(f.subscription.state, 'canceled'); assert.equal(writes(f).length, writesAfterCancel); assert.equal(f.receipts.size, 3);
+});
+
+test('action UUID and input hash bind exact type/subscription/store/child/owner/subject and cannot be reused', async () => {
+  const f = fixture(), input = f.action('pause'); await f.adapter.pause(input);
+  await assert.rejects(() => f.adapter.resume(input), code('portal_idempotency_conflict'));
+  await assert.rejects(() => f.adapter.cancelAtPeriodEnd({ ...input, cancelAtPeriodEnd: true }), code('portal_idempotency_conflict'));
+  for (const type of ['cancel', 'resume', 'delivery']) assert.equal(await f.adapter.reconcileAction({ ...input, type }), null);
+  assert.equal(await f.adapter.reconcileAction({ ...f.action('pause'), type: 'pause' }), null);
+  assert.equal(await f.adapter.reconcileAction({ ...input, type: 'pause', subscriptionId: randomUUID() }), null);
+  assert.equal(await f.adapter.reconcileAction({ ...input, type: 'pause', customerId: 'user_Other' }), null);
+  await assert.rejects(() => f.adapter.reconcileAction({ ...input, type: 'pause', accountId: 'biz_OtherChild' }));
+  const receipt = f.receipts.get(input.actionId);
+  for (const [field, value] of [['subscription_id', randomUUID()], ['store_id', randomUUID()], ['owner_id', randomUUID()],
+    ['account_id', 'biz_Other'], ['customer_subject', 'user_Other'], ['input_hash', '0'.repeat(64)]]) {
+    const old = receipt[field]; receipt[field] = value;
+    assert.equal(await f.adapter.reconcileAction({ ...input, type: 'pause' }), null);
+    await assert.rejects(() => f.adapter.pause(input), code('portal_idempotency_conflict'));
+    receipt[field] = old;
+  }
+  assert.equal(writes(f).length, 1); assert.equal(f.receipts.size, 1);
+});
+
+test('unsupported command inputs cannot be ignored or substituted under an already-receipted action ID', async () => {
+  const f = fixture(), input = f.action('pause'); await f.adapter.pause(input);
+  for (const extra of [{ nextRenewalAt: future() }, { deliveryAt: future() }, { address: { line1: 'Replacement' } },
+    { currentCycle: 7 }, { deliveryId: randomUUID() }, { cancelAtPeriodEnd: true }, { type: 'resume' }]) {
+    await assert.rejects(() => f.adapter.pause({ ...input, ...extra }), code('portal_action_unsupported'));
+  }
+  assert.equal(writes(f).length, 1); assert.equal(f.receipts.size, 1);
+});
+
+test('read-only reconciliation never infers a receipt from current paused/canceled/active state', async () => {
+  for (const [state, type] of [['paused', 'pause'], ['canceled', 'cancel'], ['active', 'resume']]) {
+    const f = fixture(); f.subscription.state = state;
+    const before = clone(f.subscription);
+    assert.equal(await f.adapter.reconcileAction({ ...f.action(type), type }), null);
+    assert.deepEqual(f.subscription, before); assert.equal(f.receipts.size, 0);
+    assert.ok(f.log.every(e => !e.sql || e.sql.startsWith('SELECT')));
+  }
+});
+
+test('receipt snapshots are returned by value and damaged result proof is never reported as success', async () => {
+  const f = fixture(), input = f.action('pause'), original = await f.adapter.pause(input);
+  const copy = clone(original); original.subscription.status = 'canceled';
+  assert.deepEqual(await f.adapter.reconcileAction({ ...input, type: 'pause' }), copy);
+  f.receipts.get(input.actionId).result_hash = '0'.repeat(64);
+  await assert.rejects(() => f.adapter.reconcileAction({ ...input, type: 'pause' }), code('portal_unavailable'));
+  await assert.rejects(() => f.adapter.pause(input), code('portal_unavailable')); assert.equal(writes(f).length, 1);
+});
+
+test('failed receipt insertion or failed pre-commit rolls back the schedule and leaves reconciliation unknown', async () => {
+  for (const scenario of ['receipt-conflict', 'before-commit']) {
+    const f = fixture(), input = f.action('pause'), before = clone(f.subscription);
+    if (scenario === 'receipt-conflict') f.ignoreReceipt();
+    else f.beforeCommit(() => { throw Error('Isolated known pre-commit failure'); });
+    await assert.rejects(() => f.adapter.pause(input));
+    assert.deepEqual(f.subscriptions.get(f.scope.subscriptionId), before); assert.equal(f.receipts.size, 0); assert.equal(f.held.size, 0);
+    assert.equal(await f.adapter.reconcileAction({ ...input, type: 'pause' }), null);
+  }
+});
+
+test('lost commit for each action reconciles its committed receipt and a same-ID replay never repeats mutation', async () => {
+  for (const [type, method] of [['cancel', 'cancelAtPeriodEnd'], ['pause', 'pause'], ['resume', 'resume']]) {
+    const f = type === 'resume' ? paused(fixture()) : fixture(), input = f.action(type);
+    f.onCommit(() => { throw Error('Isolated transaction outcome unknown'); });
+    await assert.rejects(() => f.adapter[method](input));
+    const restarted = createCustomerSubscriptionPortalAdapter({ pool: f.pool, models: f.models });
+    const result = await restarted.reconcileAction({ ...input, type });
+    assert.equal(result.actionId, input.actionId); assert.equal(result.verified, true);
+    f.onCommit(null); assert.deepEqual(await restarted[method](input), result);
+    assert.equal(writes(f).length, 1); assert.equal(f.receipts.size, 1); assert.equal(f.held.size, 0);
+  }
+});
+
+test('receipt replay and reconciliation retain independent paid Premium/store/child checks', async () => {
+  for (const scenario of ['paid', 'premium', 'child']) {
+    const f = fixture(), input = f.action('pause'); await f.adapter.pause(input);
+    if (scenario === 'paid') f.setPaid(false);
+    if (scenario === 'premium') f.row.plan = 'standard';
+    if (scenario === 'child') f.account.state = 'blocked';
+    await assert.rejects(() => f.adapter.reconcileAction({ ...input, type: 'pause' }));
+    await assert.rejects(() => f.adapter.pause(input));
+    assert.equal(writes(f).length, 1); assert.equal(f.receipts.size, 1);
+  }
+});
+
+test('resume contends with the same renewal advisory key and rechecks paid/child authority in transaction', async () => {
+  const f = paused(fixture()), key = `mulch-customer-subscription:${f.scope.subscriptionId}`; f.held.add(key);
+  await assert.rejects(() => f.adapter.resume(f.action('resume')), code('customer_subscription_busy'));
+  assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+  for (const scenario of ['paid', 'child']) {
+    const g = paused(fixture());
+    g.onModel(({ lock }) => { if (lock) scenario === 'paid' ? g.setPaid(false) : g.account.state = 'blocked'; });
+    await assert.rejects(() => g.adapter.resume(g.action('resume')));
+    assert.equal(writes(g).length, 0); assert.equal(g.receipts.size, 0); assert.equal(g.held.size, 0);
+  }
+});
+
+test('migration 018 is additive/idempotent and guards permanent exact receipt identity/results', async () => {
+  const migration = await readFile(new URL('../migrations/018_customer_subscription_portal_changes.sql', import.meta.url), 'utf8');
+  assert.match(migration, /^BEGIN;/); assert.match(migration, /COMMIT;\s*$/);
+  assert.match(migration, /CREATE TABLE IF NOT EXISTS mulch_customer_subscription_portal_changes/);
+  assert.match(migration, /action_id uuid PRIMARY KEY/); assert.match(migration, /input_hash text NOT NULL/);
+  assert.match(migration, /result jsonb NOT NULL/); assert.match(migration, /BEFORE UPDATE OR DELETE/);
+  assert.match(migration, /IF NOT EXISTS \(SELECT 1 FROM pg_trigger/);
+  assert.match(migration, /VALUES\(18\) ON CONFLICT\(version\) DO NOTHING/);
+  assert.equal((migration.match(/CREATE TABLE /g) || []).length, 1);
+  assert.doesNotMatch(migration, /\b(?:ALTER TABLE|DROP|GRANT|REVOKE|TRUNCATE)\b/);
+  assert.doesNotMatch(migration, /UPDATE mulch_(?:fee|customer_subscription_cycles|customer_subscriptions|shopper)|DELETE FROM/);
+});
+
+test('actual authenticated portal exposes safe resume but no future delivery editing or native acceptance', async () => withPortal(async f => {
+  const session = await f.login();
+  const pauseRoute = f.pub(`subscriptions/${f.scope.subscriptionId}/pause`);
+  assert.equal((await f.request(pauseRoute, { body: { requestId: randomUUID(), confirmed: true }, session })).data.state, 'succeeded');
+  const listed = await f.request(f.pub('subscriptions'), { session });
+  assert.equal(listed.data.nativeVerified, false); assert.equal(listed.data.subscriptions[0].capabilities.resume, true);
+  assert.equal(listed.data.subscriptions[0].capabilities.delivery, false);
+  const result = await f.request(f.pub(`subscriptions/${f.scope.subscriptionId}/resume`), { body: { requestId: randomUUID(), confirmed: true }, session });
+  assert.equal(result.status, 200); assert.equal(result.data.state, 'succeeded'); assert.equal(result.data.result.subscription.paused, false);
+  assert.equal(f.subscription.state, 'active'); assert.equal(f.subscription.current_cycle, 0); assert.equal(f.cycles.length, 1);
+}));
+
+test('resume rejects future or pre-due paid capture evidence and duplicate paid cadence boundaries', async () => {
+  for (const scenario of ['future-capture', 'pre-due-capture', 'duplicate-boundary']) {
+    const f = paused(fixture()), anchor = anchored(f), due = anchor + 30 * DAY;
+    f.subscription.current_cycle = 1;
+    f.cycles.push({ ...clone(f.cycles[0]), id: randomUUID(), cycle_number: 1, checkout_id: randomUUID(),
+      due_at: new Date(due).toISOString(), captured_at: new Date(scenario === 'future-capture' ? anchor + 96 * DAY
+        : scenario === 'pre-due-capture' ? due - 1 : due + 1).toISOString() });
+    if (scenario === 'duplicate-boundary') {
+      f.subscription.current_cycle = 2;
+      f.cycles.push({ ...clone(f.cycles[1]), id: randomUUID(), cycle_number: 2, checkout_id: randomUUID() });
+    }
+    assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, false);
+    await assert.rejects(() => f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
+    assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+  }
+});
+
+test('resume zero-row guarded update cannot receipt success or change paid cycles', async () => {
+  const f = paused(fixture()), before = clone(f.subscription), cycles = clone(f.cycles), input = f.action('resume'); f.ignoreUpdate();
+  await assert.rejects(() => f.adapter.resume(input), code('portal_unavailable'));
+  assert.deepEqual(f.subscriptions.get(f.scope.subscriptionId), before); assert.deepEqual(f.cycles, cycles);
+  assert.equal(f.receipts.size, 0); assert.ok(f.log.some(e => e.sql === 'ROLLBACK'));
+  assert.equal(await f.adapter.reconcileAction({ ...input, type: 'resume' }), null);
+});
+
+test('same action UUID cannot mutate another valid owned subscription under a different renewal lock', async () => {
+  const f = fixture(), input = f.action('pause'); await f.adapter.pause(input);
+  const second = clone(f.subscription); second.id = randomUUID(); second.initial_checkout_id = randomUUID();
+  second.terms.initialCheckoutId = second.initial_checkout_id; second.terms_hash = digest(second.terms);
+  second.state = 'active'; second.next_renewal_at = future(); f.subscriptions.set(second.id, second);
+  const before = clone(second), secondInput = { ...input, subscriptionId: second.id };
+  await assert.rejects(() => f.adapter.pause(secondInput), code('portal_idempotency_conflict'));
+  assert.equal(await f.adapter.reconcileAction({ ...secondInput, type: 'pause' }), null);
+  assert.deepEqual(f.subscriptions.get(second.id), before); assert.equal(writes(f).length, 1); assert.equal(f.receipts.size, 1);
+  assert.ok(f.log.some(e => e.sql?.includes('pg_try_advisory_xact_lock') && e.params[0] === `mulch-customer-subscription:${second.id}`));
 });

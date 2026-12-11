@@ -10,6 +10,11 @@ const PARENT = 'biz_9mMz04b8KEJcd7', API = 'https://api.whop.com', VERSION = '20
 const COOKIE = '__Host-mulch-customer-auth', SCOPE = 'openid member:payment_methods:use';
 const PATH = /^\/api\/customer-auth\/checkouts\/([0-9a-f-]{36})\/offers\/([0-9a-f-]{36})\/(prepare|start|session|setup)$/i;
 const SETUP = /^\/api\/customer-auth\/setups\/([0-9a-f-]{36})$/i;
+// Only an explicit token-endpoint grant is setup-scope evidence. Requested scopes,
+// an authorize redirect, userinfo, or an unverified browser/JWT claim are not.
+const grantedScopes = value => value === undefined ? [] : typeof value === 'string' && value.length <= 8000
+  && (value === '' || /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/.test(value))
+  ? [...new Set(value.split(' ').filter(Boolean))] : null;
 export const isCustomerWhopAuthPublicPath = p => typeof p === 'string' && (PATH.test(p) || SETUP.test(p)
   || p === '/api/customer-auth/callback' || p === '/api/customer-auth/logout');
 const tables = ['mulch_customer_auth_flows', 'mulch_customer_auth_sessions', 'mulch_customer_setup_intents'];
@@ -45,14 +50,17 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     && Object.entries(settings).filter(([k]) => k === 'PAYLOAD_ENCRYPTION_KEY' || /SESSION|ENGAGEMENT/.test(k))
       .every(([, v]) => typeof v !== 'string' || v.toLowerCase() !== key.toLowerCase());
   const readKey = settings.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY;
+  const readerConfigured = typeof readKey === 'string' && /^[\x21-\x7e]{1,8000}$/.test(readKey)
+    && !['WHOP_API_KEY', 'MULCH_MERCHANT_WHOP_API_KEY', 'MULCH_BILLING_API_KEY'].some(k => readKey === settings[k]);
   const configured = settings.MULCH_CUSTOMER_AUTH_ENABLED === 'yes' && settings.MULCH_CUSTOMER_OAUTH_APP_ID === APP
     && settings.APP_ORIGIN === ORIGIN && isolated && !!pool?.query && !!pool?.connect && !!models?.storeRow
     && /^[a-fA-F0-9]{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY || '') && !/^0{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY)
     && typeof shopperCheckout?.authorize === 'function' && typeof authority?.context === 'function'
     && typeof authority?.withStore === 'function' && typeof fetcher === 'function'
     && (subscriptionTerms === undefined || typeof subscriptionTerms === 'function')
-    && (!readKey || (typeof readKey === 'string' && !['WHOP_API_KEY', 'MULCH_MERCHANT_WHOP_API_KEY', 'MULCH_BILLING_API_KEY'].some(k => readKey === settings[k])));
+    && (!readKey || readerConfigured);
   const vault = configured ? new Vault(key) : null;
+  const portalIdentities = new WeakMap();
   async function ready() {
     if (!configured) return false;
     try {
@@ -123,11 +131,11 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
       premium(s.plan);
     });
   }
-  async function native(path, credential, body, idempotencyKey) {
+  async function native(path, credential, body, idempotencyKey, version = VERSION) {
     try {
       const response = await fetcher(`${API}${path}`, { method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(15000),
         headers: { Accept: 'application/json', ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
-          ...(body ? { 'Content-Type': 'application/json' } : {}), ...(path.startsWith('/api/v1/') ? { 'Api-Version-Date': VERSION } : {}),
+          ...(body ? { 'Content-Type': 'application/json' } : {}), ...(path.startsWith('/api/v1/') ? { 'Api-Version-Date': version } : {}),
           ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
       if (!response.ok) unavailable();
       const text = await response.text(); if (text.length > 30000) unavailable();
@@ -136,19 +144,50 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
   }
   async function verifySession(req, expected) {
     const row = await byCookie(req, 'session'); if (!row || !prefix(row.subject, 'user')) denied();
-    if (expected && (row.store_id !== expected.storeId || row.account_id !== expected.accountId)) denied();
+    if (expected && (row.store_id !== expected.storeId || (expected.accountId !== undefined && row.account_id !== expected.accountId))) denied();
     await fresh(row); const data = privateData(row, 'session');
     if (!token(data.csrf) || !equal(sha(data.csrf), row.csrf_hash) || typeof data.accessToken !== 'string') denied();
     const info = await native('/oauth/userinfo', data.accessToken);
     if (info.sub !== row.subject || time(row.expires_at) <= Date.now()) denied();
     return { row, data };
   }
+  function checkCapability(req, row) {
+    const cap = req.headers['x-mulch-checkout-token'];
+    if (cap !== undefined && (!token(cap) || !equal(sha(cap), row.capability_hash))) denied();
+  }
   async function authenticate(req, expected) {
     await requireReady(); if (!expected?.storeId || !expected.accountId) denied();
     const { row } = await verifySession(req, expected);
     if (req.method !== 'GET') { origin(req); csrf(req, row); }
-    const cap = req.headers['x-mulch-checkout-token']; if (cap !== undefined && (!token(cap) || !equal(sha(cap), row.capability_hash))) denied();
+    checkCapability(req, row);
     return { provider: 'whop', subject: row.subject, accountId: row.account_id, expiresAt: new Date(row.expires_at).toISOString() };
+  }
+  async function portalProof(req, expected) {
+    await requireReady(); object(expected, ['storeId'], ['storeId']); uuid(expected.storeId);
+    const session = await verifySession(req, expected); checkCapability(req, session.row); return session;
+  }
+  // Server-only identity bridge. No portal session is issued here; the portal must
+  // separately require its current explicit consent before creating that session.
+  async function verify(req, expected) {
+    const { row } = await portalProof(req, expected);
+    const identity = Object.freeze({ verified: true, storeId: row.store_id, customerId: row.subject,
+      expiresAt: new Date(row.expires_at).toISOString() });
+    portalIdentities.set(identity, { req, sessionId: row.id, cookieHash: row.cookie_hash, accountId: row.account_id });
+    return identity;
+  }
+  async function verifyCsrf(req, identity) {
+    try {
+      const proof = identity && typeof identity === 'object' ? portalIdentities.get(identity) : null;
+      if (!proof || proof.req !== req || !equal(cookie(req), proof.cookieHash)) return false;
+      const { row } = await portalProof(req, { storeId: identity.storeId });
+      if (row.id !== proof.sessionId || row.account_id !== proof.accountId || row.subject !== identity.customerId
+        || new Date(row.expires_at).toISOString() !== identity.expiresAt) return false;
+      origin(req); csrf(req, row); return true;
+    } catch { return false; }
+  }
+  async function portalSession(req, expected) {
+    const { row, data } = await portalProof(req, expected);
+    return { authenticated: true, csrfToken: data.csrf, expiresAt: new Date(row.expires_at).toISOString() };
   }
   async function checkoutScope(req, id, offerId) {
     uuid(id); uuid(offerId); const cap = req.headers['x-mulch-checkout-token']; if (!token(cap)) denied();
@@ -234,10 +273,17 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     const scope = await checkoutScope(req, row.checkout_id, row.offer_id), session = await sessionFor(req, scope);
     if (row.subject !== session.row.subject || row.account_id !== session.row.account_id || row.store_id !== session.row.store_id || row.owner_id !== session.row.owner_id) denied();
     if (!row.native_id || terminal(row.state)) return dto(row);
+    // The reader is intentionally independent of buyer OAuth and every app key.
+    // Verify the exact root on every read before touching a child setup or budget.
+    try {
+      if (!readerConfigured) return dto(row);
+      const parent = await native('/api/v1/accounts/me', readKey, undefined, undefined, '2026-12-01');
+      if (parent.id !== PARENT) return dto(row);
+    } catch { return dto(row); }
     const claimed = (await pool.query(`UPDATE mulch_customer_setup_intents SET read_count=read_count+1,updated_at=clock_timestamp()
       WHERE id=$1 AND read_count<12 AND native_id IS NOT NULL AND state NOT IN ('succeeded','canceled','review','rejected') RETURNING *`, [id])).rows[0];
     if (!claimed) return dto(row);
-    try { return await accept(claimed, await native(`/api/v1/setup_intents/${row.native_id}`, readKey || session.data.accessToken)); }
+    try { return await accept(claimed, await native(`/api/v1/setup_intents/${row.native_id}`, readKey)); }
     catch { return dto(claimed); } // READ ONLY; a missing read permission cannot imply success.
   }
   async function callback(req, res, url) {
@@ -254,15 +300,16 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     const tokenAt = Date.now();
     const result = await native('/oauth/token', null, { grant_type: 'authorization_code', code: url.searchParams.get('code'),
       redirect_uri: `${ORIGIN}/api/customer-auth/callback`, client_id: APP, code_verifier: data.verifier });
+    const scopes = grantedScopes(result.scope);
     if (result.token_type?.toLowerCase() !== 'bearer' || typeof result.access_token !== 'string' || !/^[\x21-\x7e]{1,8000}$/.test(result.access_token)
-      || !Number.isFinite(result.expires_in) || result.expires_in <= 0 || (result.scope !== undefined && typeof result.scope !== 'string')) denied();
+      || !Number.isFinite(result.expires_in) || result.expires_in <= 0 || scopes === null) denied();
     const info = await native('/oauth/userinfo', result.access_token); if (!prefix(info.sub, 'user')) denied();
     await fresh(consumed); const id = randomUUID(), value = secret(), sessionCsrf = secret();
     const expires = new Date(tokenAt + Math.min(3600, result.expires_in) * 1000).toISOString(); if (time(expires) <= Date.now()) denied();
     await insert(pool, tables[1], { id, flow_id: consumed.id, store_id: consumed.store_id, owner_id: consumed.owner_id, checkout_id: consumed.checkout_id,
       offer_id: consumed.offer_id, account_id: consumed.account_id, shop_id: consumed.shop_id, shop_domain: consumed.shop_domain, app_id: APP,
       subject: info.sub, cookie_hash: sha(value), csrf_hash: sha(sessionCsrf), capability_hash: consumed.capability_hash, expires_at: expires,
-      private_ciphertext: vault.seal({ csrf: sessionCsrf, accessToken: result.access_token, scopes: (result.scope || '').split(' ').filter(Boolean),
+      private_ciphertext: vault.seal({ csrf: sessionCsrf, accessToken: result.access_token, scopes,
         ...(typeof result.refresh_token === 'string' && result.refresh_token.length <= 8000 ? { refreshToken: result.refresh_token } : {}) }, `mulch-customer-session:${id}`) });
     setCookie(res, value, Math.max(1, Math.floor((time(expires) - Date.now()) / 1000)));
     res.writeHead(303, { Location: cleanPage(consumed), 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' }); res.end();
@@ -324,6 +371,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
         message: e instanceof AppError && e.code === 'customer_setup_scope_required' ? e.message : 'Customer authentication request could not be completed. No provider success is implied.' }); return true;
     }
   }
-  return Object.freeze({ configured, ready, handle, authenticate, matchesPublic: isCustomerWhopAuthPublicPath, sourceImplemented: true, nativeVerified: false });
+  return Object.freeze({ configured, ready, handle, authenticate, verify, verifyCsrf, portalSession,
+    matchesPublic: isCustomerWhopAuthPublicPath, sourceImplemented: true, nativeVerified: false });
 }
 export default createCustomerWhopAuth;

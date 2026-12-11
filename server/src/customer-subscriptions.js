@@ -522,6 +522,13 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     return lock(id, async () => {
       const row = await load(id); await customer(req, row);
       if (['canceled', 'failed', 'review'].includes(row.state)) return projection(row);
+      if (row.state === 'canceling' || row.canceled_at) {
+        if (action === 'pause') fail('customer_subscription_cancellation_pending', 'Cancellation is already requested; pausing cannot reverse it.', 409);
+        return projection(row);
+      }
+      if (action === 'cancel' ? row.terms.cancelFutureRenewals !== true : row.terms.pauseFutureRenewals !== true) {
+        fail('customer_subscription_action_unsupported', 'The accepted subscription terms do not permit this action.', 409);
+      }
       const pending = (await pool.query("SELECT id FROM mulch_customer_subscription_cycles WHERE subscription_id=$1 AND submission_started_at IS NOT NULL AND state IN ('submitting','pending','unknown') LIMIT 1", [id])).rows.length > 0;
       const state = action === 'pause' ? 'paused' : pending ? 'canceling' : 'canceled';
       await pool.query('UPDATE mulch_customer_subscriptions SET state=$2,next_renewal_at=NULL,canceled_at=CASE WHEN $3 THEN COALESCE(canceled_at,clock_timestamp()) ELSE canceled_at END,updated_at=clock_timestamp() WHERE id=$1', [id, state, action === 'cancel']);

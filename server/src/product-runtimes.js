@@ -48,7 +48,7 @@ export function createProductRuntimes(options) {
   const customerWhopAuth = supplied.customerWhopAuth ?? createCustomerWhopAuth({...shared,shopperCheckout:original,authority});
   const subscriptions = supplied.subscriptions ?? createCustomerSubscriptions({...shared,customers:supplied.customers ?? customerWhopAuth,subscriptionProvider:supplied.subscriptionProvider});
   const portalAdapter = supplied.portalAdapter ?? createCustomerSubscriptionPortalAdapter({pool,models,env});
-  const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:supplied.customerAuth});
+  const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:supplied.customerAuth ?? customerWhopAuth});
   engagement = supplied.engagement ?? createCustomerEngagement(shared);
   const upsells = supplied.upsells ?? createCustomerUpsells({...shared,retentionProvider:supplied.retentionProvider});
   const storefront = supplied.storefront ?? {async publishedStore(storeId) {

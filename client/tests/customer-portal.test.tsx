@@ -77,3 +77,29 @@ test('portal capability state is never persisted or logged by new page/client', 
     assert.doesNotMatch(source, /localStorage\.|sessionStorage\.|console\.(?:log|warn|error|info)|sendBeacon\(/);
   }
 });
+
+
+test('genuine customer discovery uses a read-only same-origin request without exchanging an owner link', async () => {
+  const f = fixture({ authenticated: true, csrfToken: 'c'.repeat(43), expiresAt: session.expiresAt, accessToken: 'PRIVATE_PROVIDER_TOKEN', customerId: 'user_Private' });
+  const value = await f.client.signInSession();
+  assert.deepEqual(value, { authenticated: true, csrfToken: 'c'.repeat(43), expiresAt: session.expiresAt });
+  assert.equal(f.calls.length, 1); assert.equal(f.calls[0].path, `/api/customer-portal/stores/${storeId}/sign-in-session`);
+  assert.equal(f.calls[0].options.method, 'GET'); assert.equal(f.calls[0].options.body, undefined);
+  assert.equal(f.calls[0].options.credentials, 'same-origin'); assert.equal(f.calls[0].options.cache, 'no-store');
+});
+
+test('verified customer sign-in requires explicit portal consent and the customer-auth CSRF header, not merchant CSRF', async () => {
+  const f = fixture(session); await f.client.signIn('c'.repeat(43));
+  assert.equal((f.calls[0].options.headers as Record<string, string>)['X-Mulch-Customer-CSRF'], 'c'.repeat(43));
+  assert.equal((f.calls[0].options.headers as Record<string, string>)['X-CSRF-Token'], undefined);
+  assert.deepEqual(JSON.parse(String(f.calls[0].options.body)), { accepted: true, policyVersion: customerPortalPolicy });
+});
+
+test('malformed or expired discovery never provides a customer sign-in capability', async () => {
+  for (const data of [{ authenticated: true, csrfToken: 'short', expiresAt: session.expiresAt },
+    { authenticated: true, csrfToken: 'c'.repeat(43), expiresAt: '2000-01-01T00:00:00.000Z' },
+    { authenticated: true, csrfToken: 'c'.repeat(43), expiresAt: 'invalid' }, {}]) {
+    await assert.rejects(fixture(data).client.signInSession(), CustomerPortalError);
+  }
+  assert.deepEqual(await fixture({ authenticated: false, accessToken: 'NOT_AUTHORITY' }).client.signInSession(), { authenticated: false });
+});

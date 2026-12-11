@@ -17,6 +17,7 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
   const [access, setAccess] = React.useState(() => typeof window === 'undefined' ? '' : readCustomerPortalAccessFragment(window.location));
   const [accepted, setAccepted] = React.useState(false);
   const [loaded, setLoaded] = React.useState<{ storeId: string; client: typeof client; session: PortalSession; subscriptions: PortalSubscription[]; nativeVerified: boolean } | null>(null);
+  const [customerSignIn, setCustomerSignIn] = React.useState<{ storeId: string; client: typeof client; csrfToken: string; expiresAt: string } | null>(null);
   const [selected, setSelected] = React.useState('');
   const [deliveries, setDeliveries] = React.useState<PortalDelivery[]>([]);
   const [pending, setPending] = React.useState<PendingPortalAction | null>(null);
@@ -30,6 +31,8 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
   const subscription = display?.subscriptions.find(value => value.id === selected);
   const bound = () => ({ ...identity.current });
   const current = (scope: ReturnType<typeof bound>) => scope.storeId === identity.current.storeId && scope.client === identity.current.client && scope.generation === identity.current.generation;
+  const signInCsrf = customerSignInCsrf || (customerSignIn?.storeId === storeId && customerSignIn.client === client
+    && Date.parse(customerSignIn.expiresAt) > Date.now() ? customerSignIn.csrfToken : '');
 
   React.useEffect(() => {
     // Remove the secret BEFORE sending any network requests. StrictMode does not
@@ -41,14 +44,19 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
     }
     if (typeof window !== 'undefined' && window.location.hash) window.history.replaceState(null, '', window.location.pathname);
     setLoaded(null); setSelected(''); setDeliveries([]); setPending(null); setAction(null); setConfirmed(false); setError(''); setMessage(''); setBusy(false);
+    setCustomerSignIn(null);
+    const scope = bound();
+    if (!customerSignInCsrf) void client.signInSession().then(value => {
+      if (current(scope) && value.authenticated) setCustomerSignIn({ storeId, client, csrfToken: value.csrfToken, expiresAt: value.expiresAt });
+    }).catch(() => { /* Owner-issued links remain usable without a current Whop session. */ });
     return () => { identity.current.generation++; };
-  }, [storeId, client]);
+  }, [storeId, client, customerSignInCsrf]);
 
   async function enter(signIn = false) {
-    if (!accepted || busy || (!signIn && !access)) return;
+    if (!accepted || busy || (signIn ? !signInCsrf : !access)) return;
     const scope = bound(); setBusy(true); setError('');
     try {
-      const session = signIn ? await client.signIn(customerSignInCsrf || '') : await client.exchange(access);
+      const session = signIn ? await client.signIn(signInCsrf) : await client.exchange(access);
       if (!current(scope)) return;
       setAccess('');
       // Keep an established session if the list read fails, allowing safe refresh.
@@ -91,7 +99,7 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
         setPending(null); setConfirmed(false);
         if (result.result?.subscription) setLoaded({ ...display, subscriptions: display.subscriptions.map(value => value.id === result.result?.subscription?.id ? result.result.subscription : value) });
         if (result.result?.delivery) setDeliveries(values => values.map(value => value.id === result.result?.delivery?.id ? result.result.delivery : value));
-        setMessage(result.state === 'succeeded' ? 'The provider-backed action was confirmed.' : 'The action was rejected before provider submission.');
+        setMessage(result.state === 'succeeded' ? 'The subscription action was confirmed.' : 'The action was rejected before provider submission.');
       }
     } catch (err) {
       if (current(scope)) {
@@ -134,15 +142,15 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
     <p>Manage future renewals and eligible deliveries. No self-service refunds are available; contact your merchant about refund requests.</p>
     {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
     {!display ? <Panel title="Secure customer access">
-      <p>Open a short-lived, single-use access link issued by the store owner. An email address or membership ID alone cannot authorize access.</p>
-      <p>Access is valid for up to one hour and held only in this browser page. Refreshing or closing the page discards access; request a new link to return.</p>
+      <p>Use your current verified Whop customer sign-in or a short-lived, single-use access link issued by the store owner. An email address or membership ID alone cannot authorize access.</p>
+      <p>Portal access is valid for up to one hour and held only in this page. After refreshing, confirm access again using your current customer sign-in or a new owner-issued link.</p>
       <label className="check-field"><input type="checkbox" checked={accepted} onChange={event => setAccepted(event.target.checked)} />I authorize this portal to show and manage my store-bound subscriptions under policy {customerPortalPolicy}.</label>
       <div className="row wrap"><button type="button" className="button primary" disabled={!access || !accepted || busy} onClick={() => { void enter(); }}>Open my subscriptions</button>
-        {customerSignInCsrf && <button type="button" className="button" disabled={!accepted || busy} onClick={() => { void enter(true); }}>Use verified customer sign-in</button>}</div>
-      {!access && !customerSignInCsrf && <Notice>No valid access link is present. Request a new customer access link from your merchant.</Notice>}
+        {signInCsrf && <button type="button" className="button" disabled={!accepted || busy} onClick={() => { void enter(true); }}>Use verified customer sign-in</button>}</div>
+      {!access && !signInCsrf && <Notice>No current customer sign-in or valid access link is available. Request a customer access link from your merchant.</Notice>}
     </Panel> : <>
       <Panel title="Your subscriptions" action={<div className="row"><button type="button" className="button small" disabled={busy} onClick={() => { void reload(); }}>Refresh</button><button type="button" className="button small" disabled={busy} onClick={() => { void leave(); }}>End access</button></div>}>
-        <p className="fine-print">Access expires {display.session.expiresAt}. {display.nativeVerified ? 'Native runtime verification is recorded.' : 'Executable portal source is implemented. This deployment has not recorded native runtime verification.'}</p>
+        <p className="fine-print">Access expires {display.session.expiresAt}. Subscription details are checked against this store’s saved records.</p>
         {display.subscriptions.length === 0 && <p>No store-bound subscriptions were returned for this customer.</p>}
         {display.subscriptions.map(value => <div className="data-row" key={value.id}><span><strong>{value.title}</strong><br />{value.status} · {value.paused ? 'Billing paused' : value.cancelAtPeriodEnd ? 'Cancels at period end' : 'Recurring billing'}</span><button type="button" className="button small" disabled={busy || !!pending} onClick={() => { void choose(value); }}>Manage</button></div>)}
       </Panel>

@@ -411,3 +411,22 @@ test('read-only and payment permissions use distinct credentials with exact pinn
  for(const call of calls){assert.equal(call.init.method,'GET');if(call.url.includes('actions=payment%3Acharge'))assert.equal(call.init.headers.Authorization,`Bearer ${env.WHOP_API_KEY}`);else assert.equal(call.init.headers.Authorization,`Bearer ${readerEnv.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY}`);}
  assert.equal(calls.filter(c=>c.url.endsWith('/accounts/me')).length,1);
 });
+
+
+test('public pause cannot undo an in-flight cancellation or invent new renewal authority', async () => {
+  const f = fixture(); f.provider.fixture.pending = true;
+  await http(f, async request => {
+    const { id } = await enroll(f, request);
+    await request(`/api/customer-subscriptions/${id}/start`, { method: 'POST', body: { confirmationToken: 'ctok_SyntheticBuyer' } });
+    const cancel = await request(`/api/customer-subscriptions/${id}/cancel`, { method: 'POST', body: { confirmed: true } });
+    assert.equal(cancel.data.state, 'canceling'); const canceledAt = f.subscriptions.get(id).canceled_at;
+    const pause = await request(`/api/customer-subscriptions/${id}/pause`, { method: 'POST', body: { confirmed: true } });
+    assert.equal(pause.status, 409); assert.equal(pause.data.error, 'customer_subscription_cancellation_pending');
+    assert.equal(f.subscriptions.get(id).state, 'canceling'); assert.equal(f.subscriptions.get(id).canceled_at, canceledAt);
+    assert.equal(f.subscriptions.get(id).next_renewal_at, null);
+    const replay = await request(`/api/customer-subscriptions/${id}/cancel`, { method: 'POST', body: { confirmed: true } });
+    assert.equal(replay.data.state, 'canceling'); assert.equal(f.provider.fixture.paymentCalls.length, 1);
+    const payment = [...f.provider.fixture.payments.values()][0]; payment.status = 'paid'; payment.paid_at = new Date().toISOString();
+    assert.equal((await f.controller.processSubscription(id)).state, 'canceled'); assert.equal(f.orders.length, 1);
+  });
+});

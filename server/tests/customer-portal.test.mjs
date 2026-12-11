@@ -281,3 +281,42 @@ test('provider unsupported pause has a precise static reason and untrusted provi
   f.subscription.capabilityReasons.pause = 'SECRET native bearer token';
   assert.doesNotMatch(JSON.stringify((await f.request(f.pub('subscriptions'), { session })).data), /SECRET|bearer/); assert.equal(f.calls.length, 0);
 }));
+
+
+test('genuine sign-in discovery is read-only and anonymous cookies never create portal sessions', async () => withPortal(async f => {
+  assert.equal(isCustomerPortalPublicPath(f.pub('sign-in-session')), true);
+  const result = await f.request(f.pub('sign-in-session'));
+  assert.equal(result.status, 200); assert.deepEqual(result.data, { authenticated: false });
+  assert.equal(f.db.sessions.size, 0); assert.equal(f.db.links.size, 0); assert.equal(f.calls.length, 0);
+  assert.equal((await f.request(f.pub('sign-in-session'), { method: 'POST', body: {} })).status, 404);
+}));
+
+test('verified buyer discovery returns only short-lived CSRF and never provider identity or tokens', async () => {
+  const csrfToken = 'c'.repeat(43);
+  await withPortal({ customerAuth: {
+    async portalSession(_req, expected) { assert.equal(expected.storeId, STORE); return { authenticated: true, csrfToken, expiresAt: future(), customerId: CUSTOMER, accountId: binding.accountId, accessToken: 'PRIVATE_NATIVE_TOKEN' }; },
+  } }, async f => {
+    const result = await f.request(f.pub('sign-in-session'));
+    assert.equal(result.status, 200); assert.equal(result.data.authenticated, true); assert.equal(result.data.csrfToken, csrfToken);
+    assert.deepEqual(Object.keys(result.data).sort(), ['authenticated', 'csrfToken', 'expiresAt']);
+    assert.doesNotMatch(JSON.stringify(result.data), /PRIVATE_NATIVE_TOKEN|customerId|accountId/);
+    assert.equal(f.db.sessions.size, 0); assert.equal(result.headers.get('cache-control'), 'private, no-store');
+  });
+});
+
+test('a discovered genuine buyer still must explicitly consent and submit the bound customer CSRF before portal access', async () => {
+  const csrfToken = 'd'.repeat(43);
+  await withPortal({ customerAuth: {
+    async verify(_req, expected) { assert.equal(expected.storeId, STORE); return { verified: true, storeId: STORE, customerId: CUSTOMER, expiresAt: future() }; },
+    async verifyCsrf(req) { return req.headers['x-mulch-customer-csrf'] === csrfToken; },
+  } }, async f => {
+    const body = { accepted: true, policyVersion: CUSTOMER_PORTAL_POLICY };
+    assert.equal((await f.request(f.pub('sign-in'), { method: 'POST', body })).status, 403);
+    assert.equal((await f.request(f.pub('sign-in'), { method: 'POST', body: { ...body, accepted: false }, headers: { 'X-Mulch-Customer-CSRF': csrfToken } })).status, 400);
+    assert.equal(f.db.sessions.size, 0);
+    const result = await f.request(f.pub('sign-in'), { method: 'POST', body, headers: { 'X-Mulch-Customer-CSRF': csrfToken } });
+    assert.equal(result.status, 201); assert.equal(f.db.sessions.size, 1);
+    const listing = await f.request(f.pub('subscriptions'), { session: result.data });
+    assert.equal(listing.status, 200); assert.equal(listing.data.subscriptions[0].id, SUB);
+  });
+});

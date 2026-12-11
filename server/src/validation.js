@@ -1,7 +1,7 @@
 import { object, text, bool, integer, oneOf, country, safeUrl, safeHtml, fail, uuid } from './security.js';
 import { minor } from '@mulch/merchant-fees/src/policy.js';
 
-export const PREMIUM_KINDS = Object.freeze(['subscription-rule', 'portal', 'recovery', 'cancel-flow']);
+export const PREMIUM_KINDS = Object.freeze(['subscription-rule', 'portal', 'cancel-flow']);
 export const KINDS = Object.freeze(['checkout-design', 'thank-you', 'offer', 'discount', 'buy-link', 'survey', 'experiment', 'general', 'shipping', 'integration', ...PREMIUM_KINDS]);
 export const FIXED_BLOCKS = Object.freeze(['contact', 'delivery', 'shipping', 'payment']);
 export const BLOCK_TYPES = Object.freeze([...FIXED_BLOCKS, 'express', 'testimonial', 'rating', 'trust', 'guarantee', 'text', 'image', 'timer', 'faq', 'value-props', 'payment-icons', 'announcement', 'custom-html', 'subscription-choice', 'order-bump']);
@@ -43,7 +43,10 @@ export function requiresPremium(item) {
 export function premium(plan) {
   if (plan !== 'premium') fail('premium_required', 'An active paid Premium plan is required for customer subscription features.', 403);
 }
-export function kind(value) { return oneOf(value, KINDS, 'Resource kind'); }
+export function kind(value) {
+  if (value === 'recovery') fail('not_found', 'Payment recovery is not offered.', 404);
+  return oneOf(value, KINDS, 'Resource kind');
+}
 
 export function validateConfig(resourceKind, input, plan) {
   kind(resourceKind);
@@ -148,11 +151,6 @@ export function validateConfig(resourceKind, input, plan) {
     case 'portal':
       fields(input, ['allowPause', 'allowDeliveryChange', 'allowPaymentUpdate', 'allowCancel']);
       result = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, bool(value, key)])); break;
-    case 'recovery':
-      fields(input, ['retryDays', 'emailReminders']);
-      result = { retryDays: list(input.retryDays, 'Retry days', 8).map(day => integer(day, 'Retry day', 1, 60)), emailReminders: bool(input.emailReminders, 'Email reminders') };
-      if (new Set(result.retryDays).size !== result.retryDays.length || result.retryDays.some((day, index, days) => index && day <= days[index - 1])) fail('invalid_input', 'Retry days must be unique and increasing.');
-      break;
     case 'cancel-flow':
       fields(input, ['question', 'retentionDiscountPercent', 'allowPause']);
       result = { question: text(input.question, 'Question', 300), retentionDiscountPercent: percent(input.retentionDiscountPercent), allowPause: bool(input.allowPause, 'Allow pause') }; break;

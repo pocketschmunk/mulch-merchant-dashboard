@@ -255,7 +255,7 @@ export class Models {
       plan: row.plan, planStatus: 'active', plans: PLANS, features: {
       oneTimeCheckoutConfiguration: true, analytics: true, shippingConfiguration: true,
       customerSubscriptions: row.plan === 'premium', customerPortal: row.plan === 'premium',
-      paymentRecovery: row.plan === 'premium', recurringAnalytics: row.plan === 'premium',
+      recurringAnalytics: row.plan === 'premium',
       liveOperationsVerified: false, aiMcpVerified: false
     } };
   }

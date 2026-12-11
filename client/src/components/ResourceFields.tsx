@@ -62,18 +62,6 @@ export function ResourceFields({ kind, config, onChange, designs }: {
       </div>)}
       <button type="button" className="button small" disabled={(config.zones as Zone[]).length >= 100} onClick={() => set('zones', [...config.zones as Zone[], { country: '', rateMinor: '0', freeOverMinor: '0' }])}>Add country zone</button>
     </div>}
-    {kind === 'recovery' && <div className="span-all array-editor">
-      <h3>Retry schedule</h3>
-      <p className="muted">At most 8 unique increasing days (1–60) after a failed renewal. These preferences do not run retries or send messages.</p>
-      {(config.retryDays as number[]).map((day, index) => <div className="row" key={index}>
-        <Field label={`Retry ${index + 1} (day)`}>
-          <input type="number" min={1} max={60} step={1} value={day} onChange={event => set('retryDays', (config.retryDays as number[]).map((value, at) => at === index ? Number(event.target.value) : value))} />
-        </Field>
-        <button type="button" className="button small danger" onClick={() => set('retryDays', (config.retryDays as number[]).filter((_, at) => at !== index))}>Remove</button>
-      </div>)}
-      <button type="button" className="button small" disabled={(config.retryDays as number[]).length >= 8 || Number((config.retryDays as number[]).at(-1) ?? 0) >= 60}
-        onClick={() => set('retryDays', [...config.retryDays as number[], Number((config.retryDays as number[]).at(-1) ?? 0) + 1])}>Add retry day</button>
-    </div>}
     {kind === 'experiment' && <div className="span-all">
       <Notice>Only owned Mulch checkout-design IDs are supported. Saved tests remain drafts; no experiment runtime or traffic allocation is activated.</Notice>
     </div>}

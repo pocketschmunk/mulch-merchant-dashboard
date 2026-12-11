@@ -19,7 +19,7 @@ export interface Store {
   readiness: { shopify: 'unconnected' | 'configured' | 'verified'; payments: 'unconnected' | 'pending' | 'verified'; storeReview: 'pending' | 'approved'; consent: boolean };
   lifetimeGrossMinor: string; earnedBasisPoints: 280 | 150 | 50;
 }
-export type ResourceKind = 'checkout-design' | 'thank-you' | 'offer' | 'discount' | 'buy-link' | 'survey' | 'experiment' | 'general' | 'shipping' | 'integration' | 'subscription-rule' | 'portal' | 'recovery' | 'cancel-flow';
+export type ResourceKind = 'checkout-design' | 'thank-you' | 'offer' | 'discount' | 'buy-link' | 'survey' | 'experiment' | 'general' | 'shipping' | 'integration' | 'subscription-rule' | 'portal' | 'cancel-flow';
 export interface Resource { id: string; kind: ResourceKind; title: string; status: 'draft' | 'configured' | 'active' | 'paused'; version: number; config: Record<string, unknown>; createdAt: string; updatedAt: string }
 export interface Analytics {
   revenueMinor: string; orders: number; averageOrderMinor: string; sessions: number; carts: number; checkouts: number; paid: number;

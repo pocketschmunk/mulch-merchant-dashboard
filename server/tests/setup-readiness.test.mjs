@@ -11,7 +11,7 @@ const saved = Object.freeze({ environment: 'production', configured: true, ready
   requiredActions: [], readyForPayments: false });
 const indexed = checks => Object.fromEntries(checks.map(check => [check.id, check]));
 const liveCapabilities = ['checkoutActivation', 'livePayments', 'storeReview', 'pixelDelivery', 'customerCheckout',
-  'customerPortalRuntime', 'renewalRuntime', 'recoveryRuntime', 'experimentRuntime', 'refunds', 'customDomainSsl', 'aiMcp'];
+  'customerPortalRuntime', 'renewalRuntime', 'experimentRuntime', 'refunds', 'customDomainSsl', 'aiMcp'];
 function assertBlockedGates(checks) {
   const byId = indexed(checks);
   for (const id of ['payments', 'review', 'runtime', 'ai-mcp']) assert.equal(byId[id].status, 'blocked', id);

@@ -1,5 +1,7 @@
 # Mulch source handoff — Shopify v8 and Render merchant v1
 
+This is the historical initial-archive handoff, not the status of the current deployed release. See READINESS.md for current implementation status. Customer failed-renewal payment recovery and dunning are not offered on either plan and are excluded from future development; merchant Mulch billing repair and shopper incident reconciliation are separate.
+
 The Shopify Liquid landing and the portable Render merchant source now mirror the verified reference's section/navigation organization with original Mulch fintech branding. The headline remains “Your money, when you need it.” No deployment, GitHub push, live payment activation, DNS change, real email delivery, merchant connection or Manus hosting was performed.
 
 ## Which ZIP goes where
@@ -12,7 +14,7 @@ Extract `mulch-merchant-dashboard-render-v1.zip` into a **new repository** for a
 
 The source implements Mulch-owned email/password signup, email verification, password reset, durable sessions and server-only paid entitlement checks. An authenticated but unpaid account sees only the purchase/payment-verification gate, not dashboard data, stores or configuration. There is no free workspace, public demo, development bypass or success-URL access grant.
 
-Standard is **$150/month per store**. Premium is **$250/month per store**, with the same common configuration features plus recurring-subscription, portal/cancellation, recovery and subscription-reporting configuration. One verified paid membership binds once to one store. The server determines the plan from provider evidence; browser fields cannot choose permissions. Plan upgrades/downgrades refresh authoritative store metadata and discard stale Premium bootstrap state. After downgrade, ordinary checkout designs stay listable while recurring designs and their mutations remain protected.
+Standard is **$150/month per store**. Premium is **$250/month per store**, with the same common configuration features plus recurring-subscription, portal/cancellation and subscription-reporting configuration. One verified paid membership binds once to one store. The server determines the plan from provider evidence; browser fields cannot choose permissions. Plan upgrades/downgrades refresh authoritative store metadata and discard stale Premium bootstrap state. After downgrade, ordinary checkout designs stay listable while recurring designs and their mutations remain protected.
 
 Both plans share the approved tax-inclusive per-sale schedule: **2.8% below $50,000; 1.5% from $50,000; 0.5% from $250,000** in lifetime captured Mulch customer gross per store, before processor deductions. The whole crossing payment receives the lower rate and earned rates never rise. Whop processing fees are separate. There is no Shop Pay or native Shopify checkout fallback.
 
@@ -26,7 +28,7 @@ Paid verification needs a read-only key for **Mulch's seller account**, that acc
 
 Finished source includes all navigation destinations, responsive light/dark shell, purchase gate, account screens, owned-store binding, safe/versioned resource forms and checkout block builder/sample preview. Standard/Premium permissions are enforced on the server. Orders display actual captured gross, refunds, paid timestamp and **verified fee ledger / Shopify sync unverified** labels, not invented Shopify fulfillment. Empty analytics and subscriber states are not fake customer traffic.
 
-**Not ready as a complete live checkout replacement:** Shopify ownership/data ingestion and order/refund synchronization; actual merchant connected-account verification; customer checkout routing and domain/wallet proof; operational upsells/refunds and pixels/CAPI; automatic customer renewals, paid-renewal Shopify orders, delivery management, customer portal and recovery/dunning. These remain blocked or unverified where adapters are absent. The included fee service covers its documented one-time confirmation-token path, not a complete recurring/refund engine. See READINESS.md before advertising target features as operational.
+**Not ready as a complete live checkout replacement in this initial archive:** Shopify ownership/data ingestion and order/refund synchronization; actual merchant connected-account verification; customer checkout routing and domain/wallet proof; operational upsells/refunds and pixels/CAPI; automatic customer renewals, paid-renewal Shopify orders, delivery management and the customer portal. These were blocked or unverified where adapters were absent in the initial archive. The included fee service covers its documented one-time confirmation-token path, not a complete recurring/refund engine. See READINESS.md for current status before advertising target features as operational.
 
 ## Saved validation evidence
 

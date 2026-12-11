@@ -290,7 +290,6 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         case 'orders': return send(res, 200, { items: await models.orders(row) });
         case 'abandoned': return send(res, 200, { items: [] });
         case 'subscribers': premium(row.plan); return send(res, 200, { items: [] });
-        case 'recovery': premium(row.plan); return send(res, 200, { items: [], metrics: {} });
         case 'fees': return send(res, 200, await models.fees.summary(storeId));
         case 'setup-check': {
           // Status is a saved DB-only read, not Connect, native proof or refresh.

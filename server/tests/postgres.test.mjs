@@ -95,7 +95,8 @@ test('PostgreSQL merchant API: isolated database only', { skip: !connectionStrin
     }, options(owner)));
     await t.test('Premium reads/writes and nested subscription blocks are enforced server-side', async () => {
       await withServer(async request => {
-        for (const suffix of ['resources/portal', 'resources/subscription-rule', 'resources/recovery', 'resources/cancel-flow', 'subscribers', 'recovery']) assert.equal((await request(`/api/stores/${standardStore.id}/${suffix}`)).status, 403);
+        for (const suffix of ['resources/portal', 'resources/subscription-rule', 'resources/cancel-flow', 'subscribers']) assert.equal((await request(`/api/stores/${standardStore.id}/${suffix}`)).status, 403);
+        for (const suffix of ['resources/recovery', 'recovery']) assert.equal((await request(`/api/stores/${standardStore.id}/${suffix}`)).status, 404);
         assert.equal((await request(`/api/stores/${standardStore.id}/resources/portal`, { method: 'POST', body: { title: 'Portal', config: portal } })).status, 403);
         const subscription = design([{ id: 'subscription', type: 'subscription-choice', title: 'Choose', body: 'Recurring', visible: true }]);
         assert.equal((await request(`/api/stores/${standardStore.id}/resources/checkout-design`, { method: 'POST', body: { title: 'Recurring', config: subscription } })).status, 403);

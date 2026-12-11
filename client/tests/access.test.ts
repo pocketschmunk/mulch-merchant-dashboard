@@ -52,6 +52,15 @@ test('route set excludes public demos, arbitrary bypasses and URL success grants
   assert.equal(new Set(routes.map(route => route.path)).size, routes.length);
   for (const route of routes) assert.equal(resolveRoute(`/dashboard${route.path ? '/' + route.path : ''}`)?.path, route.path);
 });
+test('customer payment recovery is not a route while remaining Premium subscriptions are preserved', () => {
+  for (const path of ['/dashboard/subscriptions/recovery', '/dashboard/subscriptions/recovery/', '/dashboard/subscriptions/recovery?plan=premium']) assert.equal(resolveRoute(path), null);
+  assert.deepEqual(routes.filter(route => route.premium).map(route => route.path), ['subscriptions/setup', 'subscriptions/portal', 'subscriptions/subscribers']);
+  for (const path of ['subscriptions/setup', 'subscriptions/portal', 'subscriptions/subscribers']) {
+    const route = resolveRoute(`/dashboard/${path}`);
+    assert.equal(route?.path, path); assert.equal(route?.premium, true);
+  }
+  for (const path of ['analytics/overview', 'analytics/orders', 'analytics/abandoned', 'settings/billing', 'settings/payments']) assert.equal(resolveRoute(`/dashboard/${path}`)?.path, path);
+});
 test('safe provider URLs refuse credentials and executable schemes', () => {
   for (const value of ['javascript:alert(1)', 'http://provider.test', '//provider.test', 'https://user:pass@provider.test']) assert.equal(safeExternalUrl(value), null);
   assert.equal(safeExternalUrl('https://provider.test/connect'), 'https://provider.test/connect');

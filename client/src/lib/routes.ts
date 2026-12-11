@@ -6,7 +6,6 @@ export const routes: Route[] = [
   { path: 'analytics/abandoned', title: 'Abandoned checkouts', group: 'Analytics', description: 'Where customers leave before payment.' },
   { path: 'subscriptions/setup', title: 'Setup', group: 'Subscriptions', description: 'Customer subscription rules, separate from your Mulch membership.', premium: true },
   { path: 'subscriptions/portal', title: 'Portal', group: 'Subscriptions', description: 'Customer self-service and cancellation preferences.', premium: true },
-  { path: 'subscriptions/recovery', title: 'Payment recovery', group: 'Subscriptions', description: 'Failed-renewal evidence and recovery preferences.', premium: true },
   { path: 'subscriptions/subscribers', title: 'Subscribers', group: 'Subscriptions', description: 'Customer recurring subscriptions and renewal status.', premium: true },
   { path: 'checkout/design', title: 'Design', group: 'Checkout', description: 'A checkout that feels like your store. Save drafts; activate separately.' },
   { path: 'checkout/thank-you', title: 'Thank-you page', group: 'Checkout', description: 'Clear next steps after a confirmed payment.' },

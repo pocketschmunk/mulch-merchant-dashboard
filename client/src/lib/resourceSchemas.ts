@@ -49,16 +49,12 @@ export const schemas: Record<Exclude<ResourceKind, 'checkout-design'>, FormSchem
     label: 'Customer portal', defaults: { allowPause: true, allowDeliveryChange: true, allowPaymentUpdate: true, allowCancel: true },
     fields: [field('allowPause', 'Allow pausing', 'boolean'), field('allowDeliveryChange', 'Allow delivery changes', 'boolean'), field('allowPaymentUpdate', 'Allow payment-method updates', 'boolean'), field('allowCancel', 'Allow cancellation', 'boolean')],
   },
-  recovery: {
-    label: 'Payment recovery', defaults: { retryDays: [1, 3, 7], emailReminders: false },
-    fields: [field('emailReminders', 'Configure email reminders (does not send email)', 'boolean')],
-  },
   'cancel-flow': {
     label: 'Cancellation flow', defaults: { question: '', retentionDiscountPercent: 0, allowPause: true },
     fields: [field('question', 'Cancellation question', 'text', { maxLength: 300 }), field('retentionDiscountPercent', 'Retention discount percent', 'number', { min: 0, max: 100 }), field('allowPause', 'Offer pause option', 'boolean')],
   },
 };
-export const premiumKinds: ResourceKind[] = ['subscription-rule', 'portal', 'recovery', 'cancel-flow'];
+export const premiumKinds: ResourceKind[] = ['subscription-rule', 'portal', 'cancel-flow'];
 export function freshConfig(kind: Exclude<ResourceKind, 'checkout-design'>) { return structuredClone(schemas[kind].defaults); }
 export function validateConfig(kind: Exclude<ResourceKind, 'checkout-design'>, config: Record<string, unknown>): string | null {
   const schema = schemas[kind];
@@ -86,7 +82,6 @@ export function validateConfig(kind: Exclude<ResourceKind, 'checkout-design'>, c
     if (!Array.isArray(zones) || zones.length > 100 || zones.some(zone => !/^[A-Z]{2}$/.test(zone.country) || !/^\d+$/.test(zone.rateMinor) || !/^\d+$/.test(zone.freeOverMinor))) return 'Shipping zones need a two-letter country and whole non-negative cent amounts.';
     if (new Set(zones.map(zone => zone.country)).size !== zones.length) return 'Use one shipping zone per country.';
   }
-  if (kind === 'recovery' && (!Array.isArray(config.retryDays) || config.retryDays.length > 8 || config.retryDays.some((day, index, days) => !Number.isInteger(day) || Number(day) < 1 || Number(day) > 60 || (index > 0 && Number(day) <= Number(days[index - 1]))))) return 'Use at most 8 unique increasing whole retry days between 1 and 60.';
   if (kind === 'integration' && config.pixelId && !/^[A-Za-z0-9_-]+$/.test(String(config.pixelId))) return 'Pixel identifiers cannot contain scripts, URLs or credentials.';
   if (kind === 'general') {
     try { new Intl.DateTimeFormat('en', { timeZone: String(config.timezone) }); } catch { return 'Provide a valid IANA timezone.'; }

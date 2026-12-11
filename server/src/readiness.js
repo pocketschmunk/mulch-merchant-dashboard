@@ -19,7 +19,7 @@ export function capabilities(plan, store) {
       ? { available: true, reason: REVIEW_APPROVED } : { available: false, reason: REVIEW_NOT_READY },
     pixelDelivery: { available: false, reason: NOT_READY }, customerCheckout: { available: false, reason: CHECKOUT_NOT_READY },
     customerPortalRuntime: { available: false, reason: NOT_READY }, renewalRuntime: { available: false, reason: NOT_READY },
-    recoveryRuntime: { available: false, reason: NOT_READY }, experimentRuntime: { available: false, reason: NOT_READY },
+    experimentRuntime: { available: false, reason: NOT_READY },
     refunds: { available: false, reason: NOT_READY }, customDomainSsl: { available: false, reason: NOT_READY },
     aiMcp: { available: false, reason: 'AI & MCP is an unverified settings destination; no AI capability, credential flow or entitlement has been defined.' }
   };

@@ -3,7 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { routes, authPaths } from '../src/lib/routes';
-import { DashboardPage, screenTypes } from '../src/pages/Dashboard';
+import { DashboardPage, configKindsByRoute, screenTypes } from '../src/pages/Dashboard';
+import { HelpPage, guides } from '../src/pages/Help';
+import { MerchantBillingRecovery } from '../src/components/MerchantBillingRecovery';
 import { CheckoutPreview } from '../src/components/CheckoutBuilder';
 import { StoreCreator, PurchasePage } from '../src/pages/Purchase';
 import { ResourceFields } from '../src/components/ResourceFields';
@@ -28,6 +30,7 @@ for (const route of routes.filter(item => item.premium)) test(`Standard sees exp
   const standard = { ...bootstrap, store: { ...bootstrap.store, plan: 'standard' as const } };
   const html = renderToStaticMarkup(<DashboardPage route={route} bootstrap={standard} access={access} stores={[standard.store]} csrf="test" api={api} onChanged={noop} onCreated={noop} onStore={() => {}} refreshAccess={noop} />);
   assert.match(html, /PREMIUM FEATURE/); assert.match(html, /no Premium resource data is requested/); assert.doesNotMatch(html, /Save draft|resource-form/);
+  assert.match(html, /cancellation settings/); assert.match(html, /\$250 monthly per store/); assert.doesNotMatch(html, /payment recovery|dunning|failed-renewal/i);
 });
 for (const kind of Object.keys(schemas) as (keyof typeof schemas)[]) test(`exact field form renders without raw JSON editor: ${kind}`, () => {
   const html = renderToStaticMarkup(<ResourceFields kind={kind} config={freshConfig(kind)} onChange={() => {}} designs={[]} />);
@@ -56,6 +59,34 @@ test('navigation contains every functional destination and readiness badges', ()
   const html = renderToStaticMarkup(<Shell route={routes[0]} store={bootstrap.store} stores={[bootstrap.store]} session={session} onStore={() => {}} logout={noop} refreshAccess={noop} dark={false} toggleTheme={() => {}}>Test-only content</Shell>);
   for (const route of routes) assert.ok(html.includes(route.title.replaceAll('&', '&amp;')), route.title);
   assert.match(html, /Payments not verified/); assert.match(html, /2.8% earned fee/); assert.match(html, /Your money, when you need it/);
+  assert.doesNotMatch(html, /Payment recovery|subscriptions\/recovery|dunning/i);
+  for (const title of ['Subscriptions: Setup', 'Subscriptions: Portal', 'Subscriptions: Subscribers', 'Settings: Plan &amp; billing']) assert.ok(html.includes(title), title);
+});
+test('removed recovery configuration and stale route cannot render an editor or payment records', () => {
+  assert.equal(configKindsByRoute['subscriptions/recovery'], undefined);
+  assert.equal(screenTypes['subscriptions/recovery'], undefined);
+  assert.ok(!Object.values(configKindsByRoute).flat().some(kind => String(kind) === 'recovery'));
+  const html = renderToStaticMarkup(<DashboardPage route={{ path: 'subscriptions/recovery', title: 'Retired destination', group: 'Subscriptions', description: '' }} bootstrap={bootstrap} access={access} stores={[bootstrap.store]} csrf="test" api={api} onChanged={noop} onCreated={noop} onStore={() => {}} refreshAccess={noop} />);
+  assert.match(html, /This destination is not implemented/);
+  assert.doesNotMatch(html, /Failed-renewal evidence|Recovery history|resource-form|Save draft/);
+});
+test('Help excludes customer dunning while retaining cancellation, refunds and Shopify signup guidance', () => {
+  const html = renderToStaticMarkup(<HelpPage />);
+  assert.match(html, /Customer failed-renewal payment recovery and dunning are not offered on either plan/);
+  assert.match(html, /cancellation of future renewals/); assert.match(html, /refund requests are contact-only/); assert.match(html, /refunds remain owner-issued/);
+  assert.match(html, /Mulch SaaS membership billing through Whop remains available separately/);
+  assert.match(html, /Verify your email before signing in/); assert.match(html, /store-created Shopify app/); assert.match(html, /read_products\/read_orders/); assert.match(html, /Never send a secret in chat/);
+  const premiumGuide = guides.find(guide => guide.title === 'Standard versus Premium');
+  assert.ok(premiumGuide); assert.doesNotMatch(premiumGuide.text, /recovery|dunning/i);
+  const draftsGuide = guides.find(guide => guide.title === 'Drafts, activation and unsupported operations');
+  assert.ok(draftsGuide); assert.doesNotMatch(draftsGuide.text, /recovery|dunning/i);
+});
+test('merchant Mulch membership billing repair remains available with verified access and no duplicate purchase', () => {
+  const html = renderToStaticMarkup(<MerchantBillingRecovery />);
+  assert.match(html, /Update billing for your existing Mulch subscription/); assert.match(html, /Update payment method in Whop/);
+  assert.match(html, /paid dashboard access stays locked/); assert.match(html, /store data and membership binding are retained/);
+  assert.match(html, /payment must succeed and be verified/); assert.match(html, /Do not purchase a duplicate subscription/);
+  assert.match(html, /cancel the existing membership in Whop/); assert.match(html, /does not offer a self-service refund/);
 });
 test('all five auth screens render without automatic token consumption', () => {
   const original = globalThis.window;

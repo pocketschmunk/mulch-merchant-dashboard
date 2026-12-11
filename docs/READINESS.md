@@ -2,6 +2,8 @@
 
 Shopper checkout, exact-store review, the shared transaction-fee path, signed payment-event intake and paid Shopify order write-back are implemented. Production financial runtime remains disabled pending first-merchant production acceptance. Saved settings, generic readiness flags, installed schemas and merchant onboarding do not activate customer payments.
 
+Customer failed-renewal payment recovery and dunning are not offered on either plan and are excluded from the development backlog. Their customer-facing navigation, route and configuration screen are removed; existing saved data is retained. This product exclusion does not change merchant Mulch SaaS membership billing repair, access revocation, customer cancellation policy or contact-only refund requests. Shopper payment-incident reconciliation, immutable payment queues and crash recovery remain safety mechanisms, not a customer dunning offering.
+
 ## December 8 rollout status
 
 Production schemas 6, 7 and 8 are installed. The production test store has a verified native Shopify paid-order grant and a current approved saved exact-store checkout review. Review readiness is separate from native payment acceptance. Each live merchant still needs its own current ownership, account, identity/country, product, tax, catalog, shipping and consent evidence.
@@ -20,7 +22,7 @@ Mulch email/password account creation, verification, password reset, server sess
 
 Standard and Premium are paid plan entitlements; no free dashboard or public demo exists. Exact `owner-admin` access is a separately authorized owner-administration exception. It is not proof of a paid seller membership.
 
-Durable owned-store configuration and resource drafts include checkout design/blocks/preview, thank-you page, offers/discounts, buy links, surveys, Mulch-layout experiments, general settings, shipping and integration identifiers. Premium adds subscription-rule, portal, cancellation and recovery configuration. Version conflicts, tenant authorization and server-side plan locks are part of the source. Draft preview uses clearly labeled sample cart/payment content and cannot charge a buyer. Live activation remains separate from configuration.
+Durable owned-store configuration and resource drafts include checkout design/blocks/preview, thank-you page, offers/discounts, buy links, surveys, Mulch-layout experiments, general settings, shipping and integration identifiers. Premium adds subscription-rule, portal and cancellation configuration. Version conflicts, tenant authorization and server-side plan locks are part of the source. Draft preview uses clearly labeled sample cart/payment content and cannot charge a buyer. Live activation remains separate from configuration.
 
 Operational pages use available ledger facts or honest zero/empty states. They do not invent paid orders, sessions, abandoned carts, subscribers, MRR, provider balances or forecast collections. A future subscription forecast is not spendable cash. AI & MCP remains an unverified settings destination with no defined credential flow or entitlement.
 
@@ -32,7 +34,7 @@ Shopify ownership OAuth and the product/order snapshot paths are implemented. Ea
 
 The shared merchant fee component provides exact cents, tax-inclusive quotes, per-sale application-fee orchestration, tenant/attempt locking, reconciliation and signed webhook processing. The production shopper composition supplies authoritative checkout and exact-store review adapters. Missing or mismatched fee evidence holds the store for review; no automatic top-up or invoice fallback is added. All merchant payment traffic must use the fee service and pass the applicable production acceptance before collection is approved.
 
-One-click upsells, refunds with Shopify reconciliation, automatic recurring customer renewals and paid-renewal Shopify orders remain unfinished. Subscription delivery management, the customer portal, cancellation retention experiments and recovery/dunning communications also lack complete live runtimes. Their configuration screens do not supply the missing provider adapters, consent/security paths or verified outcomes. A merchant's monthly Mulch seller subscription does not make customer subscriptions functional.
+One-click upsells, owner-issued refunds with Shopify reconciliation, automatic recurring customer renewals and paid-renewal Shopify orders remain unfinished. Subscription delivery management, the customer portal and cancellation retention experiments also lack complete live runtimes. Their configuration screens do not supply the missing provider adapters, consent/security paths or verified outcomes. A merchant's monthly Mulch seller subscription does not make customer subscriptions functional.
 
 Source tests use isolated PostgreSQL, loopback HTTP and mocked native provider/email responses. They exercise production-controller safety and exact-money handling without live provider calls. Production sender deliverability, supported-market tax outcomes, live-store compatibility, payout timing and customer renewal execution require their own acceptance.
 
@@ -68,4 +70,4 @@ The December 4 subscriber setup source adds a dedicated paid-owned Premium scree
 
 A pure internal compiler prepares the exact bound-child recurring Whop variant contract; it creates no provider product, variant, customer enrollment or real offer ID. This setup does not link customer offers to Mulch’s Standard/Premium seller billing plans. First-charge preview has no extra signup charge or trial. Customer cancellation of future renewals is the intended policy; refund requests remain contact-only, and no live cancellation/refund action is introduced.
 
-Customer subscription tax, shipping, delivery management, automatic renewal/payment synchronization and cascading tax-inclusive fees on each later renewal remain unfinished runtime work. The implemented one-time shopper paid-order path does not supply recurring customer orders, the customer portal or dunning. Customer payment and renewal capabilities remain unavailable until their own trusted acceptance contracts are satisfied.
+Customer subscription tax, shipping, delivery management, automatic renewal/payment synchronization and cascading tax-inclusive fees on each later renewal remain unfinished runtime work. The implemented one-time shopper paid-order path does not supply recurring customer orders or the customer portal. Customer payment and renewal capabilities remain unavailable until their own trusted acceptance contracts are satisfied.

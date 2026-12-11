@@ -19,7 +19,6 @@ const CONFIGS = {
   integration: { provider: 'meta', pixelId: '123456', enabled: true },
   'subscription-rule': { name: 'Monthly', cadence: 'monthly', discountPercent: 10, trialDays: 0, productId: PRODUCT },
   portal: { allowPause: true, allowDeliveryChange: true, allowPaymentUpdate: true, allowCancel: true },
-  recovery: { retryDays: [1, 3, 7], emailReminders: true },
   'cancel-flow': { question: 'Why leave?', retentionDiscountPercent: 10, allowPause: true }
 };
 for (const [kind, config] of Object.entries(CONFIGS)) {
@@ -62,8 +61,8 @@ test('experiments cannot route to native checkout or use identical designs', () 
   assert.throws(() => validateConfig('experiment', { ...CONFIGS.experiment, variantA: 'native-shopify' }, 'standard'));
   assert.throws(() => validateConfig('experiment', { ...CONFIGS.experiment, variantB: CONFIGS.experiment.variantA }, 'standard'));
 });
-test('recovery schedules and unsupported provider scripts fail validation', () => {
-  assert.throws(() => validateConfig('recovery', { retryDays: [3, 1], emailReminders: true }, 'premium'));
+test('discontinued recovery and unsupported provider scripts fail validation', () => {
+  for (const plan of ['standard', 'premium']) assert.throws(() => validateConfig('recovery', { retryDays: [1, 3, 7], emailReminders: true }, plan), error => error.status === 404 && error.code === 'not_found');
   assert.throws(() => validateConfig('integration', { provider: 'meta', pixelId: '<script>x</script>', enabled: true }, 'standard'));
 });
 test('adapter reuses exact fee policy at whole-payment thresholds and never increases earned rate', () => {

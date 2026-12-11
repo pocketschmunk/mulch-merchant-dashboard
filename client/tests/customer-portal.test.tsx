@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createCustomerPortalClient, CustomerPortalError, customerPortalPolicy, readCustomerPortalAccessFragment } from '../src/lib/customer-portal';
+import { createCustomerPortalClient, CustomerPortalError, customerPortalPolicy, readCustomerPortalAccessFragment, safePortalAuthorizeUrl } from '../src/lib/customer-portal';
 import type { PortalSession, PortalTransport } from '../src/lib/customer-portal';
 import { CustomerPortal, CustomerPortalAccessLinks, CustomerPortalDelivery } from '../src/pages/CustomerPortal';
 import type { Requester } from '../src/lib/api';
@@ -102,4 +102,37 @@ test('malformed or expired discovery never provides a customer sign-in capabilit
     await assert.rejects(fixture(data).client.signInSession(), CustomerPortalError);
   }
   assert.deepEqual(await fixture({ authenticated: false, accessToken: 'NOT_AUTHORITY' }).client.signInSession(), { authenticated: false });
+});
+
+function portalAuthorizeUrl() {
+  const url = new URL('https://api.whop.com/oauth/authorize');
+  url.search = new URLSearchParams({ client_id: 'app_kvKMQEHEskWmPe', redirect_uri: 'https://merchant.example.test/api/customer-auth/callback',
+    response_type: 'code', scope: 'openid', state: 's'.repeat(43), nonce: 'n'.repeat(43), code_challenge: 'c'.repeat(43), code_challenge_method: 'S256' }).toString();
+  return url;
+}
+test('standalone sign-in requires explicit consent and an exact minimal Whop PKCE authorization URL', async () => {
+  const url = portalAuthorizeUrl(), f = fixture({ authorizeUrl: url.href, accessToken: 'NOT_RETURNED_TO_PAGE' });
+  await assert.rejects(() => f.client.startSignIn(false, 'https://merchant.example.test'), CustomerPortalError);
+  assert.equal(f.calls.length, 0);
+  assert.equal(await f.client.startSignIn(true, 'https://merchant.example.test'), url.href);
+  assert.equal(f.calls[0].path, `/api/customer-portal/stores/${storeId}/sign-in-start`);
+  assert.deepEqual(JSON.parse(String(f.calls[0].options.body)), { accepted: true, policyVersion: customerPortalPolicy });
+  assert.equal(f.calls[0].options.method, 'POST'); assert.equal(f.calls[0].options.credentials, 'same-origin');
+  assert.equal((f.calls[0].options.headers as Record<string, string>)['X-Mulch-Checkout-Token'], undefined);
+});
+test('standalone portal sign-in never redirects to an arbitrary host, callback, scope or non-PKCE response', () => {
+  for (const change of [
+    (url: URL) => { url.host = 'whop.example.test'; },
+    (url: URL) => { url.searchParams.set('redirect_uri', 'https://other.example.test/api/customer-auth/callback'); },
+    (url: URL) => { url.searchParams.set('redirect_uri', 'https://merchant.example.test/api/customer-auth/callback?token=private'); },
+    (url: URL) => { url.searchParams.set('scope', 'openid member:payment_methods:use'); },
+    (url: URL) => { url.searchParams.set('response_type', 'token'); },
+    (url: URL) => { url.searchParams.set('code_challenge_method', 'plain'); },
+    (url: URL) => { url.searchParams.delete('nonce'); },
+    (url: URL) => { url.searchParams.append('state', 'duplicate'); },
+    (url: URL) => { url.searchParams.set('login_hint', 'private@example.test'); },
+    (url: URL) => { url.hash = '#private'; },
+  ]) { const url = portalAuthorizeUrl(); change(url); assert.throws(() => safePortalAuthorizeUrl(url.href, 'https://merchant.example.test'), CustomerPortalError); }
+  const html = renderToStaticMarkup(<CustomerPortal storeId={storeId} />);
+  assert.match(html, /Sign in with Whop/); assert.match(html, /No new purchase or checkout is required/);
 });

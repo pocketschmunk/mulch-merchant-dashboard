@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { Pool } from 'pg';
 import { RUNTIME_SCHEMAS } from '../migrate-product-runtimes.mjs';
 import { createCustomerWhopAuth } from '../../server/src/customer-whop-auth.js';
+import { createCustomerPortalWhopAuth } from '../../server/src/customer-portal-whop-auth.js';
 
 const allowed = process.env.TEST_ALLOW_ISOLATED_DATABASE === 'yes';
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -47,5 +48,11 @@ test('all new product schemas install into the real current PostgreSQL schema an
       fetcher:async()=>assert.fail('No provider request during a schema check')});
     assert.equal(customerAuth.configured,true);
     assert.equal(await customerAuth.ready(),true,'Exact migration17 columns, types, nullability, marker and immutable trigger must be usable');
+    const portalAuth=createCustomerPortalWhopAuth({pool,
+      env:{APP_ORIGIN:'https://mulch-merchant-dashboard.onrender.com',MULCH_CUSTOMER_AUTH_ENABLED:'yes',MULCH_CUSTOMER_OAUTH_APP_ID:'app_kvKMQEHEskWmPe',MULCH_CUSTOMER_AUTH_KEY:'47'.repeat(32),PAYLOAD_ENCRYPTION_KEY:'38'.repeat(32)},
+      models:{async storeRow(){assert.fail('Schema check must not inspect stores');}},
+      fetcher:async()=>assert.fail('No provider request during a schema check')});
+    assert.equal(portalAuth.configured,true);
+    assert.equal(await portalAuth.ready(),true,'Standalone portal schema must be ready without a checkout, offer or provider call');
   } finally { await pool.end(); }
 });

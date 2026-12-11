@@ -5,7 +5,7 @@ export const RUNTIME_SCHEMAS = Object.freeze([
   '009_customer_subscriptions.sql', '010_customer_portal.sql', '011_customer_upsells.sql',
   '012_customer_engagement.sql', '013_customer_tracking.sql', '014_customer_refunds.sql',
   '015_checkout_domains.sql', '016_merchant_ai_mcp.sql', '017_customer_whop_auth.sql',
-  '018_customer_subscription_portal_changes.sql'
+  '018_customer_subscription_portal_changes.sql', '019_customer_portal_whop_auth.sql'
 ]);
 const SERVICE = 'srv-dc3mffl9el5s738v1960';
 const ORIGIN = 'https://mulch-merchant-dashboard.onrender.com';

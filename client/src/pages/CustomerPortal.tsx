@@ -66,6 +66,15 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
     } catch (err) { if (current(scope)) setError(errorText(err)); }
     finally { if (current(scope)) setBusy(false); }
   }
+  async function startSignIn() {
+    if (!accepted || busy) return;
+    const scope = bound(); setBusy(true); setError('');
+    try {
+      const authorizeUrl = await client.startSignIn(true);
+      if (current(scope)) window.location.assign(authorizeUrl);
+    } catch (err) { if (current(scope)) setError(errorText(err)); }
+    finally { if (current(scope)) setBusy(false); }
+  }
   async function reload() {
     if (!display || busy) return;
     const scope = bound(); setBusy(true); setError('');
@@ -133,7 +142,7 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
   async function leave() {
     if (!display || busy) return;
     const scope = bound(); setBusy(true);
-    try { await client.logout(display.session); if (current(scope)) { setLoaded(null); setPending(null); setAction(null); setDeliveries([]); setMessage('Customer access ended. A new link is required to return.'); } }
+    try { await client.logout(display.session); if (current(scope)) { setLoaded(null); setPending(null); setAction(null); setDeliveries([]); setAccepted(false); setMessage('Portal access ended. Confirm access again with your customer sign-in or a new owner-issued link.'); } }
     catch (err) { if (current(scope)) setError(errorText(err)); }
     finally { if (current(scope)) setBusy(false); }
   }
@@ -146,8 +155,9 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
       <p>Portal access is valid for up to one hour and held only in this page. After refreshing, confirm access again using your current customer sign-in or a new owner-issued link.</p>
       <label className="check-field"><input type="checkbox" checked={accepted} onChange={event => setAccepted(event.target.checked)} />I authorize this portal to show and manage my store-bound subscriptions under policy {customerPortalPolicy}.</label>
       <div className="row wrap"><button type="button" className="button primary" disabled={!access || !accepted || busy} onClick={() => { void enter(); }}>Open my subscriptions</button>
-        {signInCsrf && <button type="button" className="button" disabled={!accepted || busy} onClick={() => { void enter(true); }}>Use verified customer sign-in</button>}</div>
-      {!access && !signInCsrf && <Notice>No current customer sign-in or valid access link is available. Request a customer access link from your merchant.</Notice>}
+        {signInCsrf ? <button type="button" className="button" disabled={!accepted || busy} onClick={() => { void enter(true); }}>Use verified customer sign-in</button>
+          : <button type="button" className="button" disabled={!accepted || busy} onClick={() => { void startSignIn(); }}>Sign in with Whop</button>}</div>
+      {!access && !signInCsrf && <Notice>Sign in with the Whop account used for this store’s subscription. No new purchase or checkout is required. A store-owner access link is also supported.</Notice>}
     </Panel> : <>
       <Panel title="Your subscriptions" action={<div className="row"><button type="button" className="button small" disabled={busy} onClick={() => { void reload(); }}>Refresh</button><button type="button" className="button small" disabled={busy} onClick={() => { void leave(); }}>End access</button></div>}>
         <p className="fine-print">Access expires {display.session.expiresAt}. Subscription details are checked against this store’s saved records.</p>

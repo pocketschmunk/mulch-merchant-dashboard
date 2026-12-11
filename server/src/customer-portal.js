@@ -3,7 +3,7 @@ import { AppError, fail, object, readBody, send, text, uuid } from './security.j
 import { premium } from './validation.js';
 
 export const CUSTOMER_PORTAL_POLICY = 'mulch-customer-portal-2026-12-10';
-const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|sign-in-session|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}))$/i;
+const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|sign-in-start|sign-in-session|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}))$/i;
 const MERCHANT = /^\/api\/stores\/([0-9a-f-]{36})\/customer-portal(?:\/(access-links|revoke))?$/i;
 export function isCustomerPortalPublicPath(pathname) { return typeof pathname === 'string' && PUBLIC.test(pathname); }
 export const matchesCustomerPortalPublic = isCustomerPortalPublicPath;

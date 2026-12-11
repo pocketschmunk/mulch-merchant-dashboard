@@ -20,3 +20,47 @@ test('exact customer OAuth paths are public-dispatch only; unconfigured auth doe
  const id=randomUUID(),offer=randomUUID();assert.equal(isProductRuntimePublicPath(`/api/customer-auth/checkouts/${id}/offers/${offer}/prepare`),true);assert.equal(isProductRuntimePublicPath('/api/customer-auth/callback'),true);assert.equal(isProductRuntimePublicPath('/api/customer-auth-extra/callback'),false);
  await withServer(async request=>{assert.equal((await request(`/api/customer-auth/checkouts/${id}/offers/${offer}/prepare`,{method:'POST',body:{},authenticated:false})).status,503);assert.equal((await request('/api/bootstrap',{authenticated:false})).status,401);});
 });
+
+function portalAuthRuntime(existing, standalone, override) {
+ const f=fixture();
+ return createProductRuntimes({pool:f.pool,env:{},models:{},shopperCheckout:{},adapters:{...f.runtimeAdapters,
+   customerWhopAuth:existing,portalWhopAuth:standalone,...(override?{customerAuth:override}:{})}});
+}
+test('standalone genuine portal sign-in works without checkout identity and CSRF retains exact issuer/request provenance',async()=>{
+ const storeId=randomUUID(),req={headers:{origin:'https://merchant.example.test'}},identity=Object.freeze({verified:true,storeId,customerId:'user_SyntheticBuyer',expiresAt:'2099-01-01T00:00:00.000Z'});
+ const session={authenticated:true,csrfToken:'s'.repeat(43),expiresAt:identity.expiresAt};let csrfCalls=0;
+ const runtime=portalAuthRuntime({async portalSession(){throw Error('No checkout session');},async verify(){throw Error('No checkout session');},async verifyCsrf(){assert.fail('Wrong identity issuer');}},
+   {async portalSession(){return session;},async verify(request,scope){assert.equal(request,req);assert.deepEqual(scope,{storeId});return identity;},async verifyCsrf(request,value){csrfCalls++;assert.equal(request,req);assert.equal(value,identity);return true;}});
+ assert.equal(await runtime.customerPortalAuth.portalSession(req,{storeId}),session);
+ assert.equal(await runtime.customerPortalAuth.verify(req,{storeId}),identity);
+ assert.equal(await runtime.customerPortalAuth.verifyCsrf(req,{...identity}),false);
+ assert.equal(await runtime.customerPortalAuth.verifyCsrf({...req},identity),false);
+ assert.equal(await runtime.customerPortalAuth.verifyCsrf(req,identity),true);assert.equal(csrfCalls,1);
+});
+test('existing enrollment identity is preserved and explicit customer auth adapters are not replaced',async()=>{
+ const storeId=randomUUID(),req={},identity={verified:true,storeId,customerId:'user_ExistingBuyer'},session={authenticated:true,csrfToken:'s'.repeat(43),expiresAt:'2099-01-01T00:00:00.000Z'};
+ const standalone={async verify(){assert.fail('Existing sign-in must not be replaced');},async portalSession(){assert.fail('Existing sign-in must not be replaced');},async verifyCsrf(){assert.fail('Wrong issuer');}};
+ const existing={async verify(){return identity;},async portalSession(){return session;},async verifyCsrf(){return true;}};
+ const runtime=portalAuthRuntime(existing,standalone);
+ assert.equal(await runtime.customerPortalAuth.portalSession(req,{storeId}),session);assert.equal(await runtime.customerPortalAuth.verify(req,{storeId}),identity);
+ assert.equal(await runtime.customerPortalAuth.verifyCsrf(req,identity),true);
+ const override={verify(){},verifyCsrf(){},portalSession(){}};assert.equal(portalAuthRuntime(existing,standalone,override).customerPortalAuth,override);
+});
+test('unauthenticated or wrong-store provider identities cannot become a customer portal identity',async()=>{
+ const storeId=randomUUID(),runtime=portalAuthRuntime({async portalSession(){return{authenticated:false};},async verify(){return{verified:true,storeId:randomUUID(),customerId:'user_WrongStore'};}},
+   {async portalSession(){return{authenticated:false};},async verify(){return{verified:false,storeId,customerId:'user_PublicIdentifier'};}});
+ assert.deepEqual(await runtime.customerPortalAuth.portalSession({}, {storeId}),{authenticated:false});
+ await assert.rejects(()=>runtime.customerPortalAuth.verify({}, {storeId}),error=>error.code==='portal_unauthorized');
+});
+test('standalone start and its callback dispatch before checkout auth, without claiming ordinary checkout callbacks',async()=>{
+ const storeId=randomUUID(),calls=[],response=()=>({writeHead(){},end(){},setHeader(){}});
+ const runtime=portalAuthRuntime({async handle(req,res,url){if(url.pathname!=='/api/customer-auth/callback')return false;calls.push('checkout-callback');send(res,200,{handled:true});return true;}},
+   {async handleStart(req,res,url){if(url.pathname!==`/api/customer-portal/stores/${storeId}/sign-in-start`)return false;calls.push('portal-start');send(res,200,{handled:true});return true;},
+    async maybeHandleCallback(req,res,url){if(url.pathname!=='/api/customer-auth/callback'||req.headers.cookie!=='synthetic-own-flow')return false;calls.push('portal-callback');send(res,200,{handled:true});return true;}});
+ assert.equal(isProductRuntimePublicPath(`/api/customer-portal/stores/${storeId}/sign-in-start`),true);
+ assert.equal(isProductRuntimePublicPath(`/api/customer-portal/stores/${storeId}/sign-in-start-extra`),false);
+ assert.equal(await runtime.handle({headers:{}},response(),new URL(`https://merchant.example.test/api/customer-portal/stores/${storeId}/sign-in-start`)),true);
+ assert.equal(await runtime.handle({headers:{cookie:'synthetic-own-flow'}},response(),new URL('https://merchant.example.test/api/customer-auth/callback')),true);
+ assert.equal(await runtime.handle({headers:{}},response(),new URL('https://merchant.example.test/api/customer-auth/callback')),true);
+ assert.deepEqual(calls,['portal-start','portal-callback','checkout-callback']);
+});

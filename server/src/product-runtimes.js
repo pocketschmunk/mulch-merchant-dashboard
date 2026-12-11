@@ -1,4 +1,5 @@
 import { createCustomerWhopAuth, isCustomerWhopAuthPublicPath } from './customer-whop-auth.js';
+import { createCustomerPortalWhopAuth } from './customer-portal-whop-auth.js';
 import { createCustomerSubscriptions, matchesCustomerSubscriptionsPublic } from './customer-subscriptions.js';
 import { createCustomerPortal, isCustomerPortalPublicPath } from './customer-portal.js';
 import { createCustomerSubscriptionPortalAdapter } from './customer-subscription-portal-adapter.js';
@@ -46,9 +47,36 @@ export function createProductRuntimes(options) {
   });
   const shared = {...options,shopperCheckout:checkout,shopperAuthority:authority,shopperReview:review};
   const customerWhopAuth = supplied.customerWhopAuth ?? createCustomerWhopAuth({...shared,shopperCheckout:original,authority});
+  const portalWhopAuth = supplied.portalWhopAuth ?? createCustomerPortalWhopAuth(shared);
+  const customerIdentities = new WeakMap();
+  const customerPortalAuth = supplied.customerAuth ?? Object.freeze({
+    async portalSession(req,scope) {
+      for (const auth of [customerWhopAuth,portalWhopAuth]) {
+        if (typeof auth.portalSession !== 'function') continue;
+        try { const session=await auth.portalSession(req,scope); if(session?.authenticated===true)return session; } catch {}
+      }
+      return {authenticated:false};
+    },
+    async verify(req,scope) {
+      for (const auth of [customerWhopAuth,portalWhopAuth]) {
+        if (typeof auth.verify !== 'function') continue;
+        try {
+          const identity=await auth.verify(req,scope);
+          if(identity?.verified!==true||identity.storeId!==scope.storeId)continue;
+          customerIdentities.set(identity,{req,auth}); return identity;
+        } catch {}
+      }
+      fail('portal_unauthorized','A current genuine customer sign-in is required.',401);
+    },
+    async verifyCsrf(req,identity) {
+      const issued=customerIdentities.get(identity);
+      if(!issued||issued.req!==req||typeof issued.auth.verifyCsrf!=='function')return false;
+      try { return await issued.auth.verifyCsrf(req,identity)===true; } catch { return false; }
+    }
+  });
   const subscriptions = supplied.subscriptions ?? createCustomerSubscriptions({...shared,customers:supplied.customers ?? customerWhopAuth,subscriptionProvider:supplied.subscriptionProvider});
   const portalAdapter = supplied.portalAdapter ?? createCustomerSubscriptionPortalAdapter({pool,models,env});
-  const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:supplied.customerAuth ?? customerWhopAuth});
+  const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:customerPortalAuth});
   engagement = supplied.engagement ?? createCustomerEngagement(shared);
   const upsells = supplied.upsells ?? createCustomerUpsells({...shared,retentionProvider:supplied.retentionProvider});
   const storefront = supplied.storefront ?? {async publishedStore(storeId) {
@@ -68,7 +96,7 @@ export function createProductRuntimes(options) {
   const refunds = supplied.refunds ?? createCustomerRefunds({...shared,provider:supplied.refundProvider});
   const domains = supplied.domains ?? createCheckoutDomains({...shared,provider:supplied.domainProvider});
   const ai = supplied.ai ?? createMerchantAiMcp({...shared,provider:supplied.aiProvider});
-  const controllers = {customerWhopAuth,subscriptions,portal,upsells,engagement,tracking,refunds,domains,ai};
+  const controllers = {portalWhopAuth,customerWhopAuth,subscriptions,portal,upsells,engagement,tracking,refunds,domains,ai};
   let worker=null,working=null;
   async function handle(req,res,url,context={}) {
     if (PRESENTATION.test(url.pathname)) {
@@ -83,6 +111,10 @@ export function createProductRuntimes(options) {
     }
     if(context.row){const section=url.pathname.split('/')[4];if(!PRIVATE_SECTIONS.has(section))return false;}
     else if(!isProductRuntimePublicPath(url.pathname))return false;
+    if(!context.row) {
+      if(typeof portalWhopAuth.handleStart==='function'&&await portalWhopAuth.handleStart(req,res,url))return true;
+      if(typeof portalWhopAuth.maybeHandleCallback==='function'&&await portalWhopAuth.maybeHandleCallback(req,res,url))return true;
+    }
     for(const controller of Object.values(controllers)) if(typeof controller.handle === 'function' && await controller.handle(req,res,url,context))return true;
     return false;
   }
@@ -96,5 +128,5 @@ export function createProductRuntimes(options) {
   }
   function start(){subscriptions.startWorker();if(tracking.configured&&!worker){worker=setInterval(()=>{if(!working)working=tracking.dispatchOutbox({limit:5}).catch(()=>{}).finally(()=>{working=null;});},30000);worker.unref?.();}}
   async function stop(){if(worker)clearInterval(worker);worker=null;await subscriptions.stopWorker();if(working)await working;}
-  return Object.freeze({handle,checkout,completed,start,stop,guardHost:domains.guardHost,...controllers});
+  return Object.freeze({handle,checkout,completed,start,stop,guardHost:domains.guardHost,customerPortalAuth,...controllers});
 }

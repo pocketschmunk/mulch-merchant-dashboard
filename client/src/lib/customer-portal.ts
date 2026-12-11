@@ -32,6 +32,22 @@ export function readPortalSignInSession(value: unknown): PortalSignInSession {
   }
   return { authenticated: true, csrfToken: data.csrfToken, expiresAt: new Date(data.expiresAt).toISOString() };
 }
+export function safePortalAuthorizeUrl(value: unknown, origin: string): string {
+  const invalid = () => { throw new CustomerPortalError('portal_unavailable', 503); };
+  if (typeof value !== 'string' || value.length > 4096 || /[\p{Cc}\p{Cf}]/u.test(value)) return invalid();
+  let url: URL, callback: URL;
+  try { url = new URL(value); callback = new URL(url.searchParams.get('redirect_uri') || ''); } catch { return invalid(); }
+  const allowed = ['client_id', 'redirect_uri', 'response_type', 'scope', 'state', 'code_challenge', 'code_challenge_method', 'nonce'];
+  if (url.origin !== 'https://api.whop.com' || url.pathname !== '/oauth/authorize' || url.username || url.password || url.hash
+    || [...url.searchParams.keys()].some(key => !allowed.includes(key) || url.searchParams.getAll(key).length !== 1)
+    || url.searchParams.get('response_type') !== 'code' || url.searchParams.get('scope') !== 'openid'
+    || url.searchParams.get('code_challenge_method') !== 'S256' || !/^[A-Za-z0-9_-]{43}$/.test(url.searchParams.get('state') || '')
+    || !/^[A-Za-z0-9_-]{43}$/.test(url.searchParams.get('code_challenge') || '')
+    || !/^[A-Za-z0-9_-]{43}$/.test(url.searchParams.get('nonce') || '')
+    || !/^app_[A-Za-z0-9]+$/.test(url.searchParams.get('client_id') || '')
+    || callback.origin !== origin || callback.pathname !== '/api/customer-auth/callback' || callback.username || callback.password || callback.search || callback.hash) return invalid();
+  return url.href;
+}
 export function createCustomerPortalClient(storeId: string, transport: PortalTransport = fetch) {
   const base = storePath(storeId);
   async function request<T>(path: string, session?: PortalSession, method = 'GET', body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
@@ -47,6 +63,11 @@ export function createCustomerPortalClient(storeId: string, transport: PortalTra
   return {
     exchange: (access: string) => request<PortalSession>('exchange', undefined, 'POST', { access, accepted: true, policyVersion: customerPortalPolicy }),
     signInSession: async () => readPortalSignInSession(await request<unknown>('sign-in-session')),
+    startSignIn: async (accepted: boolean, origin = window.location.origin) => {
+      if (accepted !== true) throw new CustomerPortalError('portal_confirmation_required', 400);
+      const value = await request<{ authorizeUrl?: unknown }>('sign-in-start', undefined, 'POST', { accepted: true, policyVersion: customerPortalPolicy });
+      return safePortalAuthorizeUrl(value?.authorizeUrl, origin);
+    },
     signIn: (csrf: string) => request<PortalSession>('sign-in', undefined, 'POST', { accepted: true, policyVersion: customerPortalPolicy }, { 'X-Mulch-Customer-CSRF': csrf }),
     subscriptions: (session: PortalSession) => request<{ subscriptions: PortalSubscription[]; nativeVerified: boolean }>('subscriptions', session),
     deliveries: (session: PortalSession, subscriptionId: string) => request<{ deliveries: PortalDelivery[] }>(`subscriptions/${resourceId(subscriptionId)}/deliveries`, session),

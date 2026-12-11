@@ -1,0 +1,244 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { Vault } from '@mulch/merchant-fees/src/vault.js';
+import { AppError, fail, object, readBody, send, uuid } from './security.js';
+import { premium } from './validation.js';
+import { CUSTOMER_PORTAL_POLICY } from './customer-portal.js';
+
+export { CUSTOMER_PORTAL_POLICY };
+const APP = 'app_kvKMQEHEskWmPe', PARENT = 'biz_9mMz04b8KEJcd7', API = 'https://api.whop.com';
+const START = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/sign-in-start$/i;
+const CALLBACK = '/api/customer-auth/callback';
+const STATE_COOKIE = '__Host-mulch-customer-portal-state', SESSION_COOKIE = '__Host-mulch-customer-portal-auth';
+const FLOWS = 'mulch_customer_portal_auth_flows', SESSIONS = 'mulch_customer_portal_auth_sessions';
+const BINDING = 'store_id owner_id account_id shop_id shop_domain parent_account_id external_id app_id'.split(' ');
+const sha = s => createHash('sha256').update(s).digest('hex');
+const secret = () => randomBytes(32).toString('base64url');
+const token = s => typeof s === 'string' && /^[A-Za-z0-9_-]{43}$/.test(s);
+const nativeId = (s, prefix) => typeof s === 'string' && new RegExp(`^${prefix}_[A-Za-z0-9]{1,100}$`).test(s);
+const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && /^[a-f0-9]{64}$/.test(a) && /^[a-f0-9]{64}$/.test(b)
+  && timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+const same = (a, b, keys) => keys.every(k => String(a[k]) === String(b[k]));
+const denied = () => fail('customer_portal_auth_required', 'Current customer sign-in is required.', 401);
+const changed = () => fail('customer_portal_auth_binding_changed', 'Current store binding changed.', 409);
+const unavailable = () => fail('customer_portal_auth_unavailable', 'Customer sign-in is unavailable.', 503);
+const scopes = s => typeof s === 'string' && s.length <= 8000
+  && /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/.test(s) ? s.split(' ') : [];
+
+/** Standalone sign-in proof, not a portal capability or saved-card authority.
+ * No constructor I/O, installation, account attachment, refresh, provider writes,
+ * checkout, offer or enrollment dependency. fetcher is injectable for isolated tests. */
+export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher = globalThis.fetch } = {}) {
+  const key = env.MULCH_CUSTOMER_AUTH_KEY, origin = env.APP_ORIGIN;
+  let validOrigin = false;
+  try { const u = new URL(origin); validOrigin = u.protocol === 'https:' && u.origin === origin && !u.username && !u.password; } catch {}
+  const configured = env.MULCH_CUSTOMER_AUTH_ENABLED === 'yes' && env.MULCH_CUSTOMER_OAUTH_APP_ID === APP
+    && /^[a-fA-F0-9]{64}$/.test(key || '') && !/^0{64}$/.test(key) && validOrigin
+    && typeof pool?.query === 'function' && typeof models?.storeRow === 'function' && typeof fetcher === 'function';
+  const vault = configured ? new Vault(key) : null, identities = new WeakMap();
+  const flowFields = `id ${BINDING.join(' ')} cookie_hash state_hash nonce_hash policy_version private_ciphertext created_at expires_at consumed_at`.split(' ');
+  const sessionFields = `id flow_id ${BINDING.join(' ')} subject cookie_hash csrf_hash private_ciphertext created_at expires_at revoked_at`.split(' ');
+  async function ready() {
+    if (!configured) return false;
+    try {
+      const r = await pool.query(`SELECT EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=19)
+        AND to_regclass('${FLOWS}') IS NOT NULL AND to_regclass('${SESSIONS}') IS NOT NULL
+        AND to_regclass('mulch_merchant_whop_accounts') IS NOT NULL
+        AND to_regclass('mulch_portal_rate_limits') IS NOT NULL AS ready`);
+      if (r.rows[0]?.ready !== true) return false;
+      for (const [table, fields] of [[FLOWS, flowFields], [SESSIONS, sessionFields]]) {
+        await pool.query(`SELECT ${fields.join(',')} FROM ${table} LIMIT 0`);
+      }
+      return true;
+    } catch { return false; }
+  }
+  async function requireReady() { if (!(await ready())) unavailable(); }
+  function cookie(req, name) {
+    const values = typeof req.headers.cookie === 'string' ? req.headers.cookie.split(';').map(s => s.trim()).filter(s => s.startsWith(`${name}=`)) : [];
+    return values.length === 1 && token(values[0].slice(name.length + 1)) ? sha(values[0].slice(name.length + 1)) : null;
+  }
+  const setCookie = (name, value, seconds) => `${name}=${value}; Max-Age=${seconds}; Path=/; HttpOnly; Secure; SameSite=Lax`;
+  function exactOrigin(req) { if (req.headers.origin !== origin) fail('csrf_invalid', 'Exact application origin required.', 403); }
+  async function rateLimit(req, kind, limit) {
+    const address = String(req.socket?.remoteAddress || 'unknown').slice(0, 128);
+    const r = await pool.query(`INSERT INTO mulch_portal_rate_limits(key_hash,window_start,hits,expires_at)
+      VALUES($1,floor(extract(epoch FROM clock_timestamp())/60)::bigint,1,clock_timestamp()+interval '2 minutes')
+      ON CONFLICT(key_hash,window_start) DO UPDATE SET hits=LEAST(mulch_portal_rate_limits.hits+1,$2) RETURNING hits`,
+    [sha(`customer-portal-auth:${kind}:${address}`), limit + 1]);
+    if (!Number.isInteger(r.rows[0]?.hits)) unavailable();
+    if (r.rows[0].hits > limit) fail('customer_portal_auth_rate_limited', 'Too many sign-in requests.', 429);
+  }
+  async function fresh(storeId, expected) {
+    uuid(storeId);
+    const durable = (await pool.query('SELECT id,owner_id,shop_domain FROM mulch_app_stores WHERE id=$1', [storeId])).rows;
+    if (durable.length !== 1) changed();
+    const initial = durable[0]; uuid(initial.owner_id);
+    let store = await models.storeRow(initial.owner_id, storeId);
+    const checkStore = row => {
+      if (!row || row.id !== storeId || row.owner_id !== initial.owner_id || row.shop_domain !== initial.shop_domain || row.consent !== true) changed();
+      premium(row.plan);
+    };
+    checkStore(store);
+    // Look up by store alone: an owner change cannot hide the old child mapping.
+    const accounts = (await pool.query('SELECT * FROM mulch_merchant_whop_accounts WHERE store_id=$1', [storeId])).rows;
+    if (accounts.length !== 1) changed();
+    const a = accounts[0];
+    if (a.store_id !== storeId || a.owner_id !== store.owner_id || a.state !== 'bound' || !nativeId(a.account_id, 'biz')
+      || a.account_id === PARENT || a.parent_account_id !== PARENT || a.external_id !== `mulch-store:${storeId}`
+      || a.shop_domain !== store.shop_domain || !/^gid:\/\/shopify\/Shop\/[1-9][0-9]*$/.test(a.shop_id || '')
+      || a.app_origin !== origin || a.store_country !== store.country) changed();
+    const binding = { store_id: storeId, owner_id: store.owner_id, account_id: a.account_id, shop_id: a.shop_id,
+      shop_domain: a.shop_domain, parent_account_id: PARENT, external_id: a.external_id, app_id: APP };
+    if (expected && !same(binding, expected, BINDING)) changed();
+    store = await models.storeRow(initial.owner_id, storeId); checkStore(store);
+    return binding;
+  }
+  function open(row, kind) { try { return vault.open(row.private_ciphertext, `mulch-customer-portal-${kind}:${row.id}`); } catch { denied(); } }
+  async function native(path, accessToken, body) {
+    try {
+      const r = await fetcher(`${API}${path}`, { method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(15000),
+        headers: { Accept: 'application/json', ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      if (!r.ok) unavailable();
+      // Bound response reads even when the provider does not send Content-Length.
+      if (Number(r.headers?.get('content-length')) > 30000) unavailable();
+      const reader = r.body?.getReader(); if (!reader) unavailable();
+      const chunks = []; let size = 0;
+      try {
+        for (;;) { const { done, value } = await reader.read(); if (done) break; size += value.byteLength;
+          if (size > 30000) unavailable(); chunks.push(Buffer.from(value)); }
+      } finally { await reader.cancel().catch(() => {}); }
+      const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!result || typeof result !== 'object' || Array.isArray(result)) unavailable();
+      return result;
+    } catch { unavailable(); }
+  }
+  function error(res, e) {
+    send(res, e instanceof AppError ? e.status : 503, { error: e instanceof AppError ? e.code : 'customer_portal_auth_unavailable',
+      message: 'Customer sign-in could not be verified. No provider success is implied.' });
+  }
+  async function handleStart(req, res, url) {
+    const match = START.exec(url.pathname); if (!match) return false;
+    try {
+      await requireReady();
+      if (req.method !== 'POST' || url.search) fail('invalid_input', 'POST without query parameters required.', 400);
+      exactOrigin(req); await rateLimit(req, 'start', 20); uuid(match[1]);
+      const input = await readBody(req); object(input, ['accepted', 'policyVersion'], ['accepted', 'policyVersion']);
+      if (input.accepted !== true || input.policyVersion !== CUSTOMER_PORTAL_POLICY) fail('portal_consent_required', 'Explicit current policy acceptance required.', 400);
+      const binding = await fresh(match[1]), id = randomUUID(), value = secret(), state = secret(), verifier = secret(), nonce = secret();
+      const row = { id, ...binding, cookie_hash: sha(value), state_hash: sha(state), nonce_hash: sha(nonce), policy_version: CUSTOMER_PORTAL_POLICY,
+        private_ciphertext: vault.seal({ verifier, state, nonce }, `mulch-customer-portal-flow:${id}`) };
+      const keys = Object.keys(row);
+      await pool.query(`WITH stamp AS (SELECT clock_timestamp() AS at) INSERT INTO ${FLOWS}(${keys.join(',')},created_at,expires_at)
+        SELECT ${keys.map((_, i) => `$${i + 1}`).join(',')},at,at+interval '10 minutes' FROM stamp RETURNING *`, keys.map(k => row[k]));
+      res.setHeader('Set-Cookie', setCookie(STATE_COOKIE, value, 600));
+      const authorize = new URL(`${API}/oauth/authorize`);
+      for (const [k, v] of Object.entries({ response_type: 'code', client_id: APP, redirect_uri: origin + CALLBACK, scope: 'openid',
+        state, nonce, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' })) authorize.searchParams.set(k, v);
+      send(res, 200, { authorizeUrl: authorize.href }); return true;
+    } catch (e) { error(res, e); return true; }
+  }
+  async function maybeHandleCallback(req, res, url) {
+    if (url.pathname !== CALLBACK || typeof pool?.query !== 'function') return false;
+    // A lingering portal state cookie must NOT intercept a checkout's different
+    // valid state. Conversely our durable state (even consumed/expired) is ours,
+    // and a missing/wrong/duplicate cookie can never send it to checkout auth.
+    const states = url.searchParams.getAll('state'), hash = cookie(req, STATE_COOKIE);
+    let flow;
+    try {
+      const candidates = [...new Set(states.filter(token).slice(0, 100).map(sha))];
+      if (candidates.length) flow = (await pool.query(`SELECT * FROM ${FLOWS} WHERE state_hash=ANY($1::text[])`, [candidates])).rows[0];
+      if (!flow && hash && !states.some(token)) flow = (await pool.query(`SELECT * FROM ${FLOWS} WHERE cookie_hash=$1`, [hash])).rows[0];
+      if (!flow) return false;
+      await requireReady(); await rateLimit(req, 'callback', 30);
+      const keys = [...url.searchParams.keys()], state = url.searchParams.get('state'), code = url.searchParams.get('code');
+      if (req.method !== 'GET' || url.search.length > 4096 || keys.length !== 2 || !keys.includes('state') || !keys.includes('code')
+        || !token(state) || !/^[A-Za-z0-9_.~-]{1,2048}$/.test(code || '') || !equal(hash, flow.cookie_hash)
+        || !equal(sha(state), flow.state_hash) || flow.policy_version !== CUSTOMER_PORTAL_POLICY) denied();
+      await fresh(flow.store_id, flow);
+      // One atomic autocommitted claim, BEFORE exchange. Lost/uncertain outcomes
+      // are terminal; neither retries nor refreshes can reuse this state/code.
+      const consumed = (await pool.query(`UPDATE ${FLOWS} SET consumed_at=clock_timestamp()
+        WHERE id=$1 AND cookie_hash=$2 AND state_hash=$3 AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING *`,
+      [flow.id, hash, flow.state_hash])).rows[0];
+      if (!consumed) denied();
+      const data = open(consumed, 'flow');
+      if (!token(data.verifier) || !token(data.state) || !equal(sha(data.state), consumed.state_hash)
+        || !token(data.nonce) || !equal(sha(data.nonce), consumed.nonce_hash)) denied();
+      const result = await native('/oauth/token', null, { grant_type: 'authorization_code', client_id: APP, code_verifier: data.verifier,
+        code, redirect_uri: origin + CALLBACK });
+      if (typeof result.token_type !== 'string' || result.token_type.toLowerCase() !== 'bearer'
+        || typeof result.access_token !== 'string' || !/^[\x21-\x7e]{1,8000}$/.test(result.access_token)
+        || !Number.isFinite(result.expires_in) || result.expires_in <= 0
+        || (Object.hasOwn(result, 'scope') && !scopes(result.scope).includes('openid'))) denied();
+      // Whop's documented token response may omit scope. Only this exact openid
+      // exchange followed by successful native userinfo proves identification;
+      // an explicit narrowed/malformed grant is never ignored. No card authority.
+      const info = await native('/oauth/userinfo', result.access_token); if (!nativeId(info.sub, 'user')) denied();
+      await fresh(consumed.store_id, consumed);
+      const id = randomUUID(), value = secret(), csrf = secret();
+      const row = { id, flow_id: consumed.id, ...Object.fromEntries(BINDING.map(k => [k, consumed[k]])), subject: info.sub,
+        cookie_hash: sha(value), csrf_hash: sha(csrf), private_ciphertext: vault.seal({ accessToken: result.access_token, csrf, scopes: ['openid'] }, `mulch-customer-portal-session:${id}`) };
+      const fields = Object.keys(row), params = fields.map(k => row[k]);
+      params.push(consumed.consumed_at, Math.min(3600, result.expires_in));
+      const saved = (await pool.query(`WITH stamp AS (SELECT clock_timestamp() AS at), deadline AS
+        (SELECT at,LEAST(at+interval '1 hour',$${fields.length + 1}::timestamptz+$${fields.length + 2}::double precision*interval '1 second') AS expires FROM stamp)
+        INSERT INTO ${SESSIONS}(${fields.join(',')},created_at,expires_at)
+        SELECT ${fields.map((_, i) => `$${i + 1}`).join(',')},at,expires FROM deadline WHERE expires>at RETURNING *`, params)).rows[0];
+      if (!saved) denied();
+      res.setHeader('Set-Cookie', [setCookie(STATE_COOKIE, '', 0), setCookie(SESSION_COOKIE, value,
+        Math.max(1, Math.min(3600, Math.floor((new Date(saved.expires_at).getTime() - Date.now()) / 1000))))]);
+      res.writeHead(303, { Location: `/customer-portal/${consumed.store_id}`, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
+      res.end(); return true;
+    } catch (e) {
+      // With a proven flow, failures are ours. Without proof never hijack a
+      // checkout callback merely because a portal cookie was left in the browser.
+      if (!flow) return false;
+      error(res, e); return true;
+    }
+  }
+  async function sessionRow(req) {
+    const hash = cookie(req, SESSION_COOKIE); if (!hash) return null;
+    return (await pool.query(`SELECT * FROM ${SESSIONS} WHERE cookie_hash=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp()`, [hash])).rows[0] || null;
+  }
+  async function proof(req, expected) {
+    await requireReady(); object(expected, ['storeId'], ['storeId']); uuid(expected.storeId);
+    await rateLimit(req, 'read', 120);
+    const row = await sessionRow(req); if (!row || row.store_id !== expected.storeId || !nativeId(row.subject, 'user')) denied();
+    await fresh(row.store_id, row);
+    const data = open(row, 'session');
+    if (!token(data.csrf) || !equal(sha(data.csrf), row.csrf_hash) || typeof data.accessToken !== 'string'
+      || !/^[\x21-\x7e]{1,8000}$/.test(data.accessToken) || !Array.isArray(data.scopes) || !data.scopes.includes('openid')) denied();
+    const info = await native('/oauth/userinfo', data.accessToken); if (info.sub !== row.subject) denied();
+    await fresh(row.store_id, row);
+    const current = await sessionRow(req);
+    if (!current || !same(row, current, ['id', ...BINDING, 'subject', 'cookie_hash', 'csrf_hash', 'private_ciphertext', 'expires_at'])) denied();
+    return { row: current, data };
+  }
+  async function portalSession(req, expected) {
+    if (!configured) return { authenticated: false };
+    try {
+      const { row, data } = await proof(req, expected);
+      return { authenticated: true, csrfToken: data.csrf, expiresAt: new Date(row.expires_at).toISOString() };
+    } catch (e) {
+      if (e instanceof AppError && e.status === 429) throw e;
+      return { authenticated: false };
+    }
+  }
+  async function verify(req, expected) {
+    const { row } = await proof(req, expected);
+    const identity = Object.freeze({ verified: true, storeId: row.store_id, customerId: row.subject, expiresAt: new Date(row.expires_at).toISOString() });
+    identities.set(identity, { req, row }); return identity;
+  }
+  async function verifyCsrf(req, identity) {
+    try {
+      const original = identity && typeof identity === 'object' ? identities.get(identity) : null;
+      if (!original || original.req !== req || !equal(cookie(req, SESSION_COOKIE), original.row.cookie_hash)) return false;
+      exactOrigin(req);
+      if (!token(req.headers['x-mulch-customer-csrf']) || !equal(sha(req.headers['x-mulch-customer-csrf']), original.row.csrf_hash)) return false;
+      const { row } = await proof(req, { storeId: identity.storeId });
+      return same(row, original.row, ['id', ...BINDING, 'subject', 'cookie_hash', 'csrf_hash', 'private_ciphertext', 'expires_at']);
+    } catch { return false; }
+  }
+  return Object.freeze({ configured, ready, handleStart, maybeHandleCallback, portalSession, verify, verifyCsrf });
+}
+export default createCustomerPortalWhopAuth;

@@ -1,0 +1,369 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { createCustomerSubscriptions, customerSubscriptionTerms, matchesCustomerSubscriptionsPublic,
+  customerSubscriptionsSchemaReady, createCustomerSubscriptionProvider, CustomerSubscriptionPaymentAdapter } from '../src/customer-subscriptions.js';
+import { CUSTOMER_SUBSCRIPTION_SCOPES } from '../src/customer-subscriptions-provider.js';
+import { errorResponse } from '../src/security.js';
+import { WhopProvider, API_VERSION_DATE } from '../../fee-service/src/whop.js';
+import { FeeEngine } from '../../fee-service/src/engine.js';
+import { WhopPaymentAdapter } from '../../fee-service/src/whop-payment-adapter.js';
+import { Vault } from '../../fee-service/src/vault.js';
+import { POLICY_VERSION, FeeError } from '../../fee-service/src/policy.js';
+import { FakeProvider, money } from '../../fee-service/tests/fixtures.mjs';
+import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
+import { openOrderSnapshot, snapshotMac, verifyCapturedCheckout, buildShopperOrderPayload } from '../src/shopper-order-contract.js';
+
+// All data, credentials and provider replies in this file are isolated fixtures.
+// No database, native provider, credential lookup, activation or migration runs.
+const env = Object.freeze({ APP_ORIGIN: 'https://subscriptions.example.test', WHOP_ENVIRONMENT: 'production',
+  WHOP_PLATFORM_ACCOUNT_ID: MERCHANT_WHOP_PARENT, WHOP_API_KEY: 'SYNTHETIC_TEST_PAYMENT_ONLY',
+  MULCH_MERCHANT_WHOP_API_KEY: 'SYNTHETIC_TEST_ONBOARDING_ONLY', MULCH_BILLING_API_KEY: 'SYNTHETIC_TEST_BILLING_ONLY',
+  PAYLOAD_ENCRYPTION_KEY: '31'.repeat(32), MULCH_CUSTOMER_SUBSCRIPTIONS_ENABLED: 'yes', MULCH_SHOPPER_CHECKOUT_ENABLED: 'yes',
+  MULCH_TRANSACTION_FEES_ENABLED: 'yes', MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED: 'true', LIVE_PAYMENT_ACTIVATION_APPROVED: 'true',
+  TAX_INCLUSIVE_SANDBOX_VERIFIED: 'true', ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: 'true', BUYER_FEES_DISABLED_VERIFIED: 'true' });
+const clone = v => structuredClone(v);
+const vault = new Vault(env.PAYLOAD_ENCRYPTION_KEY);
+class TestProvider extends WhopProvider {
+  constructor() { super(env, () => assert.fail('Native HTTP must never run')); this.fixture = new FakeProvider(); this.reads = 0; }
+  quote(...args) { return this.fixture.quote(...args); }
+  async createPayment(...args) {
+    try { return await this.fixture.createPayment(...args); }
+    finally { for (const p of this.fixture.payments.values()) Object.assign(p, { member_id: 'mber_SyntheticBuyer', user: { id: 'user_SyntheticBuyer' } }); }
+  }
+  async payment(id) { this.reads++; return this.fixture.payment(id); }
+  applicationFee(...args) { return this.fixture.applicationFee(...args); }
+  async readProduct(id, accountId) { return { id, accountId, taxCodeId: 'ptc_Test', collectShippingAddress: true }; }
+}
+class Ledger {
+  constructor(store) { this.store = store; this.attempts = new Map(); this.captures = 0; }
+  async getStore() { return clone(this.store); }
+  async getAttempt(id) { return clone(this.attempts.get(id)); }
+  async start(storeId, key, requestHash, orderReference) {
+    const old = [...this.attempts.values()].find(a => a.command_key === key);
+    if (old) { if (old.request_hash !== requestHash) throw new FeeError('idempotency_conflict', 'Test conflict', 409); return { store: clone(this.store), attempt: clone(old), created: false }; }
+    if (this.store.pending_attempt_id) throw new FeeError('store_busy', 'Synthetic unresolved payment', 409);
+    const a = { id: randomUUID(), store_id: storeId, command_key: key, request_hash: requestHash, order_reference: orderReference,
+      status: 'quoting', refunded_minor: '0', policy_version: POLICY_VERSION };
+    this.attempts.set(a.id, a); this.store.pending_attempt_id = a.id; return { store: clone(this.store), attempt: clone(a), created: true };
+  }
+  async prepare(id, quote, tax, fee, ciphertext, expires) { Object.assign(this.attempts.get(id), { quote_id: quote, tax_minor: tax,
+    gross_minor: fee.grossMinor, fee_minor: fee.feeMinor, basis_points: fee.basisPoints, payload_ciphertext: ciphertext, quote_expires_at: expires, status: 'prepared' }); }
+  async claim(id) { const a = this.attempts.get(id); if (a.payment_id || a.status !== 'prepared') return null;
+    Object.assign(a, { first_submit_at: new Date().toISOString(), status: 'submitting' }); return clone({ ...a, replayed: false }); }
+  async submitted(id, paymentId) { const a = this.attempts.get(id); assert.ok(a.first_submit_at); if (a.payment_id && a.payment_id !== paymentId) throw new FeeError('payment_binding_conflict', 'Synthetic conflict', 409);
+    Object.assign(a, { payment_id: paymentId, status: 'pending', payload_ciphertext: null }); return clone(a); }
+  async unknown(id) { this.attempts.get(id).status = 'unknown'; }
+  async fail(id, issue) { const a = this.attempts.get(id); Object.assign(a, { status: 'failed', issue }); this.store.pending_attempt_id = null; return clone(a); }
+  async expirePayload(id) { return this.getAttempt(id); }
+  async capture(id, refunded) { const a = this.attempts.get(id); if (!a.counted_at) { this.captures++; a.counted_at = new Date().toISOString();
+    this.store.lifetime_minor = (BigInt(this.store.lifetime_minor) + BigInt(a.gross_minor)).toString(); this.store.earned_basis_points = Math.min(this.store.earned_basis_points, a.basis_points); }
+    a.refunded_minor = refunded; return clone(a); }
+  async recordActualFee(id, fee) { this.attempts.get(id).actual_fee_minor = fee; }
+  async settle(id, fee) { const a = this.attempts.get(id); Object.assign(a, { status: 'succeeded', actual_fee_minor: fee }); this.store.pending_attempt_id = null; return clone(a); }
+  async review(id, issue) { const a = this.attempts.get(id); Object.assign(a, { status: 'review', issue }); this.store.fee_review_required = true; return clone(a); }
+}
+
+function fixture() {
+  const storeId = randomUUID(), ownerId = randomUUID(), offerId = randomUUID(), shippingId = randomUUID(), reviewId = randomUUID();
+  const binding = { storeId, ownerId, shopDomain: 'synthetic-subscriptions.myshopify.com', shopId: 'gid://shopify/Shop/1',
+    parentAccountId: MERCHANT_WHOP_PARENT, accountId: 'biz_SyntheticChild', email: 'test-owner@example.test', registeredCountry: 'US' };
+  const appRow = { id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain, country: 'US', plan: 'premium', consent: true };
+  const input = { requestId: randomUUID(), items: [{ variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }],
+    billing: { email: 'synthetic-buyer@example.test', name: 'Synthetic Buyer', address: { country: 'US', state: 'CA', postal_code: '94105', city: 'Test City', line1: 'SYNTHETIC NONOPERATING ADDRESS' } },
+    shippingAddress: { country: 'US', state: 'CA', postal_code: '94105', city: 'Test City', line1: 'SYNTHETIC NONOPERATING ADDRESS' } };
+  const shipping = { id: shippingId, version: 1, status: 'configured', config: { currency: 'usd', zones: [{ country: 'US', rateMinor: '0', freeOverMinor: '0' }] } };
+  const approved = { id: reviewId, store_id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain, shop_id: binding.shopId,
+    account_id: binding.accountId, product_id: 'prod_Test', tax_code_id: 'ptc_Test', tax_mode: 'exclusive', allowed_variants: [input.items[0].variantId],
+    shipping_resource_id: shippingId, shipping_version: 1, expires_at: new Date(Date.now() + 3600000).toISOString(), approved_by: ownerId, enabled: true };
+  const offer = { id: offerId, store_id: storeId, kind: 'subscription-rule', version: 1, config: { name: 'Synthetic Catalog Subscription',
+    cadence: 'monthly', discountPercent: 0, trialDays: 0, productId: 'gid://shopify/Product/1', priceMinor: '10000', currency: 'usd', taxMode: 'exclusive' } };
+  const checkouts = new Map(), subscriptions = new Map(), cycles = new Map(), held = new Set(), queue = [], orders = [];
+  const provider = new TestProvider();
+  const ledger = new Ledger({ id: storeId, merchant_id: ownerId, shop_domain: binding.shopDomain, account_id: binding.accountId,
+    product_id: 'prod_Test', lifetime_minor: '4995000', earned_basis_points: 280 });
+  function createCheckout(clean = input) {
+    const id = randomUUID(), expiresAt = new Date(Date.now() + 600000).toISOString();
+    const catalog = { shop: { id: binding.shopId, domain: binding.shopDomain, currency: 'USD', taxesIncluded: false, taxShipping: true },
+      items: clone(clean.items), variants: [{ id: input.items[0].variantId, productId: offer.config.productId, title: 'Synthetic Product', priceMinor: '10000' }] };
+    const cart = { id, storeId, ownerId, shopDomain: binding.shopDomain, shopId: binding.shopId, accountId: binding.accountId,
+      parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: '10000', grossMinor: '10800', taxMinor: '800', overrideTaxType: 'exclusive',
+      productId: 'prod_Test', productVerified: true, taxVerified: true, locationVerified: true, billingAddress: clean.billing.address,
+      shippingAddress: clean.shippingAddress, expiresAt, reviewId };
+    const snapshot = { input: clone(clean), binding: clone(binding), review: clone(approved), catalog, config: { shipping: clone(shipping), plan: 'premium' }, cart };
+    const row = { id, store_id: storeId, owner_id: ownerId, account_id: binding.accountId, shop_id: binding.shopId, product_id: 'prod_Test',
+      provider: 'whop', environment: 'production', api_date: API_VERSION_DATE, parent_account_id: MERCHANT_WHOP_PARENT, payload_version: 1,
+      review_id: reviewId, price_minor: '10000', gross_minor: '10800', tax_minor: '800', tax_mode: 'exclusive', expires_at: expiresAt,
+      command_hash: null, snapshot_ciphertext: vault.seal(snapshot, `mulch-shopper-snapshot:${id}`) };
+    for (const [domain, value] of Object.entries({ binding: snapshot.binding, review: snapshot.review, catalog, config: snapshot.config })) row[domain === 'catalog' ? 'cart_hash' : `${domain}_hash`] = snapshotMac(env.PAYLOAD_ENCRYPTION_KEY, domain, value);
+    checkouts.set(id, row); return clone(row);
+  }
+  const initial = createCheckout();
+  const pool = { async connect() { return { query: pool.query, release() {} }; }, async query(sql, p = []) {
+    const q = sql.replace(/\s+/g, ' ').trim(); let rows = [];
+    if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL)/.test(q) || q.startsWith('SELECT pg_advisory_xact_lock')) return { rows };
+    if (q.includes('pg_try_advisory_lock')) { rows = [{ locked: !held.has(p[0]) }]; if (rows[0].locked) held.add(p[0]); }
+    else if (q.includes('pg_advisory_unlock')) held.delete(p[0]);
+    else if (q.includes('to_regclass')) rows = [{ migrations: 'm', subscriptions: 's', cycles: 'c', checkouts: 'ch', attempts: 'a', fees: 'f', accounts: 'ac', completion: 'co', orders: 'o' }];
+    else if (q.includes('FROM mulch_schema_migrations')) rows = [6, 7, 8, 9].map(version => ({ version }));
+    else if (q.startsWith('SELECT DISTINCT s.id')) rows = [...subscriptions.values()].filter(s => s.state === 'active' && Date.parse(s.next_renewal_at) <= Date.now()
+      || [...cycles.values()].some(c => c.subscription_id === s.id && ['submitting', 'pending', 'unknown'].includes(c.state) && c.reconcile_count < 12)).slice(0, 5).map(s => ({ id: s.id }));
+    else if (q.startsWith('SELECT s.id,c.id AS cycle_id')) {
+      for (const c of cycles.values()) { const s = subscriptions.get(c.subscription_id), a = [...ledger.attempts.values()].find(a => a.command_key === `mulch-checkout-${c.checkout_id}`);
+        if (s.account_id === p[0] && a && (a.payment_id === p[1] || a.id === p[2])) rows.push({ id: s.id, cycle_id: c.id, checkout_id: c.checkout_id }); }
+    }
+    else if (q.includes('FROM mulch_customer_subscriptions')) {
+      rows = [...subscriptions.values()].filter(s => q.includes('WHERE id=$1') ? s.id === p[0] : q.includes('customer_subject=$2') ? s.store_id === p[0] && s.customer_subject === p[1] && s.request_id === p[2] : s.store_id === p[0]);
+    }
+    else if (q.includes('FROM mulch_customer_subscription_cycles')) {
+      rows = [...cycles.values()].filter(c => q.includes('WHERE id=$1') ? c.id === p[0] : c.subscription_id === p[0] && (q.includes('cycle_number=$2') ? c.cycle_number === p[1] : c.submission_started_at && ['submitting', 'pending', 'unknown'].includes(c.state)));
+    }
+    else if (q.includes('FROM mulch_shopper_checkouts')) rows = [...checkouts.values()].filter(c => c.id === p[0]);
+    else if (q.includes('FROM mulch_fee_attempts')) rows = [...ledger.attempts.values()].filter(a => a.store_id === p[0] && a.command_key === p[1]);
+    else if (q.includes('FROM mulch_merchant_whop_accounts')) rows = [{ store_id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain, shop_id: binding.shopId,
+      parent_account_id: MERCHANT_WHOP_PARENT, account_id: binding.accountId, external_id: `mulch-store:${storeId}`, state: 'bound' }];
+    else if (q.includes('FROM mulch_app_stores')) rows = [{ id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain }];
+    else if (q.includes('FROM mulch_app_resources')) rows = p[0] === offerId ? [offer] : p[0] === shippingId ? [shipping] : [];
+    else if (q.includes('FROM mulch_app_consents')) rows = [{ id: randomUUID() }];
+    else if (q.startsWith('INSERT INTO mulch_customer_')) {
+      const match = /INSERT INTO (\w+)\(([^)]+)\) VALUES\(([^)]+)\)/.exec(q); assert.ok(match, q);
+      const keys = match[2].split(','), values = match[3].split(','); const row = Object.fromEntries(keys.map((k, i) => [k, values[i].startsWith('$') ? p[Number(values[i].slice(1)) - 1] : Number(values[i])]));
+      if (match[1] === 'mulch_customer_subscriptions') { row.terms = JSON.parse(row.terms); Object.assign(row, { state: 'enrolled', current_cycle: 0, next_renewal_at: null, canceled_at: null, issue: null }); subscriptions.set(row.id, row); }
+      else { Object.assign(row, { state: 'planned', reconcile_count: 0, checkout_id: row.checkout_id ?? null, submission_started_at: null, payment_id: null, attempt_id: null }); cycles.set(row.id, row); }
+      rows = [row];
+    }
+    else if (q.startsWith('UPDATE mulch_shopper_checkouts')) { const c = checkouts.get(p[0]); if (!c.command_hash) Object.assign(c, { engine_input_ciphertext: p[1], command_hash: p[2] }); }
+    else if (q.startsWith('UPDATE mulch_customer_subscription_cycles')) {
+      const c = cycles.get(p[0]); assert.ok(c, q);
+      if (q.includes('reconcile_count=reconcile_count+1')) c.reconcile_count++;
+      else if (q.includes('submission_started_at=clock_timestamp()')) { c.submission_started_at ??= new Date().toISOString(); c.state = 'submitting'; }
+      else if (q.includes('checkout_id=$2')) c.checkout_id ??= p[1];
+      else if (q.includes('payment_id=$3')) Object.assign(c, { attempt_id: p[1], payment_id: p[2], state: p[3] });
+      else if (q.includes("state='failed'")) Object.assign(c, { state: 'failed', attempt_id: p[1] });
+      else if (q.includes("state='paid'")) c.state = 'paid';
+      else if (q.includes("state='unknown'")) c.state = 'unknown';
+      else assert.fail(q);
+    }
+    else if (q.startsWith('UPDATE mulch_customer_subscriptions')) {
+      const s = subscriptions.get(p[0]); assert.ok(s, q);
+      if (q.includes("state='active'")) Object.assign(s, { state: 'active', issue: null, current_cycle: p[1], next_renewal_at: p[2] });
+      else if (q.includes("state='review'")) { if (!['canceled', 'failed', 'review'].includes(s.state)) Object.assign(s, { state: 'review', issue: p[1], next_renewal_at: null }); }
+      else if (q.includes("state='failed'")) { if (!['canceled', 'failed', 'review'].includes(s.state)) Object.assign(s, { state: 'failed', issue: 'payment_failed', next_renewal_at: null }); }
+      else if (q.includes("state='canceled'")) Object.assign(s, { state: 'canceled', next_renewal_at: null });
+      else if (q.includes('state=$2')) { s.state = p[1]; s.next_renewal_at = null; if (p[2]) s.canceled_at ??= new Date().toISOString(); }
+      else if (q.includes('current_cycle=$2')) s.current_cycle = p[1];
+      else assert.fail(q);
+    } else assert.fail(`Unmocked SQL: ${q}`);
+    return { rows: clone(rows), rowCount: rows.length };
+  } };
+  let customerSubject = 'user_SyntheticBuyer', setupSubject = customerSubject, scopes = true, access = true;
+  const customers = { async authenticate() { return { provider: 'whop', subject: customerSubject, accountId: binding.accountId, expiresAt: new Date(Date.now() + 600000).toISOString() }; } };
+  const subscriptionProvider = { paymentProvider: provider, guard() {}, async permissions(_account, actions) { return { data: actions.map(action => ({ action, granted: scopes })) }; },
+    async setupIntent(id) { return { id, account_id: binding.accountId, user: { id: setupSubject }, member_id: 'mber_SyntheticBuyer', status: 'succeeded', payment_method_id: 'payt_SyntheticCard', payment_method_type: 'card' }; },
+    async member(id) { return { id, account_id: binding.accountId, user: { id: setupSubject }, status: 'joined' }; } };
+  let authorityActive = false;
+  const nativeCounts = [];
+  function context() {
+    if (!access) throw new FeeError('subscription_required', 'Synthetic expired lease', 402);
+    const expiresAt = Date.now() + 24000;
+    const count = { reads: 0 }; nativeCounts.push(count);
+    const native = { shop: binding.shopDomain, shopId: binding.shopId, deadline: expiresAt, async read() { assert.ok(++count.reads <= 16, 'Preserve existing sixteen-read capability budget'); return { shop: { id: binding.shopId, myshopifyDomain: binding.shopDomain, currencyCode: 'USD', taxesIncluded: false, taxShipping: true },
+      nodes: [{ __typename: 'ProductVariant', id: input.items[0].variantId, price: '100.00', taxable: true, requiresComponents: false, inventoryItem: { requiresShipping: true },
+        product: { id: offer.config.productId, title: 'Synthetic Product', status: 'ACTIVE', requiresSellingPlan: false, sellingPlanGroups: { nodes: [] } } }] }; } };
+    const c = { row: clone(appRow), binding: { ...binding, expiresAt }, native }; c.assertCurrent = async () => { if (!access) throw new FeeError('subscription_required', 'Synthetic expired lease', 402); await native.read('query Identity'); return c; }; return c;
+  }
+  const authority = { async context() { return context(); }, async withStore(_id, work) {
+    assert.equal(authorityActive, false, 'Native Shopify store ownership lock is not reentrant'); authorityActive = true;
+    try { return await work(context()); } finally { authorityActive = false; }
+  } };
+  const review = { async current() { return clone(approved); }, async verify(_row, cart) { return { approved: true, storeId, ownerId, accountId: binding.accountId, shopId: binding.shopId,
+    productId: 'prod_Test', reference: `shopper-review:${cart.reviewId}`, expiresAt: approved.expires_at }; } };
+  const shopperCheckout = { configured: true, async rateLimit() {}, async authorize(id, token) { if (token !== 'SYNTHETIC_BUYER_CAPABILITY' || !checkouts.has(id)) throw new FeeError('not_found', 'Synthetic capability missing', 404); return clone(checkouts.get(id)); },
+    async create(_storeId, clean) { assert.equal(authorityActive, false, 'Concrete creator must acquire its own nonreentrant Shopify lock'); const old = [...checkouts.values()].find(c => openOrderSnapshot(c, env.PAYLOAD_ENCRYPTION_KEY).input.requestId === clean.requestId); return { id: old?.id ?? createCheckout(clean).id }; },
+    async pay(id, _token, value) { assert.equal(authorityActive, false, 'Concrete payer must acquire its own nonreentrant Shopify lock'); const row = checkouts.get(id), snapshot = openOrderSnapshot(row, env.PAYLOAD_ENCRYPTION_KEY);
+      const intent = { credential: value.confirmationToken, orderReference: `mulch-checkout:${id}`, priceMinor: snapshot.cart.priceMinor,
+        expectedGrossMinor: snapshot.cart.grossMinor, expectedTaxMinor: snapshot.cart.taxMinor, taxTreatment: snapshot.cart.overrideTaxType,
+        billingAddress: snapshot.cart.billingAddress, shippingAddress: snapshot.cart.shippingAddress };
+      row.command_hash = snapshotMac(env.PAYLOAD_ENCRYPTION_KEY, 'engine-command', intent);
+      return new FeeEngine({ repository: ledger, adapter: new WhopPaymentAdapter({ provider, env: { PUBLIC_APP_ORIGIN: env.APP_ORIGIN } }), vault })
+        .charge(storeId, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash }); } };
+  const shopperOrders = { async complete(id) { const row = checkouts.get(id), a = [...ledger.attempts.values()].find(a => a.command_key === `mulch-checkout-${id}`);
+    verifyCapturedCheckout(row, a, ledger.store); const payload = buildShopperOrderPayload(row, a, openOrderSnapshot(row, env.PAYLOAD_ENCRYPTION_KEY));
+    if (!orders.some(v => v.id === id)) orders.push({ id, payload }); return { state: 'recorded' }; } };
+  const options = { pool, env, models: { fees: { repository: ledger }, async storeRow() { return clone(appRow); } }, provider, shopperCheckout,
+    shopperOrders, customers, authority, review, subscriptionProvider, completion: { async enqueueCheckout(id) { queue.push(id); return true; } } };
+  const controller = createCustomerSubscriptions(options);
+  const req = { headers: { 'x-mulch-checkout-token': 'SYNTHETIC_BUYER_CAPABILITY' } };
+  const terms = customerSubscriptionTerms(offer, initial, openOrderSnapshot(initial, env.PAYLOAD_ENCRYPTION_KEY));
+  return { options, controller, provider, ledger, pool, appRow, binding, offer, initial, req, subscriptions, cycles, checkouts, orders, queue, terms, nativeCounts,
+    setCustomer(v) { customerSubject = v; }, setSetup(v) { setupSubject = v; }, setScopes(v) { scopes = v; }, setAccess(v) { access = v; } };
+}
+async function http(f, work) {
+  const server = createServer((req, res) => { const url = new URL(req.url, env.APP_ORIGIN); void f.controller.handle(req, res, url, {
+    session: { user: { id: f.appRow.owner_id } }, row: f.appRow }).then(handled => { if (!handled) res.writeHead(404).end(); }).catch(error => errorResponse(res, error)); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const request = async (path, { method = 'GET', body, headers = {} } = {}) => {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method, headers: { Origin: env.APP_ORIGIN,
+      'x-mulch-checkout-token': 'SYNTHETIC_BUYER_CAPABILITY', ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: r.status, data: await r.json() };
+  };
+  try { return await work(request); } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+}
+async function enroll(f, request) {
+  const terms = await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers/${f.offer.id}`); assert.equal(terms.status, 200);
+  const body = { requestId: randomUUID(), checkoutId: f.initial.id, offerId: f.offer.id, setupIntentId: 'sint_SyntheticSetup', termsHash: terms.data.termsHash, accepted: true, allowOffSession: true };
+  const result = await request('/api/customer-subscriptions/enrollments', { method: 'POST', body }); assert.equal(result.status, 201, JSON.stringify(result));
+  return { id: result.data.id, body, result };
+}
+async function started(f, request) { const enrollment = await enroll(f, request); const result = await request(`/api/customer-subscriptions/${enrollment.id}/start`, { method: 'POST', body: { confirmationToken: 'ctok_SyntheticBuyer' } });
+  assert.equal(result.status, 200); assert.equal(result.data.state, 'active', JSON.stringify(result)); return enrollment; }
+
+test('unconfigured construction, worker and unknown paths do no provider/database work', async () => {
+  let calls = 0; const c = createCustomerSubscriptions({ pool: { query() { calls++; throw Error('private database secret'); } } });
+  assert.equal(c.configured, false); assert.equal(c.startWorker(), false); assert.equal(await c.ready(), false); assert.equal(await c.drain(), 0);
+  assert.equal(await c.handle({}, {}, new URL('https://example.test/api/unrelated')), false); assert.equal(calls, 0); await c.stopWorker();
+});
+test('public matcher is limited to supported namespace paths', () => {
+  for (const path of ['/api/stores/1/customer-subscriptions', '/api/shopper/checkouts/1', '/api/customer-portal', '/api/customer-subscriptions/1/refund', '/api/customer-subscriptions/1/resume']) assert.equal(matchesCustomerSubscriptionsPublic(path), false);
+  for (const path of ['/api/customer-subscriptions/enrollments', '/api/customer-subscriptions/1', '/api/customer-subscriptions/1/cancel', '/api/customer-subscriptions/checkouts/1/offers/2']) assert.equal(matchesCustomerSubscriptionsPublic(path), true);
+});
+test('missing optional schema fails closed without selecting subscription tables', async () => {
+  let queries = 0; assert.equal(await customerSubscriptionsSchemaReady({ async query(sql) { queries++; assert.ok(sql.includes('to_regclass')); return { rows: [{}] }; } }), false); assert.equal(queries, 1);
+});
+test('terms are immutable exact catalog money with no trial, discounts or fake native renewal claim', () => {
+  const f = fixture(); assert.equal(f.terms.grossMinor, '10800'); assert.equal(f.terms.billingPeriodDays, 30); assert.equal(f.terms.failedPaymentRetries, false);
+  for (const change of [{ discountPercent: 5 }, { trialDays: 7 }, { priceMinor: '9000' }]) { const offer = clone(f.offer); Object.assign(offer.config, change); assert.throws(() => customerSubscriptionTerms(offer, f.initial, openOrderSnapshot(f.initial, env.PAYLOAD_ENCRYPTION_KEY))); }
+});
+test('real shared engine enrolls, verifies initial payment/order and charges whole crossing renewal at lower rate', async () => {
+  const f = fixture(); await http(f, async request => {
+    const { id } = await started(f, request); assert.equal(f.provider.fixture.chargeCount, 1); assert.equal(f.ledger.captures, 1);
+    const first = [...f.ledger.attempts.values()][0]; assert.equal(first.basis_points, 150); assert.equal(first.fee_minor, '162');
+    f.ledger.store.lifetime_minor = '24995000'; f.subscriptions.get(id).next_renewal_at = new Date(Date.now() - 1000).toISOString();
+    const result = await f.controller.processSubscription(id); assert.equal(result.state, 'active', JSON.stringify(result)); assert.equal(result.currentCycle, 1);
+    assert.equal(f.provider.fixture.chargeCount, 2); const second = [...f.ledger.attempts.values()][1]; assert.equal(second.basis_points, 50); assert.equal(second.fee_minor, '54');
+    const body = f.provider.fixture.paymentCalls[1].body; assert.equal(body.off_session, true); assert.equal(body.member_id, 'mber_SyntheticBuyer');
+    assert.equal(body.payment_method_id, 'payt_SyntheticCard'); assert.equal(Object.hasOwn(body, 'confirmation_token'), false);
+    assert.equal(f.orders.length, 2); assert.equal(f.orders[1].payload.options.inventoryBehaviour, 'DECREMENT_OBEYING_POLICY');
+    assert.equal(f.orders[1].payload.order.transactions[0].amountSet.shopMoney.amount, '108.00'); assert.ok(f.queue.length >= 2);
+    await f.controller.processSubscription(id); assert.equal(f.provider.fixture.chargeCount, 2); assert.equal(f.ledger.captures, 2);
+  });
+});
+test('enrollment replay is idempotent after cart expiry and changed command is rejected', async () => {
+  const f = fixture(); await http(f, async request => { const e = await enroll(f, request); f.checkouts.get(f.initial.id).expires_at = new Date(0).toISOString();
+    const replay = await request('/api/customer-subscriptions/enrollments', { method: 'POST', body: e.body }); assert.equal(replay.status, 201); assert.equal(replay.data.id, e.id); assert.equal(f.subscriptions.size, 1);
+    const bad = await request('/api/customer-subscriptions/enrollments', { method: 'POST', body: { ...e.body, setupIntentId: 'sint_Changed' } }); assert.equal(bad.status, 409); assert.equal(f.provider.fixture.chargeCount, 0); });
+});
+test('genuine subject/setup/account binding and scope denials never enroll or charge', async () => {
+  for (const scenario of ['subject', 'scope']) { const f = fixture(); await http(f, async request => {
+    const terms = await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers/${f.offer.id}`);
+    if (scenario === 'subject') f.setSetup('user_OtherCustomer'); else f.setScopes(false);
+    const result = await request('/api/customer-subscriptions/enrollments', { method: 'POST', body: { requestId: randomUUID(), checkoutId: f.initial.id, offerId: f.offer.id,
+      setupIntentId: 'sint_SyntheticSetup', termsHash: terms.data.termsHash, accepted: true, allowOffSession: true } });
+    assert.ok([409, 503].includes(result.status)); assert.equal(f.subscriptions.size, 0); assert.equal(f.provider.fixture.chargeCount, 0);
+  }); }
+});
+test('customer read/cancel/pause require genuine durable subject, not email-only possession', async () => {
+  const f = fixture(); await http(f, async request => { const { id } = await started(f, request); f.setCustomer('user_ForeignBuyer');
+    assert.equal((await request(`/api/customer-subscriptions/${id}`)).status, 404);
+    assert.equal((await request(`/api/customer-subscriptions/${id}/cancel`, { method: 'POST', body: { confirmed: true } })).status, 404);
+    f.setCustomer('user_SyntheticBuyer'); assert.equal((await request(`/api/customer-subscriptions/${id}/pause`, { method: 'POST', body: { confirmed: true } })).data.state, 'paused');
+    await f.controller.drain(); assert.equal(f.provider.fixture.chargeCount, 1);
+    assert.equal((await request(`/api/customer-subscriptions/${id}/cancel`, { method: 'POST', body: { confirmed: true } })).data.state, 'canceled');
+  });
+});
+test('ambiguous renewal is never reposted; verified payment event binds original truth and completes once', async () => {
+  const f = fixture(); await http(f, async request => { const { id } = await started(f, request);
+    f.subscriptions.get(id).next_renewal_at = new Date(Date.now() - 500).toISOString(); f.provider.fixture.failOnce = true;
+    await f.controller.processSubscription(id); assert.equal(f.provider.fixture.chargeCount, 2);
+    const a = [...f.ledger.attempts.values()][1], native = [...f.provider.fixture.payments.values()][1]; assert.equal(a.payment_id, undefined);
+    await f.controller.processSubscription(id); assert.equal(f.provider.fixture.paymentCalls.length, 2);
+    const result = await f.controller.paymentEvent({ type: 'payment.succeeded', paymentId: native.id, accountId: f.binding.accountId, attemptId: a.id, storeId: f.appRow.id });
+    assert.equal(result.state, 'active'); assert.equal(f.ledger.captures, 2); assert.equal(f.orders.length, 2);
+    await f.controller.paymentEvent({ type: 'payment.succeeded', paymentId: native.id, accountId: f.binding.accountId, attemptId: a.id, storeId: f.appRow.id });
+    assert.equal(f.provider.fixture.paymentCalls.length, 2); assert.equal(f.ledger.captures, 2);
+  });
+});
+test('event notification never substitutes for native original account, quote or metadata truth', async () => {
+  const f = fixture(); await http(f, async request => { const { id } = await started(f, request); f.subscriptions.get(id).next_renewal_at = new Date(Date.now() - 500).toISOString(); f.provider.fixture.failOnce = true;
+    await f.controller.processSubscription(id); const a = [...f.ledger.attempts.values()][1], p = [...f.provider.fixture.payments.values()][1]; p.account_id = 'biz_ForeignChild';
+    await assert.rejects(() => f.controller.paymentEvent({ type: 'payment.succeeded', paymentId: p.id, accountId: f.binding.accountId, attemptId: a.id }), e => e.code === 'customer_subscription_identity_changed');
+    assert.equal(a.payment_id, undefined); assert.equal(f.ledger.captures, 1); assert.equal(f.orders.length, 1);
+  });
+});
+test('failed renewal is terminal with no retries or dunning', async () => {
+  const f = fixture(); await http(f, async request => { const { id } = await started(f, request); f.subscriptions.get(id).next_renewal_at = new Date(Date.now() - 500).toISOString();
+    const original = f.provider.createPayment.bind(f.provider); f.provider.createPayment = async (...args) => { const p = await original(...args); p.status = 'uncollectible'; p.paid_at = null; return p; };
+    const result = await f.controller.processSubscription(id); assert.equal(result.state, 'failed'); assert.equal(f.provider.fixture.chargeCount, 2);
+    await f.controller.processSubscription(id); await f.controller.drain(); assert.equal(f.provider.fixture.paymentCalls.length, 2); assert.equal(f.orders.length, 1);
+  });
+});
+test('fee collection mismatch and expired merchant authority fail closed before any future renewal', async () => {
+  for (const mode of ['fee', 'access']) { const f = fixture(); await http(f, async request => { const { id } = await started(f, request); f.subscriptions.get(id).next_renewal_at = new Date(Date.now() - 500).toISOString();
+    if (mode === 'fee') f.provider.fixture.feeDifference = 1n; else f.setAccess(false);
+    await f.controller.processSubscription(id); assert.equal(f.subscriptions.get(id).state, 'review');
+    const calls = f.provider.fixture.paymentCalls.length; await f.controller.drain(); assert.equal(f.provider.fixture.paymentCalls.length, calls); assert.equal(calls, mode === 'fee' ? 2 : 1);
+  }); }
+});
+test('HTTP origin, consent, Premium and error sanitation gates remain explicit', async () => {
+  const f = fixture(); await http(f, async request => {
+    const result = await request('/api/customer-subscriptions/enrollments', { method: 'POST', body: {}, headers: { Origin: 'https://foreign.example.test' } }); assert.equal(result.status, 403);
+    const bad = await request('/api/customer-subscriptions/enrollments', { method: 'POST', body: { requestId: randomUUID(), checkoutId: f.initial.id, offerId: f.offer.id, setupIntentId: 'sint_SyntheticSetup', termsHash: '1'.repeat(64), accepted: false, allowOffSession: true } }); assert.equal(bad.status, 400);
+    f.appRow.plan = 'standard'; const status = await request(`/api/stores/${f.appRow.id}/customer-subscriptions`); assert.equal(status.status, 403);
+    assert.equal(f.provider.fixture.chargeCount, 0);
+  });
+});
+test('all existing payment approval flags and dedicated key isolation are required', async () => {
+  const f = fixture(); for (const change of [{ WHOP_ENVIRONMENT: 'sandbox' }, { WHOP_API_KEY: env.MULCH_BILLING_API_KEY }, { PAYLOAD_ENCRYPTION_KEY: '0'.repeat(64) },
+    ...['LIVE_PAYMENT_ACTIVATION_APPROVED', 'TAX_INCLUSIVE_SANDBOX_VERIFIED', 'ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE', 'BUYER_FEES_DISABLED_VERIFIED'].map(k => ({ [k]: 'false' }))]) {
+    const c = createCustomerSubscriptions({ ...f.options, env: { ...env, ...change } }); assert.equal(c.configured, false); assert.equal(await c.ready(), false);
+  }
+});
+test('pinned helper only issues scoped GET reads and cannot silently switch provider credentials', async () => {
+  const p = new TestProvider(), calls = []; const helper = createCustomerSubscriptionProvider({ paymentProvider: p, env, fetcher: async (url, init) => { calls.push({ url, init }); return { ok: true, async json() { return { data: [] }; } }; } });
+  await helper.permissions('biz_SyntheticChild', CUSTOMER_SUBSCRIPTION_SCOPES); await helper.setupIntent('sint_SyntheticSetup'); await helper.member('mber_SyntheticBuyer');
+  assert.equal(calls.length, 3); assert.ok(calls.every(c => c.init.method === 'GET' && c.init.headers['Api-Version-Date'] === API_VERSION_DATE));
+  await assert.rejects(() => helper.permissions(MERCHANT_WHOP_PARENT, CUSTOMER_SUBSCRIPTION_SCOPES));
+  const other = createCustomerSubscriptionProvider({ paymentProvider: p, env: { ...env, WHOP_API_KEY: 'DIFFERENT_TEST_ONLY' }, fetcher: () => assert.fail('Must not call') }); await assert.rejects(() => other.member('mber_SyntheticBuyer'));
+});
+test('saved-method adapter cannot introduce arbitrary credentials or use email as identity', () => {
+  const adapter = new CustomerSubscriptionPaymentAdapter({ provider: null });
+  for (const credential of ['ctok_WrongMode', { email: 'buyer@example.test' }, { memberId: 'mber_Buyer', paymentMethodId: 'payt_Card', offSession: 'true' }]) assert.throws(() => adapter.validateIntent({ credential }));
+});
+test('additive migration pins durable identities, immutable terms, finite cycles and deletion protection', async () => {
+  const sql = await readFile(new URL('../migrations/009_customer_subscriptions.sql', import.meta.url), 'utf8');
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS mulch_customer_subscriptions/); assert.match(sql, /UNIQUE\(store_id,customer_subject,request_id\)/);
+  assert.match(sql, /CHECK \(reconcile_count BETWEEN 0 AND 12\)/); assert.match(sql, /CHECK \(cycle_number BETWEEN 0 AND 120\)/);
+  assert.match(sql, /BEFORE UPDATE OR DELETE/); assert.match(sql, /ON DELETE RESTRICT/); assert.doesNotMatch(sql, /GRANT |TRUNCATE |DELETE FROM|ALTER TABLE mulch_(fee|shopper)/i);
+});
+
+test('pending initial payment reaches bounded review without any payment retry', async () => {
+  const f = fixture(); f.provider.fixture.pending = true;
+  await http(f, async request => {
+    const { id } = await enroll(f, request);
+    const result = await request(`/api/customer-subscriptions/${id}/start`, { method: 'POST', body: { confirmationToken: 'ctok_SyntheticBuyer' } });
+    assert.equal(result.status, 200); assert.equal(result.data.state, 'enrolled');
+    for (let i = 0; i < 12; i++) await f.controller.processSubscription(id);
+    assert.equal(f.subscriptions.get(id).state, 'review'); assert.equal(f.subscriptions.get(id).issue, 'reconciliation_exhausted');
+    assert.equal([...f.cycles.values()][0].reconcile_count, 12); assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(f.orders.length, 0);
+  });
+});
+test('canceling an in-flight payment stops future cycles but still completes the paid original order', async () => {
+  const f = fixture(); f.provider.fixture.pending = true;
+  await http(f, async request => {
+    const { id } = await enroll(f, request);
+    await request(`/api/customer-subscriptions/${id}/start`, { method: 'POST', body: { confirmationToken: 'ctok_SyntheticBuyer' } });
+    assert.equal((await request(`/api/customer-subscriptions/${id}/cancel`, { method: 'POST', body: { confirmed: true } })).data.state, 'canceling');
+    const payment = [...f.provider.fixture.payments.values()][0]; payment.status = 'paid'; payment.paid_at = new Date().toISOString();
+    const result = await f.controller.processSubscription(id); assert.equal(result.state, 'canceled'); assert.equal(f.orders.length, 1);
+    assert.equal(result.nextRenewalAt, null); await f.controller.drain(); assert.equal(f.provider.fixture.paymentCalls.length, 1);
+  });
+});
+test('missed renewal window never produces catchup charges or resets earned rates', async () => {
+  const f = fixture(); await http(f, async request => {
+    const { id } = await started(f, request); f.subscriptions.get(id).next_renewal_at = new Date(Date.now() - 2 * 86400000).toISOString();
+    const result = await f.controller.processSubscription(id); assert.equal(result.state, 'review'); assert.equal(result.issue, 'missed_renewal_window');
+    assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(f.ledger.store.earned_basis_points, 150);
+  });
+});

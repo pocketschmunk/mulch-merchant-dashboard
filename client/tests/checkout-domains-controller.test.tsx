@@ -1,0 +1,90 @@
+import * as React from 'react';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { Requester } from '../src/lib/api';
+import { loadCheckoutDomains, mutateCheckoutDomains, checkoutDomainIsCurrent, parseCheckoutDomainsStatus,
+  createCheckoutDomainShopperApi, CHECKOUT_DOMAIN_BUYER_POLICY } from '../src/lib/checkout-domains';
+import { CheckoutDomainsPanel } from '../src/pages/CheckoutDomains';
+const storeId = '123e4567-e89b-42d3-a456-426614174000';
+const domainId = '123e4567-e89b-42d3-a456-426614174001';
+const checkoutId = '123e4567-e89b-42d3-a456-426614174002';
+const hostname = 'checkout.domain-merchant.com';
+const origin = `https://${hostname}`;
+const value = { storeId, sourceImplemented: true, nativeVerified: false, configured: true, schemaReady: true, available: false, registrationApproved: false,
+  message: 'PRIVATE_PROVIDER_MESSAGE', domain: { id: domainId, hostname, state: 'pending', verified: false, available: false, issue: null,
+    instructions: { ownership: { type: 'TXT', name: `_mulch-checkout.${hostname}`, value: `mulch-checkout-v1=${domainId}:${'A'.repeat(43)}` },
+      routing: { type: 'CNAME', name: hostname, value: 'mulch-domain-runtime.onrender.com' }, removeAAAA: true, proxyMode: 'DNS only' },
+    lastCheckedAt: null, verificationExpiresAt: null, ssl: { healthy: false, validFrom: null, expiresAt: null }, checkoutUrl: null } };
+const apiReturning = (data: unknown): Requester => async <T,>() => data as T;
+
+test('domain API issues only exact selected-store operations with CSRF and explicit confirmation', async () => {
+  const calls: unknown[] = [];
+  const api: Requester = async <T,>(path: string, options?: unknown) => { calls.push({ path, options }); return value as T; };
+  const status = await loadCheckoutDomains(api, storeId); assert.doesNotMatch(status.message, /PRIVATE_PROVIDER/);
+  await mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'claim', hostname);
+  await mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'verify');
+  await mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'disable');
+  assert.deepEqual(calls, [
+    { path: `/api/stores/${storeId}/checkout-domain`, options: undefined },
+    { path: `/api/stores/${storeId}/checkout-domain/claim`, options: { method: 'POST', csrf: 'isolated-csrf', body: { hostname, confirmed: true } } },
+    { path: `/api/stores/${storeId}/checkout-domain/verify`, options: { method: 'POST', csrf: 'isolated-csrf', body: {} } },
+    { path: `/api/stores/${storeId}/checkout-domain/disable`, options: { method: 'POST', csrf: 'isolated-csrf', body: { confirmed: true } } }
+  ]);
+  await assert.rejects(mutateCheckoutDomains(api, storeId, '', 'verify'));
+  await assert.rejects(mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'claim', 'https://unrelated.com'));
+});
+test('foreign stores malformed snapshots and unearned availability fail closed', async () => {
+  for (const patch of [{ storeId: domainId }, { available: 'true' }, { domain: { ...value.domain, hostname: 'https://private.com' } },
+    { available: true, nativeVerified: true }, { domain: { ...value.domain, checkoutUrl: 'https://attacker.com/checkout' } },
+    { domain: { ...value.domain, instructions: { ...value.domain.instructions, routing: { type: 'CNAME', name: hostname, value: 'unrelated.com' } } } },
+    { domain: { ...value.domain, instructions: { ...value.domain.instructions, ownership: { ...value.domain.instructions.ownership, value: `mulch-checkout-v1=${storeId}:${'A'.repeat(43)}` } } } }]) {
+    await assert.rejects(loadCheckoutDomains(apiReturning({ ...value, ...patch }), storeId));
+  }
+});
+test('expired verification or failed refresh does not render a live checkout link', () => {
+  const status = parseCheckoutDomainsStatus(value, storeId);
+  const pending = renderToStaticMarkup(<CheckoutDomainsPanel status={status} csrfAvailable onVerify={() => {}} />);
+  assert.match(pending, /Verify DNS and SSL/); assert.match(pending, /TXT ownership/); assert.match(pending, /CNAME routing/);
+  assert.match(pending, /No domain purchase/); assert.doesNotMatch(pending, /Open verified checkout domain|PRIVATE_PROVIDER_MESSAGE/);
+  const expired = { ...status, nativeVerified: true, available: true, domain: { ...status.domain!, state: 'verified' as const, verified: true, available: true,
+    verificationExpiresAt: new Date(Date.now() - 60000).toISOString(), checkoutUrl: `${origin}/checkout`, ssl: { healthy: true, validFrom: new Date(0).toISOString(), expiresAt: new Date(Date.now() + 86400000).toISOString() } } };
+  assert.equal(checkoutDomainIsCurrent(expired), false);
+  assert.doesNotMatch(renderToStaticMarkup(<CheckoutDomainsPanel status={expired} />), /Open verified checkout domain/);
+  const live = { ...expired, domain: { ...expired.domain, verificationExpiresAt: new Date(Date.now() + 300000).toISOString() } };
+  assert.equal(checkoutDomainIsCurrent(live), true);
+  assert.match(renderToStaticMarkup(<CheckoutDomainsPanel status={live} />), /Open verified checkout domain/);
+  assert.doesNotMatch(renderToStaticMarkup(<CheckoutDomainsPanel status={live} error="Failed status request" />), /Open verified checkout domain/);
+});
+test('unclaimed domain page requires permanent-claim confirmation and contains no draft-save or payment controls', () => {
+  const empty = parseCheckoutDomainsStatus({ ...value, domain: null }, storeId);
+  const html = renderToStaticMarkup(<CheckoutDomainsPanel status={empty} csrfAvailable onClaim={() => {}} />);
+  assert.match(html, /No custom domain has been supplied/); assert.match(html, /Claim domain/);
+  assert.match(html, /remain reserved to this store/); assert.match(html, /Your storefront domain stays on Shopify/);
+  assert.doesNotMatch(html, /Save draft|Pay now|Refund|Transfer|Purchase domain/);
+});
+test('domain shopper adapter reuses existing validators, never stores credentials, and denies creation without genuine explicit consent', async () => {
+  const calls: { path: string; init: RequestInit | undefined }[] = [];
+  const fetcher: typeof fetch = async (input, init) => { calls.push({ path: String(input), init });
+    return Response.json({ storeId, hostname, buyerPolicyVersion: CHECKOUT_DOMAIN_BUYER_POLICY,
+      storeName: 'Isolated fixture store', sourceImplemented: true, paymentsEnabled: false, schemaReady: true }); };
+  const api = createCheckoutDomainShopperApi({ fetcher, origin }); const signal = new AbortController().signal;
+  assert.equal((await api.store(storeId, signal)).paymentsEnabled, false); assert.equal(calls[0].path, '/api/checkout-domain/store');
+  assert.equal(calls[0].init?.credentials, 'omit'); assert.equal(calls[0].init?.redirect, 'error');
+  const cart = { requestId: checkoutId, items: [{ variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }] };
+  const address = { country: 'US', state: 'NY', postal_code: '10001', city: 'New York', line1: '1 Isolated Test St' };
+  const billing = { email: 'buyer@domain-merchant.com', name: 'Isolated fixture buyer', address };
+  await assert.rejects(api.create(storeId, cart, billing, address, undefined, signal), /Explicit buyer checkout consent/);
+  assert.equal(calls.length, 1);
+  const allowed = createCheckoutDomainShopperApi({ fetcher, origin, isBuyerConsentAccepted: () => true });
+  // The deliberate mock response is not a checkout: native summary validation
+  // still rejects it, while we inspect the correctly wrapped consent request.
+  await assert.rejects(allowed.create(storeId, cart, billing, address, undefined, signal));
+  assert.equal(calls[1].path, '/api/checkout-domain/checkouts');
+  const body = JSON.parse(calls[1].init!.body as string);
+  assert.deepEqual(body.consent, { accepted: true, policyVersion: CHECKOUT_DOMAIN_BUYER_POLICY });
+  assert.equal(body.checkout.requestId, checkoutId); assert.equal('storeId' in body, false);
+  const foreign = createCheckoutDomainShopperApi({ fetcher: async () => Response.json({ storeId: domainId, hostname,
+    buyerPolicyVersion: CHECKOUT_DOMAIN_BUYER_POLICY }), origin });
+  await assert.rejects(foreign.store(storeId, signal));
+});

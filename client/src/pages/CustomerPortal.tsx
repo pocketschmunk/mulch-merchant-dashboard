@@ -1,0 +1,221 @@
+import * as React from 'react';
+import { createCustomerPortalClient, customerPortalPolicy, CustomerPortalError, readCustomerPortalAccessFragment } from '../lib/customer-portal';
+import type { PendingPortalAction, PortalAction, PortalAddress, PortalDelivery, PortalSession, PortalSubscription, PortalTransport } from '../lib/customer-portal';
+import { Field, Notice, Panel } from '../components/UI';
+import type { Requester } from '../lib/api';
+
+const blankAddress: PortalAddress = { name: '', line1: '', line2: '', city: '', region: '', postalCode: '', country: '' };
+const errorText = (error: unknown) => error instanceof CustomerPortalError ? error.message : 'The operation could not be confirmed. Keep the same action request; do not submit a duplicate.';
+
+/** Mount at /customer-portal/:storeId, outside merchant dashboard auth. No email or
+ * membership ID input is an authorization mechanism. Capabilities live in memory,
+ * never URL queries, cookies, localStorage, telemetry or native billing links. */
+export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf }: { storeId: string; transport?: PortalTransport; customerSignInCsrf?: string }) {
+  const client = React.useMemo(() => createCustomerPortalClient(storeId, transport), [storeId, transport]);
+  const identity = React.useRef({ storeId, client, generation: 0 });
+  if (identity.current.storeId !== storeId || identity.current.client !== client) identity.current = { storeId, client, generation: identity.current.generation + 1 };
+  const [access, setAccess] = React.useState(() => typeof window === 'undefined' ? '' : readCustomerPortalAccessFragment(window.location));
+  const [accepted, setAccepted] = React.useState(false);
+  const [loaded, setLoaded] = React.useState<{ storeId: string; client: typeof client; session: PortalSession; subscriptions: PortalSubscription[]; nativeVerified: boolean } | null>(null);
+  const [selected, setSelected] = React.useState('');
+  const [deliveries, setDeliveries] = React.useState<PortalDelivery[]>([]);
+  const [pending, setPending] = React.useState<PendingPortalAction | null>(null);
+  const [action, setAction] = React.useState<PortalAction | null>(null);
+  const [confirmed, setConfirmed] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const [message, setMessage] = React.useState('');
+  const accessStore = React.useRef(storeId);
+  const display = loaded?.storeId === storeId && loaded.client === client ? loaded : null;
+  const subscription = display?.subscriptions.find(value => value.id === selected);
+  const bound = () => ({ ...identity.current });
+  const current = (scope: ReturnType<typeof bound>) => scope.storeId === identity.current.storeId && scope.client === identity.current.client && scope.generation === identity.current.generation;
+
+  React.useEffect(() => {
+    // Remove the secret BEFORE sending any network requests. StrictMode does not
+    // automatically consume a single-use access link: exchange is user-triggered.
+    if (accessStore.current !== storeId) {
+      accessStore.current = storeId;
+      setAccess(typeof window === 'undefined' ? '' : readCustomerPortalAccessFragment(window.location));
+      setAccepted(false);
+    }
+    if (typeof window !== 'undefined' && window.location.hash) window.history.replaceState(null, '', window.location.pathname);
+    setLoaded(null); setSelected(''); setDeliveries([]); setPending(null); setAction(null); setConfirmed(false); setError(''); setMessage(''); setBusy(false);
+    return () => { identity.current.generation++; };
+  }, [storeId, client]);
+
+  async function enter(signIn = false) {
+    if (!accepted || busy || (!signIn && !access)) return;
+    const scope = bound(); setBusy(true); setError('');
+    try {
+      const session = signIn ? await client.signIn(customerSignInCsrf || '') : await client.exchange(access);
+      if (!current(scope)) return;
+      setAccess('');
+      // Keep an established session if the list read fails, allowing safe refresh.
+      setLoaded({ storeId, client, session, subscriptions: [], nativeVerified: false });
+      const data = await client.subscriptions(session);
+      if (current(scope)) setLoaded({ storeId, client, session, ...data });
+    } catch (err) { if (current(scope)) setError(errorText(err)); }
+    finally { if (current(scope)) setBusy(false); }
+  }
+  async function reload() {
+    if (!display || busy) return;
+    const scope = bound(); setBusy(true); setError('');
+    try {
+      const data = await client.subscriptions(display.session);
+      if (current(scope)) { setLoaded({ ...display, ...data }); setConfirmed(false); }
+      if (selected) {
+        const data = await client.deliveries(display.session, selected);
+        if (current(scope)) setDeliveries(data.deliveries);
+      }
+    } catch (err) { if (current(scope)) setError(errorText(err)); }
+    finally { if (current(scope)) setBusy(false); }
+  }
+  async function choose(value: PortalSubscription) {
+    if (!display || busy || pending) return;
+    const scope = bound(); setSelected(value.id); setDeliveries([]); setConfirmed(false); setError('');
+    if (!value.capabilities.delivery) return;
+    setBusy(true);
+    try { const data = await client.deliveries(display.session, value.id); if (current(scope)) setDeliveries(data.deliveries); }
+    catch (err) { if (current(scope)) setError(errorText(err)); }
+    finally { if (current(scope)) setBusy(false); }
+  }
+  async function submit(next: PendingPortalAction) {
+    if (!display || busy) return;
+    const scope = bound(); setPending(next); setBusy(true); setError(''); setMessage('');
+    try {
+      const result = await client.perform(display.session, next);
+      if (!current(scope)) return;
+      setAction(result);
+      if (result.state === 'succeeded' || result.state === 'rejected') {
+        setPending(null); setConfirmed(false);
+        if (result.result?.subscription) setLoaded({ ...display, subscriptions: display.subscriptions.map(value => value.id === result.result?.subscription?.id ? result.result.subscription : value) });
+        if (result.result?.delivery) setDeliveries(values => values.map(value => value.id === result.result?.delivery?.id ? result.result.delivery : value));
+        setMessage(result.state === 'succeeded' ? 'The provider-backed action was confirmed.' : 'The action was rejected before provider submission.');
+      }
+    } catch (err) {
+      if (current(scope)) {
+        setError(errorText(err));
+        // Only explicit pre-submission errors permit correction/new requests.
+        // Network/503/unresolved/idempotency conflicts retain the original command.
+        if (err instanceof CustomerPortalError && ([400, 401, 403, 404].includes(err.status)
+          || ['portal_action_unsupported', 'portal_delivery_immutable', 'portal_delivery_version_conflict'].includes(err.code))) {
+          setPending(null); setAction(null); setConfirmed(false);
+        }
+      }
+    }
+    finally { if (current(scope)) setBusy(false); }
+  }
+  async function check() {
+    if (!display || busy || !pending) return;
+    // If the first response was lost, replay EXACT command/request ID. The server
+    // returns its durable state and never submits a second provider call.
+    if (!action) return submit(pending);
+    const scope = bound(); setBusy(true); setError('');
+    try {
+      const result = await client.action(display.session, action.id);
+      if (!current(scope)) return;
+      setAction(result);
+      if (result.state === 'succeeded' || result.state === 'rejected') {
+        setPending(null); setConfirmed(false); setMessage(result.state === 'succeeded' ? 'This action is confirmed. Refresh the subscription details.' : 'This action was rejected before provider submission.');
+      }
+    } catch (err) { if (current(scope)) setError(errorText(err)); }
+    finally { if (current(scope)) setBusy(false); }
+  }
+  async function leave() {
+    if (!display || busy) return;
+    const scope = bound(); setBusy(true);
+    try { await client.logout(display.session); if (current(scope)) { setLoaded(null); setPending(null); setAction(null); setDeliveries([]); setMessage('Customer access ended. A new link is required to return.'); } }
+    catch (err) { if (current(scope)) setError(errorText(err)); }
+    finally { if (current(scope)) setBusy(false); }
+  }
+  return <main className="stack" style={{ maxWidth: 900, margin: '32px auto', padding: 24 }}>
+    <h1>Customer subscription portal</h1>
+    <p>Manage future renewals and eligible deliveries. No self-service refunds are available; contact your merchant about refund requests.</p>
+    {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
+    {!display ? <Panel title="Secure customer access">
+      <p>Open a short-lived, single-use access link issued by the store owner. An email address or membership ID alone cannot authorize access.</p>
+      <p>Access is valid for up to one hour and held only in this browser page. Refreshing or closing the page discards access; request a new link to return.</p>
+      <label className="check-field"><input type="checkbox" checked={accepted} onChange={event => setAccepted(event.target.checked)} />I authorize this portal to show and manage my store-bound subscriptions under policy {customerPortalPolicy}.</label>
+      <div className="row wrap"><button type="button" className="button primary" disabled={!access || !accepted || busy} onClick={() => { void enter(); }}>Open my subscriptions</button>
+        {customerSignInCsrf && <button type="button" className="button" disabled={!accepted || busy} onClick={() => { void enter(true); }}>Use verified customer sign-in</button>}</div>
+      {!access && !customerSignInCsrf && <Notice>No valid access link is present. Request a new customer access link from your merchant.</Notice>}
+    </Panel> : <>
+      <Panel title="Your subscriptions" action={<div className="row"><button type="button" className="button small" disabled={busy} onClick={() => { void reload(); }}>Refresh</button><button type="button" className="button small" disabled={busy} onClick={() => { void leave(); }}>End access</button></div>}>
+        <p className="fine-print">Access expires {display.session.expiresAt}. {display.nativeVerified ? 'Native runtime verification is recorded.' : 'Executable portal source is implemented. This deployment has not recorded native runtime verification.'}</p>
+        {display.subscriptions.length === 0 && <p>No store-bound subscriptions were returned for this customer.</p>}
+        {display.subscriptions.map(value => <div className="data-row" key={value.id}><span><strong>{value.title}</strong><br />{value.status} · {value.paused ? 'Billing paused' : value.cancelAtPeriodEnd ? 'Cancels at period end' : 'Recurring billing'}</span><button type="button" className="button small" disabled={busy || !!pending} onClick={() => { void choose(value); }}>Manage</button></div>)}
+      </Panel>
+      {pending && <Notice>Action outcome must be checked before any new action. Request {pending.requestId}; state {action?.state || 'response not received'}. No duplicate financial action will be submitted.
+        <button type="button" className="button small" disabled={busy} onClick={() => { void check(); }}>Check same action</button></Notice>}
+      {subscription && <Panel title={subscription.title}>
+        <p>Current paid period ends {subscription.currentPeriodEnd || 'not verified'}. Cancellation stops future renewals at the end of this period; it does not refund paid orders.</p>
+        <p>Pause stops future payment collection until resumed; it does not change billed shipments or create a refund.</p>
+        {subscription.pauseReason && <Notice>{subscription.pauseReason}</Notice>}
+        <label className="check-field"><input type="checkbox" disabled={busy || !!pending} checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />I confirm the selected subscription action and understand it affects future billing.</label>
+        <div className="row wrap">{(['cancel', 'pause', 'resume'] as const).map(type => <button key={type} type="button" className="button" disabled={busy || !!pending || !confirmed || !(type === 'cancel' ? subscription.capabilities.cancelAtPeriodEnd && !subscription.cancelAtPeriodEnd : type === 'pause' ? subscription.capabilities.pause && !subscription.paused : subscription.capabilities.resume && subscription.paused)}
+          onClick={() => { setAction(null); void submit({ subscriptionId: subscription.id, type, requestId: crypto.randomUUID(), confirmed: true }); }}>{type === 'cancel' ? 'Cancel at period end' : type === 'pause' ? 'Pause billing' : 'Resume billing'}</button>)}</div>
+        {subscription.capabilities.delivery && <section><h3>Delivery management</h3><p>Billed, past, paid and Shopify-order-bound deliveries are immutable. Only eligible future delivery dates and addresses can be changed.</p>
+          {deliveries.length === 0 && <p>No deliveries were returned.</p>}
+          {deliveries.map(value => <CustomerPortalDelivery key={`${value.id}:${value.version}`} delivery={value} disabled={busy || !!pending}
+            onSubmit={update => { setAction(null); void submit({ subscriptionId: subscription.id, deliveryId: value.id, type: 'delivery', requestId: crypto.randomUUID(), expectedVersion: value.version, ...update, confirmed: true }); }} />)}</section>}
+      </Panel>}
+    </>}
+  </main>;
+}
+
+export function CustomerPortalDelivery({ delivery, disabled, onSubmit }: { delivery: PortalDelivery; disabled: boolean;
+  onSubmit: (value: { address: PortalAddress; deliveryAt: string }) => void }) {
+  const [address, setAddress] = React.useState<PortalAddress>(delivery.address || blankAddress);
+  const [date, setDate] = React.useState(delivery.deliveryAt.slice(0, 16));
+  const [confirm, setConfirm] = React.useState(false);
+  return <form className="form-stack" onSubmit={event => { event.preventDefault(); if (confirm && delivery.editable && !disabled) onSubmit({ address, deliveryAt: new Date(`${date}:00Z`).toISOString() }); }}>
+    <h4>{delivery.deliveryAt} · {delivery.state}{delivery.editable ? '' : ' · immutable'}</h4>
+    <fieldset disabled={disabled || !delivery.editable} style={{ border: 0, padding: 0 }}><div className="form-grid">
+      <Field label="Delivery date and time (UTC)"><input required type="datetime-local" value={date} onChange={event => setDate(event.target.value)} /></Field>
+      {(['name', 'line1', 'line2', 'city', 'region', 'postalCode', 'country'] as const).map(key => <Field key={key} label={key === 'line1' ? 'Address line 1' : key === 'line2' ? 'Address line 2' : key === 'postalCode' ? 'Postal code' : key === 'country' ? 'Country (two-letter code)' : key}>
+        <input required={!['line2', 'region'].includes(key)} maxLength={key === 'country' ? 2 : key === 'postalCode' ? 32 : ['line1', 'line2'].includes(key) ? 200 : 100} value={address[key] || ''} onChange={event => setAddress({ ...address, [key]: key === 'country' ? event.target.value.toUpperCase() : event.target.value })} /></Field>)}
+    </div><label className="check-field"><input type="checkbox" checked={confirm} onChange={event => setConfirm(event.target.checked)} />I confirm this future delivery change. Existing billed orders will not change.</label></fieldset>
+    <button className="button" type="submit" disabled={disabled || !delivery.editable || !confirm}>Update future delivery</button>
+  </form>;
+}
+
+/** Mount only within the parent's paid-owned Premium merchant gate. These are
+ * executable link issue/revoke operations, not a settings draft or email send. */
+export function CustomerPortalAccessLinks({ storeId, csrf, api }: { storeId: string; csrf: string; api: Requester }) {
+  const [customerId, setCustomerId] = React.useState('');
+  const [confirmed, setConfirmed] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [result, setResult] = React.useState<{ storeId: string; csrf: string; api: Requester; url: string; expiresAt: string } | null>(null);
+  const [error, setError] = React.useState('');
+  const [message, setMessage] = React.useState('');
+  const scope = React.useRef({ storeId, csrf, api }); scope.current = { storeId, csrf, api };
+  React.useEffect(() => { setCustomerId(''); setConfirmed(false); setResult(null); setError(''); setMessage(''); setBusy(false); }, [storeId, csrf, api]);
+  async function perform(revoke: boolean) {
+    if (!confirmed || busy || !customerId.trim()) return;
+    const bound = scope.current; setBusy(true); setResult(null); setError(''); setMessage('');
+    try {
+      const value = await api<{ url?: string; expiresAt?: string; revoked?: boolean }>(`/api/stores/${encodeURIComponent(storeId)}/customer-portal/${revoke ? 'revoke' : 'access-links'}`,
+        { method: 'POST', csrf, body: { customerId: customerId.trim(), confirmed: true, ...(revoke ? {} : { expiresMinutes: 15 }) } });
+      if (scope.current.storeId !== bound.storeId || scope.current.csrf !== bound.csrf || scope.current.api !== bound.api) return;
+      if (revoke) { if (value.revoked !== true) throw new Error(); setMessage('All current portal links and sessions for this customer were revoked.'); }
+      else {
+        const url = new URL(value.url || '');
+        if (typeof window !== 'undefined' && url.origin !== window.location.origin) throw new Error();
+        if (url.pathname !== `/customer-portal/${storeId}` || !readCustomerPortalAccessFragment(url) || !value.expiresAt) throw new Error();
+        setResult({ storeId, csrf, api, url: url.href, expiresAt: value.expiresAt });
+      }
+      setConfirmed(false);
+    } catch { if (scope.current.storeId === bound.storeId && scope.current.csrf === bound.csrf && scope.current.api === bound.api) setError('Customer ownership or the link operation could not be verified. No customer access or provider success is implied.'); }
+    finally { if (scope.current.storeId === bound.storeId && scope.current.csrf === bound.csrf && scope.current.api === bound.api) setBusy(false); }
+  }
+  return <Panel title="Customer portal access">
+    <p>Issue access only to an exact customer already verified by this store’s subscription adapter. Deliver the secret link to the intended customer using your approved channel. No message is sent automatically.</p>
+    {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
+    <Field label="Verified store-bound customer ID"><input maxLength={200} value={customerId} disabled={busy} onChange={event => { setCustomerId(event.target.value); setResult(null); setConfirmed(false); }} /></Field>
+    <label className="check-field"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event => setConfirmed(event.target.checked)} />I confirm this is the intended customer and authorize the selected access operation.</label>
+    <div className="row wrap"><button type="button" className="button" disabled={busy || !confirmed || !customerId.trim()} onClick={() => { void perform(false); }}>Issue single-use access link</button>
+      <button type="button" className="button" disabled={busy || !confirmed || !customerId.trim()} onClick={() => { void perform(true); }}>Revoke customer portal access</button></div>
+    {result?.storeId === storeId && result.csrf === csrf && result.api === api && <div><Field label={`Secret customer access link · expires ${result.expiresAt}`}><input readOnly value={result.url} /></Field><p>Keep this link private. It can be used once and does not contain a native provider token.</p></div>}
+  </Panel>;
+}

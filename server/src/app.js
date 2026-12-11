@@ -18,6 +18,7 @@ import { createShopperOrderWriteback } from './shopper-orders.js';
 import { createShopperCompletion } from './shopper-completion.js';
 import { createStorefrontConnectorPackage } from './storefront-connector.js';
 import { createShopperOperations } from './shopper-operations.js';
+import { createProductRuntimes, isProductRuntimePublicPath } from './product-runtimes.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -38,7 +39,7 @@ async function csrf(req, session, auth, env) {
   if (await auth.verifyCsrf(req, session) === false) fail('csrf_invalid', 'The session CSRF token is invalid.', 403);
 }
 
-export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees, subscriberSetup: suppliedSubscriberSetup, shopperCheckout: suppliedShopperCheckout, shopperReview: suppliedShopperReview, shopperProvider: suppliedShopperProvider, shopperAuthority: suppliedShopperAuthority, shopperOrders: suppliedShopperOrders, shopperCompletion: suppliedShopperCompletion, shopperOperations: suppliedShopperOperations }) {
+export function createApp({ pool, env = process.env, auth, entitlements, shopify: suppliedShopify, merchantOnboarding: suppliedMerchantOnboarding, transactionCheckout, storeReview, transactionFees: suppliedTransactionFees, subscriberSetup: suppliedSubscriberSetup, shopperCheckout: suppliedShopperCheckout, shopperReview: suppliedShopperReview, shopperProvider: suppliedShopperProvider, shopperAuthority: suppliedShopperAuthority, shopperOrders: suppliedShopperOrders, shopperCompletion: suppliedShopperCompletion, shopperOperations: suppliedShopperOperations, runtimeAdapters }) {
   if (!pool?.query || !pool?.connect || !auth?.session || !auth?.handle || !auth?.verifyCsrf || !entitlements?.access || !entitlements?.refresh) throw new TypeError('A PostgreSQL pool, real authentication interface and entitlement interface are required.');
   const models = new Models(pool, env);
   const shopify = suppliedShopify ?? createShopify({ pool, env, models });
@@ -50,12 +51,19 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   models.shopperReview = shopperReview;
   const shopperOrders = suppliedShopperOrders ?? createShopperOrderWriteback({ pool, models, shopify, env });
   models.orderWriteback = shopperOrders;
-  let shopperCheckout;
+  let shopperCheckout, productRuntimes;
   const shopperCompletion = suppliedShopperCompletion ?? createShopperCompletion({ pool, env,
-    processJob: job => shopperCheckout.reconcileCompletion(job) });
+    processJob: async job => {
+      const result = await shopperCheckout.reconcileCompletion(job);
+      try { await productRuntimes?.completed(job, result); } catch { /* Attribution never changes payment/order outcomes. */ }
+      return result;
+    } });
   shopperCheckout = suppliedShopperCheckout ?? createShopperCheckout({ pool, models, authority: shopperAuthority,
     review: shopperReview, provider: shopperProvider, completion: shopperCompletion, orderWriteback: shopperOrders, env });
-  const shopperRoutes = createShopperRoutes({ checkout: shopperCheckout, env });
+  productRuntimes = createProductRuntimes({ pool, env, models, shopify, merchantOnboarding, provider: shopperProvider,
+    shopperCheckout, shopperOrders, entitlements, authority: shopperAuthority, review: shopperReview,
+    completion: shopperCompletion, adapters: runtimeAdapters });
+  const shopperRoutes = createShopperRoutes({ checkout: productRuntimes.checkout, env });
   const transactionBridge = createMerchantTransactionFees({ pool, models, shopify, merchantOnboarding,
     checkout: transactionCheckout ?? shopperCheckout.checkoutAdapter, review: storeReview ?? shopperReview, env });
   // The same checkout UUID must never enter a competing legacy hash/charge path.
@@ -65,11 +73,15 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const subscriberSetup = suppliedSubscriberSetup ?? createSubscriberSetup({ models, shopify, merchantOnboarding });
   const shopperOperations = suppliedShopperOperations ?? createShopperOperations({ pool, env });
   const server = createServer(async (req, res) => {
-    const shopperPage = /^\/checkout\/(?:store|shopper)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
+    const shopperPage = /^\/(?:checkout\/(?:store|shopper)|customer-offers\/(?:checkouts|cancellation-intents|acceptances))\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
     securityHeaders(res, env, shopperPage);
     try {
       const url = new URL(req.url, 'http://application.invalid');
       const pathname = url.pathname;
+      if (env.MULCH_CHECKOUT_DOMAINS_ENABLED === 'yes') {
+        const host = await productRuntimes.guardHost(req, url);
+        if (host.custom && await productRuntimes.domains.handle(req, res, url)) return;
+      }
       if (pathname === '/api/shopify/callback') {
         if (req.method !== 'GET') fail('not_found', 'API route not found.', 404);
         // Provider signature verification is independent of browser Origin/CSRF.
@@ -99,6 +111,9 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         brand: 'Mulch Checkout', authMode: 'email', authConfigured: auth.configured === true,
         checkoutOrigin: 'https://pay.mulchcheckout.com', policy: { tiers: TIERS, monthlyPlans: { standard: 150, premium: 250 } }, sourceOnly: true
       });
+      // Exact feature matchers establish their own customer/bearer authority.
+      // They never bypass the merchant session/paid-owned gates below.
+      if (isProductRuntimePublicPath(pathname) && await productRuntimes.handle(req, res, url)) return;
       if (pathname.startsWith('/api/shopper/')) {
         if (MUTATIONS.has(req.method)) origin(req, env);
         if (await shopperRoutes(req, res, url)) return;
@@ -142,6 +157,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (!match) fail('not_found', 'API route not found.', 404);
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
+      if (await productRuntimes.handle(req, res, url, { session, row })) return;
       if (section === 'shopper-operations') {
         if (req.method !== 'GET' || part || resourceId || action) fail('not_found', 'API route not found.', 404);
         if (url.search) fail('invalid_input', 'Payment operations accepts no query parameters.');
@@ -305,10 +321,11 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   server.requestTimeout = 30000;
   server.headersTimeout = 15000;
   server.keepAliveTimeout = 5000;
-  server.stopBackgroundTasks = async () => { await Promise.all([shopperCompletion.stop(), shopperOperations.stop()]); };
+  server.stopBackgroundTasks = async () => { await Promise.all([shopperCompletion.stop(), shopperOperations.stop(), productRuntimes.stop()]); };
   server.once('listening', () => {
     Promise.resolve(shopperCompletion.start()).catch(() => {});
     Promise.resolve(shopperOperations.start()).catch(() => {});
+    Promise.resolve(productRuntimes.start()).catch(() => {});
   });
   server.once('close', () => { Promise.resolve(server.stopBackgroundTasks()).catch(() => {}); });
   return server;

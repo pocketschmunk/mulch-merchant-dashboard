@@ -1,0 +1,78 @@
+import { FeeError } from '@mulch/merchant-fees/src/policy.js';
+import { WhopPaymentAdapter } from '@mulch/merchant-fees/src/whop-payment-adapter.js';
+import { WhopProvider, API_VERSION_DATE } from '@mulch/merchant-fees/src/whop.js';
+import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
+
+/** Contracts researched 2026-12-10, installed @whop/sdk 2.8.1:
+ * https://docs.whop.com/developer/guides/save-payment-methods
+ * https://docs.whop.com/api-reference/payments/create-payment
+ * https://docs.whop.com/api-reference/setup-intents/retrieve-setup-intent
+ * https://docs.whop.com/api-reference/permissions/check-permissions
+ * Native automatic renewal variants have static application fees, not a
+ * per-payment lifetime-gross tier hook. Do NOT create such a variant here.
+ * Controlled scheduled one-time charges are the documented supported alternative.
+ */
+export const CUSTOMER_SUBSCRIPTION_SCOPES = Object.freeze(['payment:charge', 'payment:basic:read',
+  'payment:setup_intent:read', 'member:basic:read']);
+const bad = () => { throw new FeeError('customer_subscriptions_provider_unavailable', 'Subscription provider access is unavailable.', 503); };
+const id = (value, prefix) => typeof value === 'string' && new RegExp(`^${prefix}_[A-Za-z0-9]{1,100}$`).test(value);
+
+/** No constructor network activity, no new payment credentials, no version
+ * migration. Reuses the exact existing payment provider, gates and version pin.
+ * These additional operations are GET only. Saving a method occurs in the
+ * separately consented Whop setup surface; this module never creates setup intents.
+ */
+export function createCustomerSubscriptionProvider({ paymentProvider, env = {}, fetcher = fetch } = {}) {
+  const settings = Object.freeze({ ...env });
+  const configured = paymentProvider instanceof WhopProvider && typeof fetcher === 'function';
+  function guard() {
+    if (!configured || paymentProvider.mode !== 'production' || settings.WHOP_ENVIRONMENT !== 'production'
+      || settings.WHOP_PLATFORM_ACCOUNT_ID !== MERCHANT_WHOP_PARENT || !settings.WHOP_API_KEY
+      || paymentProvider.env.WHOP_API_KEY !== settings.WHOP_API_KEY
+      || paymentProvider.env.WHOP_PLATFORM_ACCOUNT_ID !== MERCHANT_WHOP_PARENT
+      || settings.WHOP_API_KEY === settings.MULCH_MERCHANT_WHOP_API_KEY || settings.WHOP_API_KEY === settings.MULCH_BILLING_API_KEY) bad();
+    paymentProvider.guard();
+  }
+  async function read(path, deadline = Date.now() + 15000) {
+    guard();
+    if (!Number.isFinite(deadline) || deadline <= Date.now()) bad();
+    let response;
+    try { response = await fetcher(`https://api.whop.com/api/v1${path}`, {
+      method: 'GET', redirect: 'error', signal: AbortSignal.timeout(Math.max(1, Math.min(15000, deadline - Date.now()))),
+      headers: { Authorization: `Bearer ${settings.WHOP_API_KEY}`, 'Api-Version-Date': API_VERSION_DATE, Accept: 'application/json' }
+    }); } catch { bad(); }
+    if (!response.ok) bad();
+    try { return await response.json(); } catch { bad(); }
+  }
+  return Object.freeze({ configured, paymentProvider, guard,
+    async setupIntent(value, deadline) { if (!id(value, 'sint')) bad(); return read(`/setup_intents/${value}`, deadline); },
+    async member(value, deadline) { if (!id(value, 'mber')) bad(); return read(`/members/${value}`, deadline); },
+    async permissions(accountId, actions, deadline) {
+      if (!id(accountId, 'biz') || accountId === MERCHANT_WHOP_PARENT
+        || !Array.isArray(actions) || actions.some(action => !CUSTOMER_SUBSCRIPTION_SCOPES.includes(action))) bad();
+      return read(`/permissions?${new URLSearchParams({ resource_id: accountId, actions: actions.join(',') })}`, deadline);
+    }
+  });
+}
+
+/** Only the private controller constructs this adapter. There is no public
+ * saved-method payment endpoint. Engine calculation, rounding, store serialization,
+ * exact tax quotes, vault and native fee reconciliation remain unchanged.
+ * Every submit, including replay, is guarded. The controller additionally refuses
+ * ALL second submissions once its durable cycle marker exists.
+ */
+export class CustomerSubscriptionPaymentAdapter extends WhopPaymentAdapter {
+  validateIntent(intent) {
+    const credential = intent?.credential;
+    if (!credential || typeof credential !== 'object' || Object.keys(credential).sort().join(',') !== 'memberId,offSession,paymentMethodId'
+      || !id(credential.memberId, 'mber') || !id(credential.paymentMethodId, 'payt')
+      || typeof credential.offSession !== 'boolean') {
+      throw new FeeError('customer_subscription_method_invalid', 'A verified immutable saved-method identity is required.', 409);
+    }
+  }
+  paymentPayload(preparation, quote, calculation) {
+    const { confirmation_token: _unused, ...body } = super.paymentPayload(preparation, quote, calculation);
+    const credential = preparation.intent.credential;
+    return { ...body, member_id: credential.memberId, payment_method_id: credential.paymentMethodId, off_session: credential.offSession };
+  }
+}

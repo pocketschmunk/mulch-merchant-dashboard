@@ -1,0 +1,483 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { object, uuid, fail, readBody, send } from './security.js';
+import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
+import { shopperSummary, shopperResult } from './shopper-routes.js';
+import { createCheckoutDomainRenderProvider, createCheckoutDomainProbe, checkoutDomainHostname,
+  checkoutDomainRenderTarget, checkoutDomainPublicIPv4, CHECKOUT_DOMAIN_RENDER_SERVICE,
+  CHECKOUT_DOMAIN_RENDER_OWNER } from './checkout-domains-provider.js';
+
+export { createCheckoutDomainRenderProvider, createCheckoutDomainProbe, CHECKOUT_DOMAIN_RENDER_SERVICE,
+  CHECKOUT_DOMAIN_RENDER_OWNER } from './checkout-domains-provider.js';
+export const CHECKOUT_DOMAIN_BUYER_POLICY = 'mulch-domain-checkout-2026-12-10';
+export const CHECKOUT_DOMAIN_SHOP_QUERY = `query MulchCheckoutDomainOwnership {
+  shop { id myshopifyDomain primaryDomain { host } }
+}`;
+const UUID_PATH = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const PUBLIC_API = new RegExp(`^/api/checkout-domain/(?:store|checkouts(?:/${UUID_PATH}(?:/pay)?)?)$`, 'i');
+const PUBLIC_PAGE = new RegExp(`^/checkout(?:/(?:store|shopper)/${UUID_PATH})?$`, 'i');
+const PROTECTED = new RegExp(`^/api/stores/(${UUID_PATH})/checkout-domain(?:/(claim|verify|disable))?$`, 'i');
+/** Exact public namespace only. NEVER use startsWith('/api') as an auth bypass. */
+export const publicCheckoutDomainPath = pathname => typeof pathname === 'string' && (PUBLIC_API.test(pathname) || PUBLIC_PAGE.test(pathname));
+export const checkoutDomainAssetPath = pathname => typeof pathname === 'string'
+  && /^\/assets\/[A-Za-z0-9_-]+\.(?:js|css|png|jpg|jpeg|webp|svg|woff2)$/.test(pathname);
+const unavailable = () => fail('checkout_domains_unavailable', 'Custom checkout domains require configured exact-service providers and the installed domain schema. No verification or live availability is implied.', 503);
+const changed = () => fail('checkout_domain_binding_changed', 'The exact store or permanent domain binding changed. No domain was reassigned.', 409);
+const notFound = () => fail('not_found', 'Verified checkout domain not found.', 404);
+const time = value => value == null ? NaN : new Date(value).getTime();
+const iso = value => value instanceof Date ? value.toISOString() : value;
+const copy = value => value && { ...value };
+const CLAIM_ERRORS = Object.freeze({
+  checkout_domain_unrelated: [409, 'Claim only a dedicated checkout subdomain of this exact Shopify store’s verified primary domain.'],
+  checkout_domain_subdomain_required: [409, 'Use one dedicated non-www checkout subdomain under the verified Shopify primary domain.'],
+  checkout_domain_merchant_domain_required: [409, 'The connected Shopify store needs a merchant-owned primary domain before claiming a checkout subdomain.'],
+  checkout_domain_binding_changed: [409, 'The exact store or permanent domain binding changed. No domain was reassigned.'],
+  checkout_domain_unavailable: [409, 'That domain or store already has a permanent reservation. No reassignment occurred.'],
+  invalid_checkout_domain: [400, 'Use a public ASCII checkout hostname, not a URL, wildcard, IP address or port.'],
+  consent_required: [409, 'Current merchant checkout policy consent is required.'],
+  subscription_required: [402, 'Current paid store access is required.'],
+  unauthenticated: [401, 'An owned merchant session is required.'],
+  not_found: [404, 'Owned paid store not found.']
+});
+
+export async function checkoutDomainsSchemaReady(pool) {
+  if (!pool?.query) return false;
+  try {
+    const found = (await pool.query(`SELECT to_regclass('mulch_checkout_domains') AS domains,
+      to_regclass('mulch_schema_migrations') AS migrations,
+      to_regclass('mulch_checkout_domain_buyer_consents') AS consents`)).rows[0];
+    if (!found?.domains || !found.migrations || !found.consents) return false;
+    if ((await pool.query('SELECT 1 FROM mulch_schema_migrations WHERE version=15')).rows.length !== 1) return false;
+    await pool.query(`SELECT id,store_id,owner_id,shop_domain,shop_id,primary_domain,hostname,render_service_id,
+      render_owner_id,canonical_target,challenge,state,issue,provider_domain_id,registration_started_at,
+      verification_nonce,next_check_at,last_checked_at,verified_until,ssl_not_before,ssl_not_after,
+      ssl_fingerprint,disabled_at,created_at,updated_at FROM mulch_checkout_domains LIMIT 0`);
+    await pool.query(`SELECT checkout_id,domain_id,store_id,owner_id,shop_domain,policy_version,capability_hash,accepted_at
+      FROM mulch_checkout_domain_buyer_consents LIMIT 0`);
+    return (await pool.query(`SELECT tgname FROM pg_trigger WHERE tgrelid='mulch_checkout_domains'::regclass
+      AND tgname='mulch_checkout_domain_immutable' AND tgenabled='O' AND NOT tgisinternal`)).rows.length === 1
+      && (await pool.query(`SELECT tgname FROM pg_trigger WHERE tgrelid='mulch_checkout_domain_buyer_consents'::regclass
+        AND tgname='mulch_checkout_domain_consent_immutable' AND tgenabled='O' AND NOT tgisinternal`)).rows.length === 1;
+  } catch { return false; }
+}
+function sameStore(current, original) {
+  if (!current || ['id', 'owner_id', 'shop_domain', 'country'].some(key => current[key] !== original[key])) changed();
+  if (current.consent !== true) fail('consent_required', 'Current merchant checkout policy consent is required.', 409);
+}
+function sameDomain(saved, row, target, primary, shopId) {
+  if (!saved || saved.store_id !== row.id || saved.owner_id !== row.owner_id || saved.shop_domain !== row.shop_domain
+    || saved.canonical_target !== target || saved.render_service_id !== CHECKOUT_DOMAIN_RENDER_SERVICE
+    || saved.render_owner_id !== CHECKOUT_DOMAIN_RENDER_OWNER || (primary && saved.primary_domain !== primary)
+    || (shopId && saved.shop_id !== shopId)) changed();
+}
+function deadline(row, user, limit) {
+  const admin = row.owner_admin_access === true && user.id === OWNER_ADMIN_USER_ID && user.email === OWNER_ADMIN_EMAIL;
+  const until = admin ? limit : Math.min(limit, time(row.verification_expires_at), time(row.paid_until));
+  if (!Number.isFinite(until) || until <= Date.now()) fail('subscription_required', 'Current paid store access is required.', 402);
+  return until;
+}
+function merchantPrimaryDomain(value) {
+  const primary = checkoutDomainHostname(value);
+  if (/(?:^|\.)(?:myshopify\.com|shopify\.com|onrender\.com|mulchcheckout\.com)$/.test(primary)) {
+    fail('checkout_domain_merchant_domain_required', 'The connected Shopify store needs a merchant-owned primary domain before claiming a custom checkout subdomain.', 409);
+  }
+  return primary.replace(/^www\./, '');
+}
+function scopedHostname(hostname, primary) {
+  const suffix = `.${primary}`;
+  if (!hostname.endsWith(suffix)) fail('checkout_domain_unrelated', 'Claim only a checkout subdomain of this exact Shopify store’s verified primary domain.', 409);
+  const label = hostname.slice(0, -suffix.length);
+  // Apex/www automatically create paired Render domains and can disrupt a
+  // merchant's Shopify storefront. This release deliberately supports a single
+  // non-www subdomain, not roots, unrelated siblings, aliases or wildcards.
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label) || ['www', 'admin', 'api', 'mail', 'smtp', 'ftp', 'autodiscover'].includes(label)) {
+    fail('checkout_domain_subdomain_required', 'Use one dedicated non-www checkout subdomain under the verified Shopify primary domain.', 409);
+  }
+  return hostname;
+}
+function renderService(value, target) {
+  if (value?.id !== CHECKOUT_DOMAIN_RENDER_SERVICE || value.ownerId !== CHECKOUT_DOMAIN_RENDER_OWNER
+    || value.target !== target || value.type !== 'web_service' || value.suspended !== 'not_suspended') unavailable();
+}
+function renderDomain(value, saved) {
+  if (!value || value.name !== saved.hostname || value.domainType !== 'subdomain' || value.redirectForName
+    || typeof value.id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(value.id)
+    || (value.server && value.server.id !== CHECKOUT_DOMAIN_RENDER_SERVICE)
+    || !['verified', 'unverified'].includes(value.verificationStatus)
+    || (saved.provider_domain_id && saved.provider_domain_id !== value.id)) changed();
+  return value;
+}
+function healthy(saved, configured) {
+  return configured && saved?.state === 'verified' && !saved.disabled_at && !saved.verification_nonce
+    && saved.provider_domain_id && time(saved.last_checked_at) <= Date.now()
+    && time(saved.verified_until) > Date.now() && time(saved.verified_until) <= time(saved.last_checked_at) + 300000
+    && time(saved.ssl_not_before) <= Date.now() && time(saved.ssl_not_after) >= time(saved.verified_until)
+    && /^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$/.test(saved.ssl_fingerprint || '');
+}
+function view(saved, configured) {
+  if (!saved) return null;
+  const verified = Boolean(healthy(saved, configured));
+  return { id: saved.id, hostname: saved.hostname, state: saved.state, verified,
+    available: verified, issue: saved.issue || (saved.state === 'verified' && !verified ? 'verification_expired' : null),
+    instructions: { ownership: { type: 'TXT', name: `_mulch-checkout.${saved.hostname}`, value: saved.challenge },
+      routing: { type: 'CNAME', name: saved.hostname, value: saved.canonical_target },
+      removeAAAA: true, proxyMode: 'DNS only',
+      caaAuthorities: ['letsencrypt.org', 'pki.goog'],
+      message: 'Keep the TXT challenge. Set the dedicated subdomain CNAME to the exact Render target, remove AAAA records, and disable DNS proxying. Do not change the Shopify storefront domain. DNS propagation and TLS issuance may take time.' },
+    lastCheckedAt: iso(saved.last_checked_at), verificationExpiresAt: iso(saved.verified_until),
+    ssl: { healthy: verified, validFrom: iso(saved.ssl_not_before), expiresAt: iso(saved.ssl_not_after) },
+    checkoutUrl: verified ? `https://${saved.hostname}/checkout` : null };
+}
+
+/** Integration contract:
+ * - Parent retains session, exact APP_ORIGIN/CSRF, paid access and owned row gates
+ *   before handle(...,{session,row}) on protected routes. Domain code rechecks
+ *   models.storeRow and exact Shopify ownership; it never manufactures a session.
+ * - Before dispatching ANY request, parent calls guardHost(req,url). Unknown hosts
+ *   and merchant APIs on a custom hostname are rejected; no forwarded host trust.
+ * - Only publicCheckoutDomainPath routes are invoked without a merchant row.
+ *   serveStatic is still parent-owned for the two existing shopper page paths.
+ * - shopperCheckout is the existing exact-money/child-binding/completion/order
+ *   runtime. Domain routes delegate unchanged; no alternate payment engine.
+ * - No constructor I/O, no migrations or background work. Registration/Render
+ *   verify writes require both explicit provider-mutation and cost approvals.
+ */
+export function createCheckoutDomains({ pool, env = {}, models, shopify, entitlements, shopperCheckout,
+  provider = createCheckoutDomainRenderProvider({ env }), probe = createCheckoutDomainProbe(), verificationTimeoutMs = 20000 } = {}) {
+  const settings = Object.freeze({ ...env });
+  const target = checkoutDomainRenderTarget(settings.MULCH_CHECKOUT_DOMAINS_RENDER_TARGET);
+  const appHost = (() => { try {
+    const url = new URL(settings.APP_ORIGIN);
+    return url.protocol === 'https:' && url.origin === settings.APP_ORIGIN && !url.username && !url.password && !url.port ? url.hostname : null;
+  } catch { return null; } })();
+  const configured = settings.MULCH_CHECKOUT_DOMAINS_ENABLED === 'yes' && !!target && !!appHost
+    && !!pool?.query && !!pool?.connect && !!models?.storeRow && !!shopify?.withCheckoutOwnership
+    && provider?.configured === true && typeof provider.service === 'function' && typeof provider.domain === 'function'
+    && typeof probe?.dns === 'function' && typeof probe?.certificate === 'function';
+  const timeoutMs = Number.isInteger(verificationTimeoutMs) && verificationTimeoutMs > 0 && verificationTimeoutMs <= 20000 ? verificationTimeoutMs : 20000;
+  const mutationsApproved = settings.MULCH_CHECKOUT_DOMAINS_PROVIDER_MUTATIONS_APPROVED === 'yes'
+    && settings.MULCH_CHECKOUT_DOMAINS_COST_APPROVED === 'yes' && provider?.mutationsApproved === true;
+  async function ready() { if (!configured || !(await checkoutDomainsSchemaReady(pool))) unavailable(); }
+  async function transaction(work) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN'); await client.query("SET LOCAL lock_timeout='5s'");
+      const value = await work(client); await client.query('COMMIT'); return value;
+    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+  }
+  async function current(session, original, client = pool, lock = false) {
+    if (!session?.user || session.user.id !== original?.owner_id) fail('unauthenticated', 'Owned merchant session is required.', 401);
+    const row = await models.storeRow(session.user.id, original.id, client, lock);
+    sameStore(row, original); return row;
+  }
+  async function savedForStore(row, client = pool) {
+    const saved = (await client.query('SELECT * FROM mulch_checkout_domains WHERE store_id=$1', [row.id])).rows[0];
+    if (saved) sameDomain(saved, row, target);
+    return copy(saved);
+  }
+  async function bounded(work) {
+    const abort = new AbortController(); let timer;
+    try {
+      return await Promise.race([Promise.resolve().then(() => work(abort.signal)), new Promise((_, reject) => {
+        timer = setTimeout(() => { abort.abort(); reject(new Error('Checkout domain verification timed out')); }, timeoutMs);
+      })]);
+    } finally { clearTimeout(timer); abort.abort(); }
+  }
+  async function nativeStore(session, original, signal, work) {
+    let limit = Date.now() + timeoutMs;
+    const authorize = async () => {
+      signal.throwIfAborted(); const row = await current(session, original);
+      limit = deadline(row, session.user, limit); return { row, user: session.user, deadline: limit };
+    };
+    await authorize();
+    return shopify.withCheckoutOwnership(original, authorize, async native => {
+      if (native?.shop !== original.shop_domain || !/^gid:\/\/shopify\/Shop\/[1-9][0-9]*$/.test(native?.shopId || '')
+        || typeof native.read !== 'function' || !Number.isFinite(native.deadline)) changed();
+      limit = Math.min(limit, native.deadline);
+      const inspect = async () => {
+        await authorize();
+        const data = await native.read(CHECKOUT_DOMAIN_SHOP_QUERY, {});
+        await authorize();
+        if (data?.shop?.id !== native.shopId || data.shop.myshopifyDomain !== original.shop_domain) changed();
+        return merchantPrimaryDomain(data.shop.primaryDomain?.host);
+      };
+      const primary = await inspect();
+      const assertCurrent = async () => { if (await inspect() !== primary) changed(); await authorize(); };
+      const value = await work({ primary, shopId: native.shopId, assertCurrent, until: () => limit });
+      await authorize(); return value;
+    });
+  }
+  async function status(session, row) {
+    await current(session, row);
+    const schemaReady = await checkoutDomainsSchemaReady(pool);
+    const saved = schemaReady ? await savedForStore(row) : null;
+    await current(session, row);
+    return { storeId: row.id, sourceImplemented: true, nativeVerified: Boolean(healthy(saved, configured && schemaReady)), configured, schemaReady,
+      domain: view(saved, configured && schemaReady), available: Boolean(healthy(saved, configured && schemaReady)),
+      registrationApproved: mutationsApproved,
+      message: !schemaReady ? 'Checkout domain schema is not installed. Existing checkout service is unchanged.'
+        : !configured ? 'Exact-service Render and Shopify verification providers are not configured.'
+        : !saved ? 'No custom domain was supplied or claimed. Claim a dedicated checkout subdomain of the connected store’s verified primary domain.'
+        : healthy(saved, true) ? 'DNS ownership, exact Render target and TLS health have a current bounded verification lease. Each checkout retains its own payment and store gates.'
+        : 'This domain is not currently verified for routing. Follow the DNS instructions and run verification.' };
+  }
+  async function claim(session, row, input) {
+    object(input, ['hostname', 'confirmed'], ['hostname', 'confirmed']);
+    if (input.confirmed !== true) fail('invalid_input', 'Explicit confirmation of permanent exact-store domain reservation is required.');
+    const hostname = checkoutDomainHostname(input.hostname); await ready();
+    try {
+      await bounded(signal => nativeStore(session, row, signal, async native => {
+        scopedHostname(hostname, native.primary);
+        renderService(await provider.service({ signal }), target);
+        await native.assertCurrent();
+        await transaction(async client => {
+          const fresh = await current(session, row, client, true);
+          const existing = await savedForStore(fresh, client);
+          if (existing) { sameDomain(existing, fresh, target, native.primary, native.shopId); if (existing.hostname !== hostname) changed(); return; }
+          const id = randomUUID(); const challenge = `mulch-checkout-v1=${id}:${randomBytes(32).toString('base64url')}`;
+          signal.throwIfAborted();
+          const added = await client.query(`INSERT INTO mulch_checkout_domains
+            (id,store_id,owner_id,shop_domain,shop_id,primary_domain,hostname,render_service_id,render_owner_id,canonical_target,challenge)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING id`,
+          [id, row.id, row.owner_id, row.shop_domain, native.shopId, native.primary, hostname,
+            CHECKOUT_DOMAIN_RENDER_SERVICE, CHECKOUT_DOMAIN_RENDER_OWNER, target, challenge]);
+          if (added.rows.length !== 1) fail('checkout_domain_unavailable', 'That domain or this store already has a permanent reservation. No reassignment occurred.', 409);
+          signal.throwIfAborted(); await current(session, row, client);
+          deadline(fresh, session.user, native.until());
+        });
+      }));
+    } catch (error) {
+      const safe = Object.hasOwn(CLAIM_ERRORS, error?.code) ? CLAIM_ERRORS[error.code] : null;
+      if (safe) fail(error.code, safe[1], safe[0]);
+      unavailable();
+    }
+    return status(session, row);
+  }
+  async function verify(session, row, input) {
+    object(input, []); await ready(); await current(session, row);
+    const nonce = randomUUID();
+    const saved = await transaction(async client => {
+      await current(session, row, client, true);
+      const prior = await savedForStore(row, client);
+      if (!prior) notFound(); if (prior.disabled_at) fail('checkout_domain_disabled', 'This permanent domain reservation is disabled and cannot be reassigned.', 409);
+      const started = (await client.query(`UPDATE mulch_checkout_domains SET state='pending',issue=NULL,
+        verified_until=NULL,verification_nonce=$2,next_check_at=clock_timestamp()+interval '30 seconds',updated_at=clock_timestamp()
+        WHERE store_id=$1 AND disabled_at IS NULL AND next_check_at<=clock_timestamp() RETURNING *`, [row.id, nonce])).rows[0];
+      if (!started) fail('checkout_domain_rate_limited', 'Wait at least 30 seconds before repeating domain verification.', 429);
+      return copy(started);
+    });
+    let issue = 'verification_unavailable'; let certificate = null; let domain = null; let until = null;
+    try {
+      await bounded(signal => nativeStore(session, row, signal, async native => {
+        sameDomain(saved, row, target, native.primary, native.shopId); scopedHostname(saved.hostname, native.primary);
+        renderService(await provider.service({ signal }), target);
+        const dns = await probe.dns({ hostname: saved.hostname, challenge: saved.challenge, target, signal });
+        if (dns?.ownership !== true) { issue = 'ownership_required'; return; }
+        if (dns.target !== true || !Array.isArray(dns.addresses) || !dns.addresses.length || dns.addresses.length > 32
+          || dns.addresses.some(ip => !checkoutDomainPublicIPv4(ip))) { issue = 'dns_target_mismatch'; return; }
+        await native.assertCurrent();
+        domain = await provider.domain(saved.hostname, { signal });
+        if (!domain) {
+          if (saved.registration_started_at) { issue = 'registration_unknown'; return; }
+          if (!mutationsApproved || typeof provider.register !== 'function') { issue = 'domain_registration_required'; return; }
+          // Commit a permanent write-attempt marker BEFORE external registration.
+          // Unknown outcomes are read/reconcile-only; never blindly recreate.
+          await transaction(async client => {
+            await current(session, row, client, true); signal.throwIfAborted();
+            const marked = await client.query(`UPDATE mulch_checkout_domains SET registration_started_at=clock_timestamp(),updated_at=clock_timestamp()
+              WHERE id=$1 AND verification_nonce=$2 AND disabled_at IS NULL AND registration_started_at IS NULL RETURNING id`, [saved.id, nonce]);
+            if (marked.rows.length !== 1) changed();
+          });
+          signal.throwIfAborted(); await native.assertCurrent();
+          domain = await provider.register(saved.hostname, { signal });
+        }
+        domain = renderDomain(domain, saved);
+        if (domain.verificationStatus !== 'verified') {
+          if (mutationsApproved && typeof provider.verify === 'function') {
+            await native.assertCurrent(); await provider.verify(saved.hostname, { signal });
+            domain = renderDomain(await provider.domain(saved.hostname, { signal }), saved);
+          }
+          if (domain.verificationStatus !== 'verified') { issue = 'render_unverified'; return; }
+        }
+        // The Render API exposes DNS verification, NOT certificate health.
+        // Require a separate authenticated, hostname-checked TLS handshake.
+        certificate = await probe.certificate({ hostname: saved.hostname, addresses: dns.addresses, signal });
+        const now = Date.now();
+        if (certificate?.authorized !== true || certificate.hostname !== saved.hostname
+          || !Number.isFinite(time(certificate.notBefore)) || time(certificate.notBefore) > now
+          || !Number.isFinite(time(certificate.notAfter)) || time(certificate.notAfter) <= now + 300000
+          || !/^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$/.test(certificate.fingerprint || '')) {
+          issue = 'tls_unhealthy'; certificate = null; return;
+        }
+        await native.assertCurrent(); signal.throwIfAborted();
+        // Native's 24s operation lease is NOT a 5m domain routing proof. The
+        // durable routing lease is separately capped by current paid dates.
+        const fresh = await current(session, row);
+        until = deadline(fresh, session.user, Math.min(Date.now() + 300000, time(certificate.notAfter)));
+        issue = null;
+      }));
+    } catch (error) {
+      certificate = null; until = null; domain = null;
+      issue = error?.code === 'checkout_domain_binding_changed' || error?.code === 'checkout_domain_unrelated' ? 'binding_changed'
+        : saved.registration_started_at || (await savedForStore(row))?.registration_started_at ? 'registration_unknown' : 'verification_unavailable';
+    }
+    await transaction(async client => {
+      const fresh = await current(session, row, client, true);
+      const latest = await savedForStore(fresh, client); sameDomain(latest, row, target);
+      if (latest.verification_nonce !== nonce || latest.disabled_at) changed();
+      if (!issue) until = deadline(fresh, session.user, until);
+      if (domain) renderDomain(domain, latest);
+      const updated = await client.query(`UPDATE mulch_checkout_domains SET state=$3,issue=$4,
+        provider_domain_id=COALESCE(provider_domain_id,$5),verification_nonce=NULL,last_checked_at=clock_timestamp(),
+        verified_until=$6,ssl_not_before=$7,ssl_not_after=$8,ssl_fingerprint=$9,updated_at=clock_timestamp()
+        WHERE id=$1 AND verification_nonce=$2 AND disabled_at IS NULL RETURNING id`,
+      [saved.id, nonce, issue ? 'blocked' : 'verified', issue, domain?.id || null, issue ? null : new Date(until),
+        certificate ? new Date(certificate.notBefore) : null, certificate ? new Date(certificate.notAfter) : null, certificate?.fingerprint || null]);
+      if (updated.rows.length !== 1) changed();
+      await current(session, row, client);
+    });
+    return status(session, row);
+  }
+  async function disable(session, row, input) {
+    object(input, ['confirmed'], ['confirmed']); if (input.confirmed !== true) fail('invalid_input', 'Explicit disable confirmation is required.');
+    await ready();
+    await transaction(async client => {
+      await current(session, row, client, true); const saved = await savedForStore(row, client); if (!saved) notFound();
+      await client.query(`UPDATE mulch_checkout_domains SET state='disabled',issue='disabled',disabled_at=COALESCE(disabled_at,clock_timestamp()),
+        verified_until=NULL,verification_nonce=NULL,updated_at=clock_timestamp() WHERE store_id=$1`, [row.id]);
+      await current(session, row, client);
+    });
+    return status(session, row);
+  }
+  function requestHost(req) {
+    const raw = req.headers?.host;
+    if (typeof raw !== 'string' || !/^[a-zA-Z0-9.-]+(?::443)?$/.test(raw)) notFound();
+    try { return checkoutDomainHostname(raw.replace(/:443$/, '')); } catch { notFound(); }
+  }
+  async function resolveHost(hostname) {
+    await ready(); hostname = checkoutDomainHostname(hostname);
+    const saved = copy((await pool.query('SELECT * FROM mulch_checkout_domains WHERE hostname=$1', [hostname])).rows[0]);
+    if (!healthy(saved, configured) || saved.hostname !== hostname || saved.canonical_target !== target
+      || saved.render_service_id !== CHECKOUT_DOMAIN_RENDER_SERVICE || saved.render_owner_id !== CHECKOUT_DOMAIN_RENDER_OWNER) notFound();
+    if (typeof entitlements?.access !== 'function') unavailable();
+    // A durable verified owner, never a forged session/client-selected store ID.
+    const user = (await pool.query(`SELECT id,email FROM mulch_users WHERE id=$1 AND auth_provider='email'
+      AND email_verified_at IS NOT NULL`, [saved.owner_id])).rows[0];
+    if (!user || user.id !== saved.owner_id || typeof user.email !== 'string') notFound();
+    if ((await entitlements.access(user))?.hasAccess !== true) fail('subscription_required', 'Current store owner access is required.', 402);
+    const row = await models.storeRow(user.id, saved.store_id);
+    sameDomain(saved, row, target); if (row.consent !== true) notFound();
+    deadline(row, user, time(saved.verified_until));
+    const latest = copy((await pool.query('SELECT * FROM mulch_checkout_domains WHERE hostname=$1', [hostname])).rows[0]);
+    if (!healthy(latest, configured) || latest.id !== saved.id || latest.provider_domain_id !== saved.provider_domain_id
+      || latest.challenge !== saved.challenge) notFound();
+    sameDomain(latest, row, target);
+    const verifiedUser = (await pool.query(`SELECT id,email FROM mulch_users WHERE id=$1 AND auth_provider='email'
+      AND email_verified_at IS NOT NULL`, [saved.owner_id])).rows[0];
+    if (verifiedUser?.id !== user.id || verifiedUser.email !== user.email) notFound();
+    const finalRow = await models.storeRow(user.id, saved.store_id);
+    sameStore(finalRow, row); sameDomain(latest, finalRow, target); deadline(finalRow, verifiedUser, time(latest.verified_until));
+    // Do not expose owner/account information in the public projection.
+    return Object.freeze({ id: saved.id, hostname, storeId: row.id, ownerId: row.owner_id,
+      shopDomain: row.shop_domain, verifiedUntil: iso(latest.verified_until) });
+  }
+  async function guardHost(req, url) {
+    const host = requestHost(req);
+    if (host === appHost || host === target) return Object.freeze({ custom: false });
+    const binding = await resolveHost(host);
+    if (!publicCheckoutDomainPath(url.pathname) && !checkoutDomainAssetPath(url.pathname)) notFound();
+    const pageStore = new RegExp(`^/checkout/store/(${UUID_PATH})$`, 'i').exec(url.pathname);
+    if (pageStore && pageStore[1].toLowerCase() !== binding.storeId) notFound();
+    if (url.search) fail('invalid_input', 'Custom checkout routes accept no query parameters.');
+    return Object.freeze({ custom: true, binding });
+  }
+  const capabilityHash = token => createHash('sha256').update(token).digest('hex');
+  async function buyerConsent(id, token, binding, client = pool) {
+    const receipt = (await client.query('SELECT * FROM mulch_checkout_domain_buyer_consents WHERE checkout_id=$1', [id])).rows[0];
+    if (!receipt || receipt.domain_id !== binding.id || receipt.store_id !== binding.storeId || receipt.owner_id !== binding.ownerId
+      || receipt.shop_domain !== binding.shopDomain || receipt.policy_version !== CHECKOUT_DOMAIN_BUYER_POLICY
+      || receipt.capability_hash !== capabilityHash(token)) {
+      fail('buyer_consent_required', 'A genuine checkout capability and the original domain-specific buyer consent are required.', 409);
+    }
+  }
+  async function handle(req, res, url, context = {}) {
+    const match = PROTECTED.exec(url.pathname);
+    if (match) {
+      if (url.search) fail('invalid_input', 'Checkout domain management accepts no query parameters.');
+      const host = requestHost(req); if (host !== appHost && host !== target) notFound();
+      if (!context.session?.user || !context.row || context.row.id !== match[1].toLowerCase()) notFound();
+      const [, , action] = match; let result;
+      if (req.method === 'GET' && !action) result = await status(context.session, context.row);
+      else if (req.method === 'POST' && action === 'claim') result = await claim(context.session, context.row, await readBody(req));
+      else if (req.method === 'POST' && action === 'verify') result = await verify(context.session, context.row, await readBody(req));
+      else if (req.method === 'POST' && action === 'disable') result = await disable(context.session, context.row, await readBody(req));
+      else notFound();
+      send(res, req.method === 'POST' && action === 'claim' ? 201 : 200, result); return true;
+    }
+    if (!publicCheckoutDomainPath(url.pathname)) return false;
+    if (url.search) fail('invalid_input', 'Custom checkout routes accept no query parameters.');
+    const binding = await resolveHost(requestHost(req));
+    if (url.pathname === '/checkout' && req.method === 'GET') {
+      res.writeHead(303, { Location: `/checkout/store/${binding.storeId}`, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
+      res.end(); return true;
+    }
+    if (PUBLIC_PAGE.test(url.pathname)) {
+      await guardHost(req, url); if (req.method !== 'GET') notFound();
+      return false; // Parent serves the existing shopper SPA, not a draft editor.
+    }
+    if (!shopperCheckout?.configured || !['storeInfo', 'rateLimit', 'create', 'authorize', 'get', 'pay'].every(key => typeof shopperCheckout[key] === 'function')) {
+      fail('shopper_checkout_unavailable', 'The exact-store shopper checkout runtime is not configured. Domain verification does not activate payments.', 503);
+    }
+    const peer = req.socket?.remoteAddress || 'unknown';
+    await shopperCheckout.rateLimit(`domain:${binding.id}:peer:${peer}`, req.method === 'POST' ? 30 : 120, 60);
+    if (req.method === 'POST' && req.headers.origin !== `https://${binding.hostname}`) fail('csrf_invalid', 'Custom checkout mutations require the exact verified HTTPS origin.', 403);
+    if (url.pathname === '/api/checkout-domain/store' && req.method === 'GET') {
+      const result = await shopperCheckout.storeInfo(binding.storeId); await resolveHost(binding.hostname);
+      send(res, 200, { ...result, storeId: binding.storeId, hostname: binding.hostname, buyerPolicyVersion: CHECKOUT_DOMAIN_BUYER_POLICY }); return true;
+    }
+    const token = req.headers['x-mulch-checkout-token'];
+    if (url.pathname === '/api/checkout-domain/checkouts' && req.method === 'POST') {
+      const input = await readBody(req); object(input, ['checkout', 'consent'], ['checkout', 'consent']);
+      object(input.consent, ['accepted', 'policyVersion'], ['accepted', 'policyVersion']);
+      if (input.consent.accepted !== true || input.consent.policyVersion !== CHECKOUT_DOMAIN_BUYER_POLICY) {
+        fail('buyer_consent_required', 'Explicit current buyer checkout consent is required.', 409);
+      }
+      // Do not accept store, owner, account or fee overrides. Native create
+      // independently validates the complete cart and exact paid-store binding.
+      await resolveHost(binding.hostname);
+      const created = await shopperCheckout.create(binding.storeId, input.checkout);
+      const authorized = await shopperCheckout.authorize(created.id, created.token);
+      if (authorized.store_id !== binding.storeId || authorized.owner_id !== binding.ownerId || authorized.shop_domain !== binding.shopDomain) notFound();
+      await resolveHost(binding.hostname);
+      await transaction(async client => {
+        // The durable verified mapping is checked by SQL again at receipt insert.
+        await client.query(`INSERT INTO mulch_checkout_domain_buyer_consents
+          (checkout_id,domain_id,store_id,owner_id,shop_domain,policy_version,capability_hash)
+          SELECT $1,id,store_id,owner_id,shop_domain,$6,$7 FROM mulch_checkout_domains
+          WHERE id=$2 AND store_id=$3 AND owner_id=$4 AND shop_domain=$5 AND state='verified'
+            AND disabled_at IS NULL AND verified_until>clock_timestamp()
+          ON CONFLICT(checkout_id) DO NOTHING`,
+        [created.id, binding.id, binding.storeId, binding.ownerId, binding.shopDomain, CHECKOUT_DOMAIN_BUYER_POLICY, capabilityHash(created.token)]);
+        await buyerConsent(created.id, created.token, binding, client);
+      });
+      send(res, 201, { checkout: shopperSummary(created, authorized), token: created.token,
+        checkoutUrl: `https://${binding.hostname}/checkout/shopper/${created.id}#token=${created.token}` }); return true;
+    }
+    const checkout = new RegExp(`^/api/checkout-domain/checkouts/(${UUID_PATH})(/pay)?$`, 'i').exec(url.pathname);
+    if (!checkout || typeof token !== 'string' || (checkout[2] ? req.method !== 'POST' : req.method !== 'GET')) notFound();
+    const id = uuid(checkout[1].toLowerCase());
+    await shopperCheckout.rateLimit(`domain:${binding.id}:checkout:${id}`, checkout[2] ? 10 : 60, 60);
+    const authorized = await shopperCheckout.authorize(id, token);
+    if (authorized.store_id !== binding.storeId || authorized.owner_id !== binding.ownerId || authorized.shop_domain !== binding.shopDomain) notFound();
+    await buyerConsent(id, token, binding);
+    await resolveHost(binding.hostname);
+    let result;
+    if (checkout[2]) {
+      const input = await readBody(req); object(input, ['confirmationToken'], ['confirmationToken']);
+      result = await shopperCheckout.pay(id, token, input);
+    } else result = await shopperCheckout.get(id, token);
+    await resolveHost(binding.hostname);
+    send(res, 200, shopperResult(result, authorized)); return true;
+  }
+  return Object.freeze({ configured, handle, guardHost, resolveHost, status, claim, verify, disable,
+    schemaReady: () => checkoutDomainsSchemaReady(pool) });
+}

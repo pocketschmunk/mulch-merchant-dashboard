@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { Brand, Field, Loading, Notice, money } from '../components/UI';
 import { cleanShopperAddress, cleanShopperBilling, continueShopperPayment, createShopperApi, mountShopperCard, parseShopperCart, parseShopperRoute, parseShopperToken, shopperStatusCopy, shopperStoreEnabled, submitShopperPayment } from '../lib/shopper-checkout';
 import type { ShopperAddress, ShopperApi, ShopperBilling, ShopperCard, ShopperCart, ShopperCheckout, ShopperRead, ShopperStatus, ShopperStore } from '../lib/shopper-checkout';
+import { ShopperRuntimeExtras } from '../components/ShopperRuntimeExtras';
 
 type CheckoutSession = { checkout: ShopperCheckout; token: string; checkoutUrl: string; billing: ShopperBilling | null };
 const blankAddress = (): ShopperAddress => ({ country: 'US', state: '', postal_code: '', city: '', line1: '', line2: '' });
@@ -174,7 +175,8 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
           {showCard && <><div className="shopper-frozen"><strong>{session.billing!.name}</strong><span>{session.billing!.email}</span><small>Billing location and shipping are fixed to the verified checkout. To change them, contact the merchant before paying.</small></div><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={brandingNode} /><button className="button primary shopper-pay" onClick={() => void pay()} disabled={busy || attempted || !cardComplete || !elementsReady || cardError}>{busy ? 'Checking payment…' : attempted ? 'Payment submitted — checking ledger' : `Pay ${money(session.checkout.grossMinor)} USD`}</button></>}
           {attempted && ledgerStatus === 'prepared' && <p className="fine-print">A payment request was attempted. It will not be repeated. The same checkout ledger is being checked.</p>}
           {ledgerStatus !== 'succeeded' && <button className="button shopper-status-button" disabled={busy} onClick={() => { const signal = scope.current?.signal; if (signal) void readLedger(signal); }}>Check this checkout’s status</button>}
-          <p className="fine-print">Keep this checkout URL to check status. A bank redirect or card verification is not proof of payment. Order synchronization and fulfillment are separate merchant operations.</p></>}
+          <p className="fine-print">Keep this checkout URL to check status. A bank redirect or card verification is not proof of payment. Order synchronization and fulfillment are separate merchant operations.</p>
+          <ShopperRuntimeExtras checkoutId={session.checkout.id} token={session.token} status={ledgerStatus} /></>}
       </section>{session ? <ShopperSummary checkout={session.checkout} /> : <aside className="panel shopper-summary"><span className="eyebrow">BEFORE YOU PAY</span><h2>First, verify your total.</h2><p className="muted">We’ll check the current product prices and calculate shipping, discounts and tax using your address.</p><hr /><p className="fine-print">Card only. No Shop Pay, wallet, native checkout fallback, or extra buyer fee.</p></aside>}</div>}
     </>}</main><footer className="shopper-footer">Powered by Mulch · Payment confirmation comes from the verified ledger.</footer></div>;
 }

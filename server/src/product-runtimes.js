@@ -1,0 +1,98 @@
+import { createCustomerSubscriptions, matchesCustomerSubscriptionsPublic } from './customer-subscriptions.js';
+import { createCustomerPortal, isCustomerPortalPublicPath } from './customer-portal.js';
+import { createCustomerSubscriptionPortalAdapter } from './customer-subscription-portal-adapter.js';
+import { createCustomerUpsells, isCustomerUpsellsPublicPath } from './customer-upsells.js';
+import { createCustomerEngagement, isCustomerEngagementPublicPath } from './customer-engagement.js';
+import { createCustomerTracking, isCustomerTrackingPublicPath } from './customer-tracking.js';
+import { createCustomerRefunds } from './customer-refunds.js';
+import { createCheckoutDomains } from './checkout-domains.js';
+import { createMerchantAiMcp, isMerchantAiMcpPublicPath } from './merchant-ai-mcp.js';
+import { openOrderSnapshot } from './shopper-order-contract.js';
+import { fail, send, uuid } from './security.js';
+
+const PRIVATE_SECTIONS = new Set(['customer-subscriptions','customer-portal','customer-upsells','customer-engagement','customer-tracking','customer-refunds','checkout-domain','ai-mcp']);
+const PRESENTATION = /^\/api\/customer-presentation\/checkouts\/([^/]+)$/;
+export const isProductRuntimePublicPath = pathname => PRESENTATION.test(pathname)
+  || [matchesCustomerSubscriptionsPublic,isCustomerPortalPublicPath,isCustomerUpsellsPublicPath,isCustomerEngagementPublicPath,isCustomerTrackingPublicPath,isMerchantAiMcpPublicPath].some(match => match(pathname))
+  || pathname === '/api/checkout-domain/store' || /^\/api\/checkout-domain\/checkouts(?:\/[^/]+(?:\/pay)?)?$/.test(pathname);
+
+export function createProductRuntimes(options) {
+  const {pool,env,models,shopify,entitlements,shopperCheckout: original,shopperOrders,authority,review,completion,provider} = options;
+  const supplied = options.adapters ?? {};
+  let engagement;
+  const checkout = Object.freeze({ ...original,
+    async create(storeId,input) {
+      if (engagement?.configured) await engagement.resolveCheckout({storeId,requestId:input?.requestId,items:input?.items});
+      return original.create(storeId,input);
+    },
+    async pay(id,token,input) {
+      if (engagement?.configured) {
+        const row = await original.authorize(id,token);
+        // Only before a new submission. Already-submitted payments keep their
+        // original reconciliation path even after publication/consent changes.
+        // Checkout rows do not contain a payment state. The shared fee attempt
+        // owns this transition, including unknown/lost provider outcomes.
+        const attempts = (await pool.query(`SELECT status,payment_id FROM mulch_fee_attempts
+          WHERE store_id=$1 AND command_key=$2`,[row.store_id,`mulch-checkout-${id}`])).rows;
+        const attempt = attempts[0];
+        if (attempts.length === 0 || (attempts.length === 1 && !attempt.payment_id && ['quoting','prepared'].includes(attempt.status))) {
+          const snapshot = openOrderSnapshot(row,env.PAYLOAD_ENCRYPTION_KEY);
+          await engagement.resolveCheckout({storeId:row.store_id,requestId:row.request_id,items:snapshot.input.items});
+        }
+      }
+      return original.pay(id,token,input);
+    }
+  });
+  const shared = {...options,shopperCheckout:checkout,shopperAuthority:authority,shopperReview:review};
+  const subscriptions = supplied.subscriptions ?? createCustomerSubscriptions({...shared,customers:supplied.customers,subscriptionProvider:supplied.subscriptionProvider});
+  const portalAdapter = supplied.portalAdapter ?? createCustomerSubscriptionPortalAdapter({pool,models,env});
+  const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:supplied.customerAuth});
+  engagement = supplied.engagement ?? createCustomerEngagement(shared);
+  const upsells = supplied.upsells ?? createCustomerUpsells({...shared,retentionProvider:supplied.retentionProvider});
+  const storefront = supplied.storefront ?? {async publishedStore(storeId) {
+    uuid(storeId);
+    const publication = (await pool.query(`SELECT p.id,p.store_id,s.owner_id FROM mulch_engagement_publications p
+      JOIN mulch_app_stores s ON s.id=p.store_id
+      JOIN mulch_app_resources r ON r.id=p.resource_id AND r.store_id=p.store_id AND r.version=p.resource_version
+      WHERE p.store_id=$1 AND p.enabled=true
+      AND p.kind='buy-link' ORDER BY p.published_at DESC,p.id LIMIT 1`,[storeId])).rows[0];
+    if (!publication) return null;
+    const row = await models.storeRow(publication.owner_id,storeId);
+    const expiry = row.owner_admin_access === true ? Date.now()+300000 : Math.min(new Date(row.paid_until).getTime(),new Date(row.verification_expires_at).getTime(),Date.now()+300000);
+    if (!(expiry>Date.now())) return null;
+    return {storeId,publicationId:publication.id,origin:env.APP_ORIGIN,published:true,verified:true,paidAccess:true,expiresAt:new Date(expiry).toISOString()};
+  }};
+  const tracking = supplied.tracking ?? createCustomerTracking({...shared,storefront,provider:supplied.trackingProvider,secrets:supplied.trackingSecrets});
+  const refunds = supplied.refunds ?? createCustomerRefunds({...shared,provider:supplied.refundProvider});
+  const domains = supplied.domains ?? createCheckoutDomains({...shared,provider:supplied.domainProvider});
+  const ai = supplied.ai ?? createMerchantAiMcp({...shared,provider:supplied.aiProvider});
+  const controllers = {subscriptions,portal,upsells,engagement,tracking,refunds,domains,ai};
+  let worker=null,working=null;
+  async function handle(req,res,url,context={}) {
+    if (PRESENTATION.test(url.pathname)) {
+      if(req.method!=='GET'||url.search) fail('not_found','Presentation route not found.',404);
+      const id=PRESENTATION.exec(url.pathname)[1]; uuid(id);
+      const token=req.headers['x-mulch-checkout-token'];
+      if(typeof token!=='string') fail('not_found','Buyer checkout access is required.',404);
+      const row=await original.authorize(id,token);
+      let presentation=null;
+      if(engagement.configured){const snapshot=openOrderSnapshot(row,env.PAYLOAD_ENCRYPTION_KEY);presentation=await engagement.resolveCheckout({storeId:row.store_id,requestId:row.request_id,items:snapshot.input.items});}
+      send(res,200,{storeId:row.store_id,presentation}); return true;
+    }
+    if(context.row){const section=url.pathname.split('/')[4];if(!PRIVATE_SECTIONS.has(section))return false;}
+    else if(!isProductRuntimePublicPath(url.pathname))return false;
+    for(const controller of Object.values(controllers)) if(await controller.handle(req,res,url,context))return true;
+    return false;
+  }
+  async function completed(job,result) {
+    // Optional attribution is never allowed to turn a verified captured payment
+    // or recorded order into a retry, create another charge or rewind its queue.
+    if(result?.paymentStatus==='succeeded'||result?.paymentStatus==='paid') {
+      await Promise.allSettled([engagement.recordOutcome({checkoutId:job.checkoutId}),tracking.recordPaymentCompletion({checkoutId:job.checkoutId})]);
+    }
+    if(subscriptions.configured&&job.source==='whop') {try{await subscriptions.paymentEvent(job);}catch{}}
+  }
+  function start(){subscriptions.startWorker();if(tracking.configured&&!worker){worker=setInterval(()=>{if(!working)working=tracking.dispatchOutbox({limit:5}).catch(()=>{}).finally(()=>{working=null;});},30000);worker.unref?.();}}
+  async function stop(){if(worker)clearInterval(worker);worker=null;await subscriptions.stopWorker();if(working)await working;}
+  return Object.freeze({handle,checkout,completed,start,stop,guardHost:domains.guardHost,...controllers});
+}

@@ -13,6 +13,7 @@ import { PurchasePage, StoreCreator } from './pages/Purchase';
 import { DashboardPage } from './pages/Dashboard';
 import { currentStoreBootstrap } from './lib/store-refresh';
 import { shouldRecheckMerchantAccess } from './lib/merchant-billing';
+import { authenticatedLandingPath, isDashboardEntryPath } from './lib/onboarding-navigation';
 export function App() {
   const path = usePath(); const generation = useRef(0); const pollPending = useRef(false);
   const [session, setSession] = useState<Session | null>(null); const [access, setAccess] = useState<Access | null>(null);
@@ -47,7 +48,7 @@ export function App() {
         window.location.assign(checkoutRedirectUrl(checkoutPlan, config?.checkoutOrigin));
         return;
       }
-      navigate(nextGate === 'dashboard' ? '/dashboard' : '/purchase', true);
+      navigate(authenticatedLandingPath(next, result.access, result.stores), true);
     } catch (err) { if (version === generation.current) { setError(describeError(err)); navigate('/purchase', true); } }
     finally { setBusy(false); }
   }
@@ -62,6 +63,9 @@ export function App() {
           const result = await loadAccess(api, nextSession);
           if (!active || version !== generation.current) return;
           setAccess(result.access); setStores(result.stores); setStoreId(result.stores[0]?.id ?? '');
+          if (paidGate(nextSession, result.access) === 'dashboard' && isDashboardEntryPath(window.location.pathname, true)) {
+            navigate(authenticatedLandingPath(nextSession, result.access, result.stores), true);
+          }
         }
       } catch (err) { if (active) { setError(describeError(err)); setAccess(null); setStores([]); } }
       finally { if (active) setInitialized(true); }
@@ -79,8 +83,8 @@ export function App() {
       }
       navigate('/purchase', true);
     }
-    else if (gate === 'dashboard' && (path === '/' || path === '/purchase' || path === '/login' || path === '/signup')) navigate('/dashboard', true);
-  }, [initialized, gate, path, config]);
+    else if (gate === 'dashboard' && isDashboardEntryPath(path)) navigate(authenticatedLandingPath(session, access, stores, storeId), true);
+  }, [initialized, gate, path, config, session, access, stores, storeId]);
   async function refreshAccess() { if (session?.authenticated) await applySession(session, true); }
   // Current server leases are checked regularly and on return to the page. Uncertainty removes all private data.
   useEffect(() => {
@@ -143,7 +147,8 @@ export function App() {
     const version = generation.current;
     const result = await loadAccess(api, session);
     if (version !== generation.current) return;
-    setAccess(result.access); setStores(result.stores); setStoreId(result.stores.some(item => item.id === store.id) ? store.id : ''); navigate('/dashboard', true);
+    setAccess(result.access); setStores(result.stores); setStoreId(result.stores.some(item => item.id === store.id) ? store.id : '');
+    navigate(authenticatedLandingPath(session, result.access, result.stores, store.id), true);
   }
   function onStore(id: string) {
     if (id !== storeId && stores.some(store => store.id === id && validStoreAccess(store, access))) {
@@ -165,7 +170,7 @@ export function App() {
   if (gate === 'login') return <div className="boot-screen"><Loading text="Returning to sign in…" /></div>;
   if (reconciling) return <div className="boot-screen"><Brand /><Loading text="Refreshing paid store permissions…" /></div>;
   if (gate === 'purchase' || !access || !session?.csrfToken) return <PurchasePage session={session!} access={access} error={error} busy={busy} refresh={refreshAccess} logout={logout} />;
-  if (!stores.length) return <div className="gate-page"><header className="gate-header"><Brand /><div className="row"><button className="button small" onClick={refreshAccess}>Refresh memberships</button><button className="button small" onClick={logout}>Sign out</button></div></header><main className="gate-content"><span className="eyebrow">ACTIVE PAID MEMBERSHIP VERIFIED</span><h1>Connect your purchased store.</h1>{error && <Notice error>{error}</Notice>}<StoreCreator access={access} csrf={session.csrfToken} api={api} onCreated={onCreated} /></main></div>;
+  if (!stores.length) return <div className="gate-page"><header className="gate-header"><Brand /><div className="row"><button className="button small" onClick={refreshAccess}>Refresh memberships</button><button className="button small" onClick={logout}>Sign out</button></div></header><main className="gate-content"><span className="eyebrow">ACTIVE PAID MEMBERSHIP VERIFIED</span><h1>Begin Shopify setup.</h1><p className="muted">Add your store below. Your Shopify connection guide opens next.</p>{error && <Notice error>{error}</Notice>}<StoreCreator access={access} csrf={session.csrfToken} api={api} onCreated={onCreated} /></main></div>;
   const route = resolveRoute(path), store = stores.find(item => item.id === storeId);
   if (!route) return <div className="boot-screen"><Brand /><Notice error>This page does not exist. No public dashboard or bypass route is available.</Notice><button className="button" onClick={() => navigate('/dashboard')}>Return to paid workspace</button></div>;
   if (!store) return <div className="boot-screen"><Notice error>Select a store with current paid membership proof.</Notice><button className="button" onClick={() => onStore(stores[0].id)}>Select available paid store</button></div>;

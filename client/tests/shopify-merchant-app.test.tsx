@@ -51,16 +51,16 @@ test('merchant guide follows the store-created, released, nonembedded app model 
     'Embedded app OFF', 'read_products', 'read_orders', '2026-10', 'Release', 'Approve Shopify OAuth', 'in this tab']) {
     assert.ok(html.includes(text), text);
   }
-  assert.match(html, /not a shared Mulch App Store app/);
+  assert.match(html, /confirm it belongs to this store’s organization/);
   assert.match(html, /does not automatically install storefront scripts, write production orders or activate customer payments/);
   assert.doesNotMatch(html, /write_orders|read_all_orders|read_customers|write_products|target="_blank"/);
 });
 
-test('portable onboarding requires each store’s dedicated read-only app and never copies sandbox credentials', () => {
+test('onboarding requires the selected store’s dedicated app without reusing checkout or sandbox credentials', () => {
   const html = render(status);
-  for (const text of ['new, dedicated read-only app', 'Do not reuse a checkout, sandbox or shared app',
-    'Leave existing checkout and sandbox apps unchanged', 'same onboarding works for test and production stores',
-    'each store’s own app and authorization', 'never copy a test connection', 'no optional scopes', 'not your Mulch email']) {
+  for (const text of ['Confirm your selected store', 'Do not reuse a checkout, sandbox or shared app',
+    'Leave existing checkout and sandbox apps unchanged', 'credentials from another store',
+    'Approve Shopify OAuth for this same store', 'no optional scopes', 'not your Mulch email']) {
     assert.ok(html.includes(text), text);
   }
   assert.ok(!html.includes('mulch-integration-test.myshopify.com'), 'The guide is not pinned to the operator’s test store');

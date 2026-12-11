@@ -35,7 +35,8 @@ function assertReportedScopes(html: string, scopes: string[]) {
 test('paid-order consent reuses the saved app and does not imply payment activation', () => {
   const html = render(status);
   for (const text of ['Update this store’s saved Shopify app', 'update that same app', 'write_orders',
-    'awaiting Shopify consent', 'saved credentials', 'does not activate customer payments', 'separate durable queue']) assert.ok(html.includes(text), text);
+    'awaiting Shopify consent', 'saved credentials', 'does not activate customer payments',
+    'separately authorized payment testing', 'Only after explicit authorization']) assert.ok(html.includes(text), text);
   assert.doesNotMatch(html, /Use a new, dedicated read-only app/);
 });
 

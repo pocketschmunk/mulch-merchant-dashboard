@@ -21,6 +21,23 @@ const same = (a, b, keys) => keys.every(k => String(a[k]) === String(b[k]));
 const denied = () => fail('customer_portal_auth_required', 'Current customer sign-in is required.', 401);
 const changed = () => fail('customer_portal_auth_binding_changed', 'Current store binding changed.', 409);
 const unavailable = () => fail('customer_portal_auth_unavailable', 'Customer sign-in is unavailable.', 503);
+const CALLBACK_REASONS = Object.freeze({
+  callback_shape_invalid: 'Whop returned an invalid sign-in response. Start a new sign-in from the customer portal.',
+  provider_authorization_error: 'Whop did not complete authorization. Return to the customer portal to start a new sign-in.',
+  unsupported_callback_authority: 'Whop returned an unsupported authorization response. No customer session was created.',
+  state_invalid: 'The returned sign-in state did not match this attempt. Start a new sign-in from the customer portal.',
+  code_invalid: 'Whop did not return a valid authorization code. Start a new sign-in from the customer portal.',
+  state_cookie_missing: 'The browser sign-in cookie was not returned. Start sign-in from the customer portal and complete it in that same browser.',
+  state_cookie_invalid: 'The browser sign-in cookie was invalid. Start a new sign-in from the customer portal in the same browser.',
+  state_cookie_mismatch: 'This return does not match the browser that started sign-in. Start a new sign-in and finish it in the same browser.',
+  policy_changed: 'The customer portal policy changed. Return to the portal and accept the current policy before signing in.',
+  flow_expired_or_used: 'This sign-in attempt has expired or was already used. Start a new sign-in from the customer portal.'
+});
+function callbackDenied(reason) {
+  // Fixed codes only: never log the request, URL, state, code, cookie or provider data.
+  console.warn(JSON.stringify({ event: 'customer_portal_sign_in_rejected', reason }));
+  fail('customer_portal_auth_required', CALLBACK_REASONS[reason], 401, { reason });
+}
 const scopes = s => typeof s === 'string' && s.length <= 8000
   && /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/.test(s) ? s.split(' ') : [];
 
@@ -113,8 +130,10 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
     } catch { unavailable(); }
   }
   function error(res, e) {
+    const reason = e instanceof AppError && Object.hasOwn(CALLBACK_REASONS, e.details?.reason) ? e.details.reason : null;
     send(res, e instanceof AppError ? e.status : 503, { error: e instanceof AppError ? e.code : 'customer_portal_auth_unavailable',
-      message: 'Customer sign-in could not be verified. No provider success is implied.' });
+      message: reason ? CALLBACK_REASONS[reason] : 'Customer sign-in could not be verified. No provider success is implied.',
+      ...(reason ? { reason } : {}) });
   }
   async function handleStart(req, res, url) {
     const match = START.exec(url.pathname); if (!match) return false;
@@ -151,16 +170,28 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       if (!flow) return false;
       await requireReady(); await rateLimit(req, 'callback', 30);
       const keys = [...url.searchParams.keys()], state = url.searchParams.get('state'), code = url.searchParams.get('code');
-      if (req.method !== 'GET' || url.search.length > 4096 || keys.length !== 2 || !keys.includes('state') || !keys.includes('code')
-        || !token(state) || !/^[A-Za-z0-9_.~-]{1,2048}$/.test(code || '') || !equal(hash, flow.cookie_hash)
-        || !equal(sha(state), flow.state_hash) || flow.policy_version !== CUSTOMER_PORTAL_POLICY) denied();
+      if (req.method !== 'GET' || url.search.length > 4096 || keys.length > 16 || new Set(keys).size !== keys.length)
+        callbackDenied('callback_shape_invalid');
+      if (keys.some(k => ['error', 'error_description', 'error_uri'].includes(k))) callbackDenied('provider_authorization_error');
+      // RFC 6749 section 4.1.2 requires ignoring unrecognized response metadata.
+      // Only code/state are used below; metadata can never select a store, issuer,
+      // scope, account, token or customer. Known alternate authority is rejected.
+      if (keys.some(k => ['iss', 'access_token', 'id_token', 'token_type', 'response'].includes(k))) callbackDenied('unsupported_callback_authority');
+      if (!token(state) || !equal(sha(state), flow.state_hash)) callbackDenied('state_invalid');
+      if (!/^[A-Za-z0-9_.~-]{1,2048}$/.test(code || '')) callbackDenied('code_invalid');
+      if (!hash) {
+        const present = typeof req.headers.cookie === 'string' && req.headers.cookie.split(';').some(s => s.trim().startsWith(`${STATE_COOKIE}=`));
+        callbackDenied(present ? 'state_cookie_invalid' : 'state_cookie_missing');
+      }
+      if (!equal(hash, flow.cookie_hash)) callbackDenied('state_cookie_mismatch');
+      if (flow.policy_version !== CUSTOMER_PORTAL_POLICY) callbackDenied('policy_changed');
       await fresh(flow.store_id, flow);
       // One atomic autocommitted claim, BEFORE exchange. Lost/uncertain outcomes
       // are terminal; neither retries nor refreshes can reuse this state/code.
       const consumed = (await pool.query(`UPDATE ${FLOWS} SET consumed_at=clock_timestamp()
         WHERE id=$1 AND cookie_hash=$2 AND state_hash=$3 AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING *`,
       [flow.id, hash, flow.state_hash])).rows[0];
-      if (!consumed) denied();
+      if (!consumed) callbackDenied('flow_expired_or_used');
       const data = open(consumed, 'flow');
       if (!token(data.verifier) || !token(data.state) || !equal(sha(data.state), consumed.state_hash)
         || !token(data.nonce) || !equal(sha(data.nonce), consumed.nonce_hash)) denied();

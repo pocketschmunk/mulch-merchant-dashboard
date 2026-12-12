@@ -192,13 +192,60 @@ test('our durable state denies missing, wrong or duplicate cookie and malformed 
     const r = await f.call(f.callbackPath(), { headers: { cookie: value } }); assert.equal(r.handled, true); assert.equal(r.status, 401);
   }
   for (const path of [`/api/customer-auth/callback?state=${f.state}&state=${f.state}&code=x`, `/api/customer-auth/callback?state=${f.state}&error=access_denied`,
-    `/api/customer-auth/callback?state=${f.state}&code=x&extra=1`, `/api/customer-auth/callback?state=${f.state}&code=`, '/api/customer-auth/callback', '/api/customer-auth/callback?state=bad&code=x']) {
+    `/api/customer-auth/callback?state=${f.state}&code=x&code=y`, `/api/customer-auth/callback?state=${f.state}&code=`, '/api/customer-auth/callback', '/api/customer-auth/callback?state=bad&code=x']) {
     const r = await f.call(path); assert.equal(r.handled, true); assert.equal(r.status, 401);
   }
   const many = `/api/customer-auth/callback?${Array.from({ length: 8 }, () => `state=${secret()}`).join('&')}&state=${f.state}&code=x`;
   assert.equal((await f.call(many, { headers: { cookie: '' } })).status, 401);
   assert.equal((await f.call(f.callbackPath(), { method: 'POST' })).status, 401);
   assert.equal(f.flow().consumed_at, null); assert.equal(f.calls.length, 0);
+});
+
+test('OAuth response metadata is ignored, not mistaken for scope, account or customer authority', async () => {
+  const f = fixture(); await f.start();
+  const r = await f.call(f.callbackPath() + '&scope=admin&company_id=biz_Forged&account_id=biz_Forged&customer_id=user_Forged&extra=1');
+  assert.equal(r.status, 303); assert.equal(count(f, '/oauth/token'), 1);
+  const exchange = f.calls.find(c => c.path === '/oauth/token');
+  assert.equal(exchange.body.company_id, undefined); assert.equal(exchange.body.scope, undefined);
+  assert.equal(f.session().account_id, f.account.account_id); assert.equal(f.session().subject, f.subject);
+  const data = new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY).open(f.session().private_ciphertext, `mulch-customer-portal-session:${f.session().id}`);
+  assert.deepEqual(data.scopes, ['openid']);
+  const absent = fixture(); await absent.start();
+  const missingCookie = await absent.call(absent.callbackPath() + '&scope=openid', { headers: { cookie: '' } });
+  assert.equal(missingCookie.status, 401); assert.equal(missingCookie.value.reason, 'state_cookie_missing');
+  assert.equal(absent.flow().consumed_at, null); assert.equal(absent.calls.length, 0);
+});
+
+test('duplicate metadata, excessive query, provider error and alternate token or issuer authority cannot reach exchange', async () => {
+  const f = fixture(); await f.start();
+  for (const query of ['&scope=openid&scope=openid', '&extra=' + 'x'.repeat(4096),
+    '&' + Array.from({ length: 15 }, (_, i) => `extra${i}=1`).join('&'),
+    '&error=access_denied', '&error_description=DO_NOT_EXPOSE', '&error_uri=https://evil.example.test',
+    '&iss=https://evil.example.test', '&access_token=DO_NOT_EXPOSE', '&id_token=DO_NOT_EXPOSE', '&token_type=Bearer', '&response=DO_NOT_EXPOSE']) {
+    const r = await f.call(f.callbackPath() + query); assert.equal(r.status, 401); noPrivate(r.value);
+  }
+  assert.equal(f.flow().consumed_at, null); assert.equal(f.calls.length, 0);
+});
+
+test('callback diagnostics use fixed reasons only and never disclose secrets or raw parameters', async t => {
+  const logs = []; t.mock.method(console, 'warn', value => logs.push(JSON.parse(value)));
+  const f = fixture(); await f.start(); const original = f.jar.get(STATE_COOKIE);
+  const cases = [
+    [{ headers: { cookie: '' } }, 'state_cookie_missing'],
+    [{ headers: { cookie: `${STATE_COOKIE}=DO_NOT_EXPOSE` } }, 'state_cookie_invalid'],
+    [{ headers: { cookie: `${STATE_COOKIE}=${secret()}` } }, 'state_cookie_mismatch']
+  ];
+  for (const [options, reason] of cases) {
+    const r = await f.call(f.callbackPath(), options);
+    assert.deepEqual(Object.keys(r.value).sort(), ['error', 'message', 'reason']); assert.equal(r.value.reason, reason);
+    assert.deepEqual(logs.at(-1), { event: 'customer_portal_sign_in_rejected', reason }); noPrivate(r.value);
+  }
+  f.flow().policy_version = 'old'; assert.equal((await f.call(f.callbackPath())).value.reason, 'policy_changed');
+  f.flow().policy_version = CUSTOMER_PORTAL_POLICY; f.flow().expires_at = new Date(Date.now() - 1).toISOString();
+  assert.equal((await f.call(f.callbackPath())).value.reason, 'flow_expired_or_used');
+  assert.equal(f.flow().consumed_at, null); assert.equal(f.calls.length, 0);
+  const serialized = JSON.stringify(logs); assert.equal(serialized.includes(f.state), false); assert.equal(serialized.includes(original), false);
+  assert.equal(serialized.includes('code_Test'), false); noPrivate(logs);
 });
 
 test('callback consumes before exact public JSON exchange, sets independent session and redirects cleanly without PII', async () => {

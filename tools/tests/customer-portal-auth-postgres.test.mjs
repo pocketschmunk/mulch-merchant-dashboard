@@ -76,6 +76,13 @@ test('standalone portal sign-in works against real disposable PostgreSQL without
     }
     await t.test('real state claim, encrypted session, genuine-subject binding and exact issuer CSRF work without enrollment', async () => {
       const f = await fixture(), returned = response();
+      f.callbackUrl.searchParams.set('scope', 'admin'); f.callbackUrl.searchParams.set('company_id', 'biz_Forged');
+      f.callbackUrl.searchParams.set('extra', 'metadata-only');
+      const missingCookie = response();
+      await f.auth.maybeHandleCallback(request('GET'), missingCookie, f.callbackUrl);
+      assert.equal(missingCookie.status, 401); assert.equal(JSON.parse(missingCookie.body).reason, 'state_cookie_missing');
+      assert.equal(f.exchanges(), 0);
+      assert.equal((await pool.query('SELECT consumed_at FROM mulch_customer_portal_auth_flows WHERE store_id=$1', [f.storeId])).rows[0].consumed_at, null);
       assert.equal(await f.auth.maybeHandleCallback(request('GET', undefined, { cookie: f.stateCookie }), returned, f.callbackUrl), true);
       assert.equal(returned.status, 303); assert.equal(returned.headers.location, `/customer-portal/${f.storeId}`);
       const cookie = returned.headers['set-cookie'].find(value => value.startsWith('__Host-mulch-customer-portal-auth=')).split(';')[0];

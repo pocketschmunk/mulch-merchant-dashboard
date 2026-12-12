@@ -3,6 +3,7 @@ import { SCOPES, encryptToken, decryptToken } from './shopify-security.js';
 
 const unavailable = () => fail('shopify_merchant_apps_unavailable', 'Merchant-created Shopify apps require configured infrastructure and the explicit merchant-app schema.', 503);
 const invalid = () => fail('shopify_app_credentials_invalid', 'Supply both a valid Shopify Client ID and Client Secret, or omit both to reconnect the saved app.', 400);
+const identical = () => fail('shopify_app_credentials_invalid', 'The Client Secret must be different from the Client ID. Copy the Client Secret from this Shopify app\'s Settings > Credentials.', 400);
 
 // Use the inherited AES-GCM envelope, with unambiguous tenant/app/generation AAD.
 export function merchantUse(current, use) {
@@ -45,7 +46,11 @@ export function createMerchantApps(pool, config) {
   function secret(credential) {
     return decryptToken(config.key, credential.secret_ciphertext, credential.shop_domain, credential.store_id, merchantUse(credential, 'client-secret'));
   }
-  function appConfig(credential) { return { ...config, clientId: credential.client_id, secret: secret(credential) }; }
+  function appConfig(credential) {
+    const clientSecret = secret(credential);
+    if (clientSecret === credential.client_id) identical();
+    return { ...config, clientId: credential.client_id, secret: clientSecret };
+  }
   async function prepare(client, current, previous, input = {}) {
     const suppliedId = Object.hasOwn(input, 'clientId'); const suppliedSecret = Object.hasOwn(input, 'clientSecret');
     if (suppliedId !== suppliedSecret) invalid();
@@ -58,6 +63,7 @@ export function createMerchantApps(pool, config) {
     } else {
       const saved = active(previous); clientId = saved.client_id; clientSecret = secret(saved);
     }
+    if (clientSecret === clientId) identical();
     // The unique public ID wins across concurrent shops/tenants. Never use an
     // upsert that reassigns ownership, even for retired or redacted credentials.
     await client.query(`INSERT INTO mulch_shopify_app_bindings(client_id,store_id,owner_id,shop_domain)

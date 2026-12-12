@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { createShopify } from '../src/shopify.js';
 import { createProvider, SHOP_QUERY } from '../src/shopify-provider.js';
 import { shopifyConfiguration, exactShop, TEST_SHOP, SCOPES, encryptToken, decryptToken } from '../src/shopify-security.js';
-import { merchantUse } from '../src/shopify-merchant-apps.js';
+import { createMerchantApps, merchantUse } from '../src/shopify-merchant-apps.js';
 
 const fixture = () => ({ APP_ORIGIN: 'https://merchant.example.test', SHOPIFY_MERCHANT_APPS_ENABLED: 'yes', SHOPIFY_SYNC_ENABLED: 'yes',
   SHOPIFY_ALLOWED_SHOPS: 'paid-owned', MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY: randomBytes(32).toString('base64') });
@@ -99,4 +99,39 @@ test('withVerifiedOwnership is frozen into the adapter but rejects default-disab
   assert.equal(Object.isFrozen(adapter), true);
   await assert.rejects(adapter.withVerifiedOwnership({}, row, unexpected), error => error.code === 'shopify_not_configured' && error.status === 503);
   assert.equal(calls, 0);
+});
+
+test('identical supplied app credentials are rejected before any database or provider operation', async () => {
+  const config = shopifyConfiguration(fixture()); let writes = 0;
+  const apps = createMerchantApps({}, config);
+  const current = { store_id: row.id, owner_id: row.owner_id, shop_domain: row.shop_domain, generation: 8 };
+  const clientId = 'fixture-public-client-1111';
+  await assert.rejects(apps.prepare({ query: async () => { writes++; throw new Error('Must not query'); } }, current, null,
+    { clientId, clientSecret: clientId }), error => {
+    assert.equal(error.code, 'shopify_app_credentials_invalid'); assert.equal(error.status, 400);
+    assert.match(error.message, /Client Secret must be different from the Client ID/);
+    assert.equal(error.message.includes(clientId), false); return true;
+  });
+  assert.equal(writes, 0);
+});
+
+test('identical saved credentials cannot be used for callback verification or blank-pair reuse', async () => {
+  const config = shopifyConfiguration(fixture()); const apps = createMerchantApps({}, config);
+  const credential = { store_id: row.id, owner_id: row.owner_id, shop_domain: row.shop_domain, generation: 7, client_id: 'fixture-public-client-1111' };
+  const encoded = encryptToken(config.key, credential.client_id, row.shop_domain, row.id, merchantUse(credential, 'client-secret'));
+  assert.throws(() => apps.appConfig({ ...credential, secret_ciphertext: encoded }), error => error.code === 'shopify_app_credentials_invalid');
+  let writes = 0;
+  const previous = { ...credential, active_merchant_generation: 7, merchant_client_id: credential.client_id, merchant_secret_ciphertext: encoded };
+  await assert.rejects(apps.prepare({ query: async () => { writes++; throw new Error('Must not query'); } },
+    { ...credential, generation: 8 }, previous, {}), error => error.code === 'shopify_app_credentials_invalid');
+  assert.equal(writes, 0);
+});
+
+test('distinct app credentials still decrypt unchanged for the exact tenant and generation', () => {
+  const config = shopifyConfiguration(fixture()); const apps = createMerchantApps({}, config);
+  const credential = { store_id: row.id, owner_id: row.owner_id, shop_domain: row.shop_domain, generation: 7, client_id: 'fixture-public-client-1111' };
+  const secret = 'fixture-private-secret-2222';
+  const encoded = encryptToken(config.key, secret, row.shop_domain, row.id, merchantUse(credential, 'client-secret'));
+  const app = apps.appConfig({ ...credential, secret_ciphertext: encoded });
+  assert.equal(app.clientId, credential.client_id); assert.equal(app.secret, secret);
 });

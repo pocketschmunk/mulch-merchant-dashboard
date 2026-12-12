@@ -6,12 +6,14 @@ export const SHOPIFY_DISPLAY_LIMIT = 50;
 type ShopifyStore = Pick<Store, 'id' | 'shopDomain'>;
 
 export interface ShopifyAppCredentials { clientId: string; clientSecret: string }
+export const SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE = "The Client Secret must be different from the Client ID. Copy the Client Secret from this Shopify app's Settings > Credentials.";
 
 // Saved public IDs are display-only: reuse is requested by omitting BOTH fields.
 export function shopifyCredentialPair(fields: ShopifyAppCredentials, saved = false): ShopifyAppCredentials | undefined {
   const clientId = fields.clientId.trim(), clientSecret = fields.clientSecret;
   if (!clientId && !clientSecret.trim() && saved) return undefined;
   if (!clientId || !clientSecret.trim()) throw new Error('Enter both the Client ID and Client Secret, or leave both blank to reuse a saved app. A first connection requires both.');
+  if (clientSecret === clientId) throw new Error(SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE);
   return { clientId, clientSecret };
 }
 

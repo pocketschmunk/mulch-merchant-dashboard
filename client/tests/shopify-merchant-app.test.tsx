@@ -217,6 +217,22 @@ test('credential pair validation rejects every half-pair and allows blank reuse 
   assert.equal(canConnectShopify({ ...saved, status: 'redacted' }, store.shopDomain, blank), false);
 });
 
+test('duplicated Client ID in the secret field blocks submission with a visible corrective warning', async () => {
+  const fields = { clientId: pair.clientId, clientSecret: pair.clientId };
+  assert.throws(() => shopifyCredentialPair(fields), /Client Secret must be different from the Client ID/);
+  assert.throws(() => shopifyCredentialPair({ ...fields, clientId: ` ${fields.clientId} ` }), /must be different/);
+  assert.equal(canConnectShopify(status, store.shopDomain, fields), false);
+  assert.equal(canConnectShopify(saved, store.shopDomain, fields), false);
+  const calls: { path: string; options: unknown }[] = [];
+  await assert.rejects(startShopifyAuthorization(recordingApi(calls), store, 'fixture-csrf', origin, fields), /must be different/);
+  assert.equal(calls.length, 0);
+  const html = render(status, fields);
+  assert.match(html, /Client Secret must be different from the Client ID/);
+  assert.match(html, /aria-invalid="true"/);
+  assert.match(html, /disabled=""[^>]*>Connect Shopify/);
+  assert.doesNotMatch(render(status, pair), /Client Secret must be different from the Client ID/);
+});
+
 test('typed credentials travel only in the bound-store CSRF POST body; four-argument and blank reuse callers are unchanged', async () => {
   const path = storePath(store.id, 'connections/shopify');
   for (const credentials of [pair, undefined, blank]) {

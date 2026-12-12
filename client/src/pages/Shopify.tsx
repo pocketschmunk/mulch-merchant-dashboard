@@ -3,7 +3,7 @@ import type { ShopifyOrder, ShopifyProduct, ShopifyStatus, Store } from '../type
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
 import { navigate } from '../lib/navigation';
-import { canConnectShopify, canSyncShopify, isCurrentShopifyOperation, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, shopifyAmount, shopifyAuthorizationCredentials, startShopifyAuthorization, syncShopifyView } from '../lib/shopify';
+import { canConnectShopify, canSyncShopify, isCurrentShopifyOperation, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE, shopifyAmount, shopifyAuthorizationCredentials, startShopifyAuthorization, syncShopifyView } from '../lib/shopify';
 import type { ShopifyAppCredentials, ShopifyOperationScope, ShopifyView } from '../lib/shopify';
 import { Badge, Empty, Field, Loading, Metric, Notice, Panel } from '../components/UI';
 
@@ -90,6 +90,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
   const restoredAuthorization = scopeError && validGrantedConnection;
   const failed = status && ['error', 'failed'].includes(status.sync.state) && !restoredAuthorization;
   const incompatibleApp = scopeError && !restoredAuthorization;
+  const duplicateCredentials = Boolean(app && credentialsOpen && clientId.trim() && clientSecret === clientId.trim());
   return <div className="stack">
     <Panel title="Shopify Store Sync" action={<button className="button small" disabled={busy} onClick={onRefresh}>Refresh status</button>}>
       <p><strong>{shopDomain}</strong></p>
@@ -129,12 +130,13 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
           </> : <Notice>A first connection requires both your dedicated {paidOrders ? 'Mulch' : 'read-only'} app’s Client ID and Client Secret.</Notice>}
           {!credentialsOpen ? <button type="button" className="button" disabled={busy || !app.ready || !status?.configured || redacted} onClick={onOpenCredentials}>{app.saved ? 'Replace app credentials' : 'Enter app credentials'}</button> : <>
           <p className="fine-print">Enter Shopify app credentials manually. These are API credentials, not your Mulch sign-in email and password. Browser login autofill is not used.</p>
+          {duplicateCredentials && <Notice error>{SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE}</Notice>}
           <div className="form-grid" data-1p-ignore="true" data-lpignore="true" data-bwignore="true">
             <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint={`Use this store’s dedicated ${paidOrders ? 'Mulch' : 'read-only'} app Client ID, not your Mulch email or a checkout/sandbox app ID. Saved IDs are not inserted into this input.`}>
               <input name="mulch-shopify-app-public-id" autoComplete="off" autoCapitalize="none" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientSecret.trim()} value={clientId} onChange={event => onClientId?.(event.target.value)} />
             </Field>
             <Field label={app.saved ? 'Replacement Client Secret' : 'Client Secret'} hint="Sent only in the CSRF-protected request body. Typed credentials are cleared on submission or store change, not saved in browser storage.">
-              <input name="mulch-shopify-app-private-key" type="password" autoComplete="new-password" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientId.trim()} value={clientSecret} onChange={event => onClientSecret?.(event.target.value)} />
+              <input name="mulch-shopify-app-private-key" type="password" autoComplete="new-password" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" aria-invalid={duplicateCredentials || undefined} disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientId.trim()} value={clientSecret} onChange={event => onClientSecret?.(event.target.value)} />
             </Field>
           </div>
           <button type="button" className="button small" disabled={busy} onClick={onCloseCredentials}>Cancel credential entry</button>

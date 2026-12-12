@@ -6,6 +6,7 @@ import { PLANS, TIERS } from './fees.js';
 import { capabilities, setupChecks } from './readiness.js';
 import { securityHeaders, serveStatic } from './static.js';
 import { createShopify } from './shopify.js';
+import { shopifyCallbackIssue } from './shopify-security.js';
 import { createMerchantOnboarding } from './merchant-onboarding.js';
 import { createMerchantTransactionFees, transactionFeeError } from './merchant-transaction-fees.js';
 import { createSubscriberSetup } from './subscriber-setup.js';
@@ -317,7 +318,14 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         case 'ai-mcp': return send(res, 200, { configured: false, verified: false, message: 'AI & MCP scope is unverified. No AI service, MCP credential or live automation is configured.' });
         default: fail('not_found', 'API route not found.', 404);
       }
-    } catch (error) { errorResponse(res, error); }
+    } catch (error) {
+      const issue = shopifyCallbackIssue(error);
+      if (req.method === 'GET' && req.url?.split('?')[0] === '/api/shopify/callback' && issue) {
+        // Fixed categories only: never log URL, code, state, HMAC, host or keys.
+        console.warn(JSON.stringify({ event: 'shopify_callback_rejected', issue }));
+      }
+      errorResponse(res, error);
+    }
   });
   server.requestTimeout = 30000;
   server.headersTimeout = 15000;

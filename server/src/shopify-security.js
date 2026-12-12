@@ -64,33 +64,56 @@ export function validateOAuth(url, config, now = Date.now()) {
 export function parseOAuth(url, config, now = Date.now()) {
   return oauthFields(url, config, now, false);
 }
+const CALLBACK_FAILURES = Object.freeze({
+  malformed_url: 'The Shopify callback URL is malformed. Return to Mulch and start a new Connect Shopify attempt.',
+  unsupported_parameters: 'Shopify returned unsupported callback parameters. Contact Mulch with this error message, not the callback URL.',
+  duplicate_parameters: 'The Shopify callback contains duplicate parameters. Return to Mulch and start a new Connect Shopify attempt.',
+  malformed_parameters: 'The Shopify callback contains malformed parameters. Return to Mulch and start a new Connect Shopify attempt.',
+  missing_state: 'Shopify did not return the Mulch authorization state. Return to Mulch and start a new Connect Shopify attempt in the same browser tab.',
+  missing_fields: 'Shopify did not return all required callback fields. Return to Mulch and start a new Connect Shopify attempt.',
+  malformed_signature: 'The Shopify callback signature is malformed. Return to Mulch and start a new Connect Shopify attempt.',
+  signature_mismatch: 'The Shopify callback signature could not be verified. Confirm that the Client ID and Client Secret come from the same Shopify app, then start a new Connect Shopify attempt. Do not share the secret or callback URL.',
+  malformed_timestamp: 'The Shopify callback timestamp is malformed. Return to Mulch and start a new Connect Shopify attempt.',
+  stale_timestamp: 'The signed Shopify callback is too old or has a future timestamp. Return to Mulch and complete a new Connect Shopify attempt promptly; do not refresh this callback page.',
+  malformed_state: 'The returned Shopify authorization state is malformed. Return to Mulch and start a new Connect Shopify attempt.',
+  malformed_code: 'The returned Shopify authorization code is malformed. Contact Mulch with this error message, not the callback URL.',
+  malformed_host: 'The Shopify callback host format is unsupported. Contact Mulch with this error message, not the callback URL.',
+});
+export function shopifyCallbackIssue(error) {
+  const issue = error?.details?.callbackIssue;
+  return error?.code === 'shopify_callback_invalid' && typeof issue === 'string' && Object.hasOwn(CALLBACK_FAILURES, issue) ? issue : null;
+}
 function oauthFields(url, config, now, verify) {
   requireConfigured(config);
-  const bad = () => fail('shopify_callback_invalid', 'The Shopify authorization callback is invalid or expired.', 400);
-  if (!(url instanceof URL) || url.pathname !== '/api/shopify/callback' || url.hash || url.search.length > 4096 || /%(?![0-9a-fA-F]{2})/.test(url.search)) bad();
+  const bad = issue => fail('shopify_callback_invalid', CALLBACK_FAILURES[issue], 400, { callbackIssue: issue });
+  if (!(url instanceof URL) || url.pathname !== '/api/shopify/callback' || url.hash || url.search.length > 4096 || /%(?![0-9a-fA-F]{2})/.test(url.search)) bad('malformed_url');
   const fields = new Map();
   const allowed = new Set(['shop', 'code', 'state', 'timestamp', 'hmac', 'host']);
   for (const [key, value] of url.searchParams) {
-    if (!allowed.has(key) || fields.has(key) || /[\u0000-\u001f\u007f\uFFFD]/.test(key + value)) bad();
+    if (!allowed.has(key)) bad('unsupported_parameters');
+    if (fields.has(key)) bad('duplicate_parameters');
+    if (/[\u0000-\u001f\u007f\uFFFD]/.test(key + value)) bad('malformed_parameters');
     fields.set(key, value);
   }
-  for (const key of ['shop', 'code', 'state', 'timestamp', 'hmac']) if (!fields.has(key)) bad();
+  for (const key of ['shop', 'code', 'state', 'timestamp', 'hmac']) if (!fields.has(key)) bad(key === 'state' ? 'missing_state' : 'missing_fields');
   const hmac = fields.get('hmac');
-  if (!/^[0-9a-f]{64}$/.test(hmac)) bad();
+  if (!/^[0-9a-f]{64}$/.test(hmac)) bad('malformed_signature');
   const ordered = new URLSearchParams([...fields].filter(([key]) => key !== 'hmac').sort(([a], [b]) => a.localeCompare(b)));
   if (verify) {
     const calculated = createHmac('sha256', config.secret).update(ordered.toString().replaceAll('+', '%20')).digest();
-    if (!timingSafeEqual(calculated, Buffer.from(hmac, 'hex'))) bad();
+    if (!timingSafeEqual(calculated, Buffer.from(hmac, 'hex'))) bad('signature_mismatch');
   }
   const timestamp = fields.get('timestamp');
-  if (!/^[1-9][0-9]{9}$/.test(timestamp) || Math.abs(now - Number(timestamp) * 1000) > 300000) bad();
+  if (!/^[1-9][0-9]{9}$/.test(timestamp)) bad('malformed_timestamp');
+  if (Math.abs(now - Number(timestamp) * 1000) > 300000) bad('stale_timestamp');
   exactShop(fields.get('shop'), config);
-  if (!validOpaque(fields.get('state')) || !/^[A-Za-z0-9_-]{1,512}$/.test(fields.get('code'))) bad();
+  if (!validOpaque(fields.get('state'))) bad('malformed_state');
+  if (!/^[A-Za-z0-9_-]{1,512}$/.test(fields.get('code'))) bad('malformed_code');
   if (fields.has('host')) {
     const host = fields.get('host');
-    if (!/^[A-Za-z0-9_-]{1,512}={0,2}$/.test(host)) bad();
+    if (!/^[A-Za-z0-9_-]{1,512}={0,2}$/.test(host)) bad('malformed_host');
     const decoded = Buffer.from(host, 'base64url').toString('utf8');
-    if (Buffer.from(decoded).toString('base64url') !== host.replace(/=+$/, '') || !/^(?:[a-z0-9-]+\.myshopify\.com\/admin|admin\.shopify\.com\/store\/[a-z0-9-]+)$/.test(decoded)) bad();
+    if (Buffer.from(decoded).toString('base64url') !== host.replace(/=+$/, '') || !/^(?:[a-z0-9-]+\.myshopify\.com\/admin|admin\.shopify\.com\/store\/[a-z0-9-]+)$/.test(decoded)) bad('malformed_host');
     // host is authenticated but never used for redirection or outbound targets.
   }
   return { shop: fields.get('shop'), code: fields.get('code'), state: fields.get('state') };

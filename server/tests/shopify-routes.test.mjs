@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { fail } from '../src/security.js';
+import { parseOAuth } from '../src/shopify-security.js';
 import { USER, withServer, fakeEntitlements } from './api-fixtures.mjs';
 
 const storeId = randomUUID();
@@ -118,6 +119,25 @@ test('merchant callback awaits asynchronous structural validation before loading
   f.shopify.validateCallback = async () => { await Promise.resolve(); fail('shopify_callback_invalid', 'Invalid callback.', 400); };
   await withServer(async request => { assert.equal((await request('/api/shopify/callback?hmac=invalid', { authenticated: false })).status, 400); }, { ...f, env: { SHOPIFY_MERCHANT_APPS_ENABLED: 'yes' } });
   assert.deepEqual(f.calls, []);
+});
+
+test('callback diagnostics return only the failed check and log no URL or authorization values', async () => {
+  const f = fixtures(); const logs = []; const originalWarn = console.warn;
+  f.shopify.validateCallback = url => parseOAuth(url, { configured: true, merchantApps: true, paidOwned: true });
+  console.warn = (...args) => logs.push(args);
+  try {
+    await withServer(async request => {
+      const result = await request(`/api/shopify/callback?shop=${shopDomain}&code=private-fixture-code&hmac=${'1'.repeat(64)}&timestamp=${Math.floor(Date.now() / 1000)}`, { authenticated: false });
+      assert.equal(result.status, 400);
+      assert.equal(result.data.error, 'shopify_callback_invalid');
+      assert.deepEqual(result.data.details, { callbackIssue: 'missing_state' });
+      assert.match(result.data.message, /did not return the Mulch authorization state/);
+      assert.equal(JSON.stringify(result.data).includes('private-fixture-code'), false);
+      assert.equal(JSON.stringify(result.data).includes('1'.repeat(64)), false);
+    }, f);
+  } finally { console.warn = originalWarn; }
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(logs, [[JSON.stringify({ event: 'shopify_callback_rejected', issue: 'missing_state' })]]);
 });
 
 test('actual merchant adapter keeps paid status route usable with absent schema and rejects begin honestly with 503', async () => {

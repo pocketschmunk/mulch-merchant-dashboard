@@ -17,11 +17,11 @@ export function currentMerchantBilling(value: unknown, store: Store, now = Date.
   if (!value || typeof value !== 'object' || store.planStatus !== 'active') return false;
   const item = value as Record<string, unknown>;
   if (item.storeId !== store.id || item.plan !== store.plan || item.planStatus !== 'active') return false;
-  if (store.accessSource === 'owner-admin') {
-    return store.plan === 'premium' && item.accessSource === 'owner-admin'
+  if (store.accessSource === 'owner-admin' || store.accessSource === 'complimentary') {
+    return store.plan === 'premium' && item.accessSource === store.accessSource
       && item.paidAccessUntil === null && item.verificationExpiresAt === null;
   }
-  if (item.accessSource === 'owner-admin') return false;
+  if (item.accessSource === 'owner-admin' || item.accessSource === 'complimentary') return false;
   return ['paidAccessUntil', 'verificationExpiresAt'].every(key => typeof item[key] === 'string'
     && /^\d{4}-\d{2}-\d{2}T/.test(item[key] as string) && Date.parse(item[key] as string) > now);
 }

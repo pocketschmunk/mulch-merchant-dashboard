@@ -10,8 +10,14 @@ import { PlanCards } from './Purchase';
 export function MerchantBillingSummary({ store, snapshot, error = '' }: { store: Store; snapshot: MerchantBillingSnapshot | null; error?: string }) {
   const current = currentMerchantBilling(snapshot, store);
   const administrator = store.accessSource === 'owner-admin';
-  return <Panel title={administrator ? 'Administrator access' : 'Current paid store membership'}>
-    {error ? <Notice error>{error}</Notice> : current ? administrator ? <>
+  const complimentary = store.accessSource === 'complimentary';
+  return <Panel title={administrator ? 'Administrator access' : complimentary ? 'Complimentary Premium access' : 'Current paid store membership'}>
+    {error ? <Notice error>{error}</Notice> : current ? complimentary ? <>
+      <div className="row"><Badge tone="blue">Premium</Badge><Badge tone="good">Complimentary access</Badge></div>
+      <div className="data-row"><span>Bound store</span><strong>{store.name}</strong></div>
+      <div className="data-row"><span>Subscription payment</span><span>Waived · no expiry</span></div>
+      <p className="muted">The owner approved complimentary Premium access for this one store. Normal transaction fees apply. This is not a paid Whop subscription or administrator access.</p>
+    </> : administrator ? <>
       <div className="row"><Badge tone="blue">Premium</Badge><Badge tone="good">Administrator access</Badge></div>
       <div className="data-row"><span>Bound store</span><strong>{store.name}</strong></div>
       <div className="data-row"><span>Subscription requirement</span><span>Exempt</span></div>
@@ -46,18 +52,19 @@ export function MerchantBillingPage({ store, api, refreshAccess }: { store: Stor
     catch (err) { setError(describeError(err)); }
     finally { setBusy(false); }
   }
-  // A store switch immediately suppresses the previous store's summary, even
-  // before the cleanup effect runs. Requests cannot authorize anything here.
+  // Suppress the previous store's snapshot immediately on a store switch.
   const visible = snapshot?.storeId === store.id && snapshot.plan === store.plan ? snapshot : null;
   const administrator = store.accessSource === 'owner-admin';
+  const complimentary = store.accessSource === 'complimentary';
   return <div className="stack">
     <MerchantBillingSummary store={store} snapshot={visible} error={error} />
-    {!administrator && <>
+    {!administrator && !complimentary && <>
       <MerchantBillingRecovery mode="manage" />
       <Panel title="Refresh paid access"><p className="muted">Billing changes in Whop do not change your browser’s entitlement. Refresh payment verification to check the existing membership. This never creates a charge or replaces a store binding.</p><button className="button" onClick={refresh} disabled={busy}>{busy ? 'Checking payment evidence…' : 'Refresh payment verification'}</button></Panel>
       <Panel title="Published Mulch plan prices"><Notice>These are published Mulch prices, not provider-verified invoice or renewal amounts. Whop shows the actual invoice, saved billing method and effective cancellation date. Do not purchase an additional membership merely to update billing or change a bound plan.</Notice><PlanCards /></Panel>
       <Notice>Each purchased membership belongs to one store. Existing store bindings are preserved; a newly purchased unassigned membership does not silently replace this store’s plan. Merchant billing is separate from your shoppers’ subscriptions.</Notice>
     </>}
     {administrator && <Panel title="Administrator billing status"><p className="muted">This owner-admin store does not require a paid membership. The original Whop subscription remains independent and is not automatically canceled; this screen does not expose or invent payment evidence.</p><button className="button" onClick={refresh} disabled={busy}>{busy ? 'Refreshing access…' : 'Refresh access status'}</button></Panel>}
+    {complimentary && <Panel title="Complimentary billing status"><p className="muted">Your Premium subscription fee is waived for one store with no end date. Normal transaction fees and store verification requirements remain unchanged.</p><button className="button" onClick={refresh} disabled={busy}>{busy ? 'Refreshing access…' : 'Refresh access status'}</button></Panel>}
   </div>;
 }

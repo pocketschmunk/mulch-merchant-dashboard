@@ -1,3 +1,4 @@
+import { isComplimentaryStore } from './complimentary-access.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { object, uuid, fail, readBody, send } from './security.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
@@ -71,7 +72,7 @@ function sameDomain(saved, row, target, primary, shopId) {
 }
 function deadline(row, user, limit) {
   const admin = row.owner_admin_access === true && user.id === OWNER_ADMIN_USER_ID && user.email === OWNER_ADMIN_EMAIL;
-  const until = admin ? limit : Math.min(limit, time(row.verification_expires_at), time(row.paid_until));
+  const until = admin || isComplimentaryStore(row, user) ? limit : Math.min(limit, time(row.verification_expires_at), time(row.paid_until));
   if (!Number.isFinite(until) || until <= Date.now()) fail('subscription_required', 'Current paid store access is required.', 402);
   return until;
 }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { moneyMinor } from '../../fee-service/src/policy.js';
 import { AppError } from './security.js';
 import { ownerAdministratorAccess } from './owner-admin.js';
+import { complimentaryPremiumAccess } from './complimentary-access.js';
 
 export const SELLER_PLANS = Object.freeze([
   Object.freeze({ code: 'standard', name: 'Standard', amountMinor: 15000, variantId: 'plan_GcWXKubnKvKib', checkoutUrl: 'https://pay.mulchcheckout.com/?plan=standard' }),
@@ -106,6 +107,8 @@ export function createEntitlements({ pool, env = process.env, transport = fetch,
   async function refresh(user, { force = true } = {}) {
     const administrator = await ownerAdministratorAccess(pool, user);
     if (administrator) return { ...administrator, plans: SELLER_PLANS.map(({ variantId, ...plan }) => plan) };
+    const complimentary = await complimentaryPremiumAccess(pool, user);
+    if (complimentary) return { ...complimentary, plans: SELLER_PLANS.map(({ variantId, ...plan }) => plan) };
     if (!configured) return { hasAccess: false, entitlements: [], plans: SELLER_PLANS.map(({ variantId, ...plan }) => plan),
       verification: { configured: false, message: 'Paid subscription verification is not configured. Dashboard access remains locked.' } };
     const client = await pool.connect();
@@ -149,7 +152,7 @@ export function createEntitlements({ pool, env = process.env, transport = fetch,
         message = 'Whop payment evidence could not be verified. Access is locked; check your receipt and try again later. No additional charge was made.';
       }
       // A failed/partial/unknown refresh revokes the lease, not the user's data.
-      await client.query('UPDATE mulch_entitlements SET active=false,verification_expires_at=now(),updated_at=now() WHERE user_id=$1', [user.id]);
+      await client.query("UPDATE mulch_entitlements SET active=false,verification_expires_at=now(),updated_at=now() WHERE user_id=$1 AND status<>'complimentary'", [user.id]);
       for (const evidence of verified) {
         const existing = await client.query('SELECT user_id FROM mulch_entitlements WHERE provider_membership_id=$1 FOR UPDATE', [evidence.membershipId]);
         if (existing.rows[0] && existing.rows[0].user_id !== user.id) continue;

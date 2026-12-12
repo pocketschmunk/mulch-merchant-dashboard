@@ -1,3 +1,4 @@
+import { isComplimentaryStore } from './complimentary-access.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { AppError, fail, uuid } from './security.js';
@@ -209,7 +210,7 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
         fail('merchant_whop_not_verified', errors.merchant_whop_not_verified[1], 409);
       }
       const expiresAt = Math.min(native.deadline, new Date(saved.last_checked_at).getTime() + FRESH_MS,
-        new Date(current.verification_expires_at).getTime(), new Date(current.paid_until).getTime(), sessionExpiresAt);
+        ...(isComplimentaryStore(current) ? [] : [new Date(current.verification_expires_at).getTime(), new Date(current.paid_until).getTime()]), sessionExpiresAt);
       remaining(expiresAt);
       return Object.freeze({ storeId: current.id, ownerId: current.owner_id, shopDomain: saved.shop_domain,
         shopId: saved.shop_id, parentAccountId: saved.parent_account_id, accountId: saved.account_id,
@@ -245,7 +246,7 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
         }
         const administrator = current.owner_admin_access === true && trusted.user.id === OWNER_ADMIN_USER_ID
           && trusted.user.email === OWNER_ADMIN_EMAIL;
-        if (!administrator) deadline = Math.min(deadline, new Date(current.verification_expires_at).getTime(), new Date(current.paid_until).getTime());
+        if (!administrator && !isComplimentaryStore(current, trusted.user)) deadline = Math.min(deadline, new Date(current.verification_expires_at).getTime(), new Date(current.paid_until).getTime());
         remaining(deadline);
         const latest = await get(current);
         if (!latest?.account_id) fail('merchant_whop_not_connected', errors.merchant_whop_not_connected[1], 409);

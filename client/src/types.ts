@@ -1,5 +1,5 @@
 export type Plan = 'standard' | 'premium';
-export type AccessSource = 'owner-admin' | 'paid-membership';
+export type AccessSource = 'owner-admin' | 'paid-membership' | 'complimentary';
 export interface User { id: string; email: string; name: string }
 export interface PublicConfig {
   brand: string; authMode: 'email'; authConfigured: boolean; checkoutOrigin: string;
@@ -12,7 +12,7 @@ export interface MerchantBillingSnapshot {
   storeId: string; plan: Plan; planStatus: 'active'; accessSource?: AccessSource;
   paidAccessUntil: string | null; verificationExpiresAt: string | null;
 }
-export interface Entitlement { id: string; plan: Plan; status: string; storeId: string | null; source?: 'owner-admin' }
+export interface Entitlement { id: string; plan: Plan; status: string; storeId: string | null; source?: 'owner-admin' | 'complimentary' }
 export interface Access { hasAccess: boolean; accessSource?: AccessSource; entitlements: Entitlement[]; plans: PurchasePlan[]; verification: { configured: boolean; message: string } }
 export interface Store {
   id: string; name: string; shopDomain: string; country: string; plan: Plan; planStatus: 'active'; accessSource?: AccessSource;

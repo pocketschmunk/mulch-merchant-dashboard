@@ -1,3 +1,4 @@
+import { COMPLIMENTARY_SQL, isComplimentaryStore } from './complimentary-access.js';
 import { randomUUID } from 'node:crypto';
 import { domain, country, text, uuid, object, integer, fail } from './security.js';
 import { KINDS, PREMIUM_KINDS, kind, premium, requiresPremium, validateConfig } from './validation.js';
@@ -5,9 +6,9 @@ import { FeeAdapter, POLICY_VERSION, PLANS } from './fees.js';
 import { storeOnboardingState } from './store-onboarding.js';
 import { OWNER_ADMIN_SQL, OWNER_ADMIN_USER_ID } from './owner-admin.js';
 
-const ACTIVE = `((e.active=true AND e.status='active' AND e.verification_expires_at>clock_timestamp() AND e.paid_until>clock_timestamp()) OR (${OWNER_ADMIN_SQL}))`;
+const ACTIVE = `((e.active=true AND e.status='active' AND e.verification_expires_at>clock_timestamp() AND e.paid_until>clock_timestamp()) OR (${OWNER_ADMIN_SQL}) OR (${COMPLIMENTARY_SQL}))`;
 const STORE_SQL = `SELECT s.*, e.id AS entitlement_id, CASE WHEN ${OWNER_ADMIN_SQL} THEN 'premium' ELSE e.plan END AS plan,
-  (${OWNER_ADMIN_SQL}) AS owner_admin_access, e.verification_expires_at, e.paid_until,
+  (${OWNER_ADMIN_SQL}) AS owner_admin_access, (${COMPLIMENTARY_SQL}) AS complimentary_access, e.verification_expires_at, e.paid_until,
   EXISTS(SELECT 1 FROM mulch_app_consents c WHERE c.store_id=s.id AND c.user_id=s.owner_id AND c.policy_version=$2) AS consent
   FROM mulch_app_stores s JOIN mulch_entitlements e ON e.store_id=s.id AND e.user_id=s.owner_id
   WHERE s.owner_id=$1 AND ${ACTIVE}`;
@@ -36,7 +37,7 @@ export class Models {
     uuid(storeId);
     const result = await client.query(`${STORE_SQL} AND s.id=$3${lock ? ' FOR UPDATE OF s,e' : ''}`, [userId, POLICY_VERSION, storeId]);
     if (!result.rows[0]) fail('not_found', 'Store not found or its paid entitlement is no longer active.', 404);
-    if (result.rows[0].owner_admin_access !== true && (new Date(result.rows[0].verification_expires_at).getTime() <= Date.now() || new Date(result.rows[0].paid_until).getTime() <= Date.now())) fail('not_found', 'Store entitlement proof expired. Refresh payment verification.', 404);
+    if (result.rows[0].owner_admin_access !== true && !isComplimentaryStore(result.rows[0]) && (new Date(result.rows[0].verification_expires_at).getTime() <= Date.now() || new Date(result.rows[0].paid_until).getTime() <= Date.now())) fail('not_found', 'Store entitlement proof expired. Refresh payment verification.', 404);
     return result.rows[0];
   }
   async publicStore(row) {
@@ -51,7 +52,7 @@ export class Models {
     return {
       id: row.id, name: row.name, shopDomain: row.shop_domain, country: row.country,
       plan: row.plan, planStatus: 'active',
-      accessSource: row.owner_admin_access === true ? 'owner-admin' : 'paid-membership',
+      accessSource: row.owner_admin_access === true ? 'owner-admin' : isComplimentaryStore(row) ? 'complimentary' : 'paid-membership',
       // Only the verified provider connection, not the declared shop domain,
       // supplies Shopify ownership evidence. Payment engines remain separate.
       readiness: { shopify: shopify?.connected === true ? 'verified' : 'unconnected', payments: 'unconnected', storeReview: approved ? 'approved' : 'pending', consent: row.consent === true },
@@ -70,16 +71,17 @@ export class Models {
     const id = await this.transaction(async client => {
       // Lock by owned ID first, then check wall-clock validity after acquiring the
       // lock. Concurrent requests cannot each spend the same membership.
-      const selected = await client.query('SELECT * FROM mulch_entitlements WHERE id=$1 AND user_id=$2 FOR UPDATE', [entitlementId, user.id]);
+      const selected = await client.query(`SELECT e.*, (${COMPLIMENTARY_SQL}) AS complimentary_access FROM mulch_entitlements e WHERE e.id=$1 AND e.user_id=$2 FOR UPDATE OF e`, [entitlementId, user.id]);
       const entitlement = selected.rows[0];
       if (!entitlement) fail('not_found', 'Purchased entitlement not found.', 404);
       if (entitlement.store_id) fail('entitlement_already_bound', 'This purchased membership already belongs to one store.', 409);
-      if (!entitlement.active || entitlement.status !== 'active' || new Date(entitlement.verification_expires_at).getTime() <= Date.now() || new Date(entitlement.paid_until).getTime() <= Date.now()) fail('subscription_required', 'Refresh a current paid membership before creating a store.', 402);
+      if (entitlement.complimentary_access !== true && (!entitlement.active || entitlement.status !== 'active' || new Date(entitlement.verification_expires_at).getTime() <= Date.now() || new Date(entitlement.paid_until).getTime() <= Date.now())) fail('subscription_required', 'Refresh a current paid membership before creating a store.', 402);
       const storeId = randomUUID();
       await client.query('INSERT INTO mulch_app_stores(id,owner_id,name,shop_domain,country) VALUES($1,$2,$3,$4,$5)', [storeId, user.id, name, shopDomain, code]);
-      const bound = await client.query(`UPDATE mulch_entitlements SET store_id=$1,updated_at=now()
-        WHERE id=$2 AND user_id=$3 AND store_id IS NULL AND active=true AND status='active'
-        AND paid_until>clock_timestamp() AND verification_expires_at>clock_timestamp() RETURNING id`, [storeId, entitlementId, user.id]);
+      const bound = await client.query(`UPDATE mulch_entitlements e SET store_id=$1,updated_at=now()
+        WHERE e.id=$2 AND e.user_id=$3 AND e.store_id IS NULL AND
+        ((e.active=true AND e.status='active' AND e.paid_until>clock_timestamp() AND e.verification_expires_at>clock_timestamp())
+          OR (${COMPLIMENTARY_SQL})) RETURNING e.id`, [storeId, entitlementId, user.id]);
       if (!bound.rows.length) fail('subscription_required', 'The verification lease expired. Refresh payment verification.', 402);
       await this.audit(client, storeId, user.id, 'store.created');
       return storeId;
@@ -249,9 +251,10 @@ export class Models {
   }
   billing(row) {
     const administrator = row.owner_admin_access === true;
-    return { storeId: row.id, paidAccessUntil: administrator ? null : date(row.paid_until),
-      verificationExpiresAt: administrator ? null : date(row.verification_expires_at),
-      accessSource: administrator ? 'owner-admin' : 'paid-membership',
+    const complimentary = isComplimentaryStore(row);
+    return { storeId: row.id, paidAccessUntil: administrator || complimentary ? null : date(row.paid_until),
+      verificationExpiresAt: administrator || complimentary ? null : date(row.verification_expires_at),
+      accessSource: administrator ? 'owner-admin' : complimentary ? 'complimentary' : 'paid-membership',
       plan: row.plan, planStatus: 'active', plans: PLANS, features: {
       oneTimeCheckoutConfiguration: true, analytics: true, shippingConfiguration: true,
       customerSubscriptions: row.plan === 'premium', customerPortal: row.plan === 'premium',

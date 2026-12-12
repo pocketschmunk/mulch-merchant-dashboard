@@ -1,3 +1,4 @@
+import { isComplimentaryStore } from './complimentary-access.js';
 import { fail, uuid } from './security.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
 import { SHOP_QUERY, shopIdentity } from './shopify-provider.js';
@@ -9,7 +10,7 @@ const remaining = deadline => {
 const administrator = (row, user) => row.owner_admin_access === true
   && user.id === OWNER_ADMIN_USER_ID && user.email === OWNER_ADMIN_EMAIL;
 function storeDeadline(row, user, bound) {
-  const deadline = administrator(row, user) ? bound : Math.min(bound,
+  const deadline = administrator(row, user) || isComplimentaryStore(row, user) ? bound : Math.min(bound,
     new Date(row.verification_expires_at).getTime(), new Date(row.paid_until).getTime());
   remaining(deadline);
   return deadline;

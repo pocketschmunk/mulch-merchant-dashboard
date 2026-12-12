@@ -1,3 +1,4 @@
+import { isComplimentaryStore } from './complimentary-access.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { AppError, fail, object, readBody, send, uuid } from './security.js';
 import { createMerchantAiOpenAIProvider } from './merchant-ai-mcp-provider.js';
@@ -114,7 +115,7 @@ export function createMerchantAiMcp({ pool, env = {}, models, entitlements, shop
     switch (name) {
       case 'store_summary': data = { ...identity, source: 'paid-owned-store', store: { id: row.id, name: typeof row.name === 'string' && !privateText(row.name) ? row.name.slice(0, 100) : null,
         shopDomain: row.shop_domain, country: safeWord(row.country, 2), plan: ['standard', 'premium'].includes(row.plan) ? row.plan : null,
-        accessSource: row.owner_admin_access === true ? 'owner-admin' : 'paid-membership', consent: row.consent === true } }; break;
+        accessSource: row.owner_admin_access === true ? 'owner-admin' : isComplimentaryStore(row) ? 'complimentary' : 'paid-membership', consent: row.consent === true } }; break;
       case 'verified_fees': {
         if (!models?.fees?.summary) fail('service_unavailable', 'Shared fee service unavailable.', 503);
         const fees = await models.fees.summary(row.id);

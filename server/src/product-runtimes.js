@@ -1,3 +1,4 @@
+import { isComplimentaryStore } from './complimentary-access.js';
 import { createCustomerWhopAuth, isCustomerWhopAuthPublicPath } from './customer-whop-auth.js';
 import { createCustomerPortalWhopAuth } from './customer-portal-whop-auth.js';
 import { createCustomerSubscriptions, matchesCustomerSubscriptionsPublic } from './customer-subscriptions.js';
@@ -88,7 +89,7 @@ export function createProductRuntimes(options) {
       AND p.kind='buy-link' ORDER BY p.published_at DESC,p.id LIMIT 1`,[storeId])).rows[0];
     if (!publication) return null;
     const row = await models.storeRow(publication.owner_id,storeId);
-    const expiry = row.owner_admin_access === true ? Date.now()+300000 : Math.min(new Date(row.paid_until).getTime(),new Date(row.verification_expires_at).getTime(),Date.now()+300000);
+    const expiry = row.owner_admin_access === true || isComplimentaryStore(row) ? Date.now()+300000 : Math.min(new Date(row.paid_until).getTime(),new Date(row.verification_expires_at).getTime(),Date.now()+300000);
     if (!(expiry>Date.now())) return null;
     return {storeId,publicationId:publication.id,origin:env.APP_ORIGIN,published:true,verified:true,paidAccess:true,expiresAt:new Date(expiry).toISOString()};
   }};

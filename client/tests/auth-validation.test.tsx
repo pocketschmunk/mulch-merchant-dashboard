@@ -10,7 +10,7 @@ import type { Session } from '../src/types';
 
 // Synthetic fixtures only. The request boundary is shared by the actual form;
 // SSR checks its HTML constraints without a browser, DOM library or API traffic.
-const values = { name: 'Internal fixture', email: 'fixture@example.test', password: 'a'.repeat(15), token: 't'.repeat(43) };
+const values = { name: 'Internal fixture', email: 'fixture@example.test', password: 'a'.repeat(12), token: 't'.repeat(43) };
 const success = { message: 'Test-only accepted submission.' };
 function fixtureApi(response: unknown = success) {
   const calls: { path: string; options: Parameters<Requester>[1] }[] = [];
@@ -35,13 +35,17 @@ function passwordInput(html: string) {
 }
 
 for (const path of ['/signup', '/reset-password']) {
-  for (const length of [12, 13, 14]) test(`${path}: ${length} ASCII characters reject before API`, async () => {
+  for (const length of [0, 10, 11]) test(`${path}: ${length} ASCII characters reject before API`, async () => {
     const { api, calls } = fixtureApi();
     await assert.rejects(submitAuthForm(path, api, { ...values, password: 'a'.repeat(length) }), { message: NEW_PASSWORD_GUIDANCE });
     assert.equal(calls.length, 0);
   });
 
   for (const [label, password] of [
+    ['12 ASCII characters', 'a'.repeat(12)],
+    ['13 ASCII characters', 'a'.repeat(13)],
+    ['14 ASCII characters', 'a'.repeat(14)],
+    ['12 astral code points', '😀'.repeat(12)],
     ['15 ASCII characters', 'a'.repeat(15)],
     ['15 astral code points', '😀'.repeat(15)],
     ['128 ASCII code points', 'a'.repeat(128)],
@@ -77,15 +81,15 @@ for (const path of ['/signup', '/reset-password']) {
     assert.ok(html.includes(NEW_PASSWORD_GUIDANCE)); assert.match(html, /Use a unique password\./);
     assert.match(input, /required=""/); assert.match(input, /autoComplete="new-password"/);
     assert.doesNotMatch(input, /minLength|maxLength/i);
-    assert.doesNotMatch(html, /At least 12 characters/);
+    assert.doesNotMatch(html, /15–128/);
   });
 }
 
 test('production client policy independently enforces well-formedness and exact preservation', () => {
-  for (const password of ['a'.repeat(15), 'a'.repeat(128), '😀'.repeat(15), '😀'.repeat(128), ' '.repeat(15), 'e\u0301'.repeat(8)]) {
+  for (const password of ['a'.repeat(12), 'a'.repeat(15), 'a'.repeat(128), '😀'.repeat(12), '😀'.repeat(128), ' '.repeat(12), 'e\u0301'.repeat(8)]) {
     assert.equal(validateNewPassword(password), password);
   }
-  for (const password of [undefined, null, 15, {}, '', 'a'.repeat(14), 'a'.repeat(129), '😀'.repeat(14), '😀'.repeat(129),
+  for (const password of [undefined, null, 15, {}, '', 'a'.repeat(11), 'a'.repeat(129), '😀'.repeat(11), '😀'.repeat(129),
     '\uD800' + 'a'.repeat(14), 'a'.repeat(14) + '\uDC00', '\uD800\uD800' + 'a'.repeat(14)]) {
     assert.throws(() => validateNewPassword(password as string), { message: NEW_PASSWORD_GUIDANCE });
   }
@@ -101,7 +105,7 @@ test('login keeps existing acceptance and exact API payload, without new-passwor
   const html = markup('/login'), input = passwordInput(html);
   assert.match(input, /minLength="1"/i); assert.match(input, /maxLength="256"/i);
   assert.match(input, /autoComplete="current-password"/);
-  assert.doesNotMatch(html, /15–128|Use a unique password/);
+  assert.doesNotMatch(html, /12–128|Use a unique password/);
 });
 
 for (const [label, name] of [['80 ASCII units', 'n'.repeat(80)], ['40 astral characters / 80 UTF-16 units', '😀'.repeat(40)]]) {

@@ -36,11 +36,12 @@ function neverPool() {
 // Provider-like credentials and a synthetic session here are isolated unit inputs,
 // not users, authentication bypasses or fixtures exposed by the application.
 test('password policy counts Unicode code points and preserves input exactly', () => {
-  assert.equal(validatePassword('🔐'.repeat(15)), '🔐'.repeat(15));
-  assert.equal(validatePassword(' '.repeat(15)), ' '.repeat(15));
+  for (const length of [12, 13, 14, 15]) assert.equal(validatePassword('x'.repeat(length)), 'x'.repeat(length));
+  assert.equal(validatePassword('🔐'.repeat(12)), '🔐'.repeat(12));
+  assert.equal(validatePassword(' '.repeat(12)), ' '.repeat(12));
   assert.equal(validatePassword('🪴'.repeat(128)), '🪴'.repeat(128));
-  for (const value of ['x'.repeat(14), 'x'.repeat(129), '🪴'.repeat(129), '\ud800'.repeat(15), null, 123]) {
-    assert.throws(() => validatePassword(value), error => error.code === 'invalid_password');
+  for (const value of ['x'.repeat(11), '🔐'.repeat(11), 'x'.repeat(129), '🪴'.repeat(129), '\ud800'.repeat(15), null, 123]) {
+    assert.throws(() => validatePassword(value), error => error.code === 'invalid_password' && error.message.includes('12–128'));
   }
   assert.deepEqual(SCRYPT_PARAMETERS, { N: 131072, r: 8, p: 1, maxmem: 192 * 1024 * 1024 });
   assert.equal(MAX_CONCURRENT_HASHES, 2);

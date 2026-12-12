@@ -1,4 +1,4 @@
-export const NEW_PASSWORD_GUIDANCE = 'Use a password of 15–128 Unicode characters (at most 512 UTF-8 bytes).';
+export const NEW_PASSWORD_GUIDANCE = 'Use a password of 12–128 Unicode characters (at most 512 UTF-8 bytes).';
 
 export function validateNewPassword(password: string): string {
   // Unicode-mode matching detects unpaired surrogates, not valid astral pairs.
@@ -7,7 +7,7 @@ export function validateNewPassword(password: string): string {
     throw new Error(NEW_PASSWORD_GUIDANCE);
   }
   const length = [...password].length;
-  if (length < 15 || length > 128 || new TextEncoder().encode(password).byteLength > 512) {
+  if (length < 12 || length > 128 || new TextEncoder().encode(password).byteLength > 512) {
     throw new Error(NEW_PASSWORD_GUIDANCE);
   }
   // Preserve spaces, Unicode and punctuation exactly; never trim or normalize.

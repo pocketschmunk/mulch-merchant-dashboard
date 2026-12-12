@@ -4,7 +4,7 @@ This selective migration aligns signup/reset browser validation with the existin
 
 ## Account forms
 
-New passwords require 15–128 well-formed Unicode code points and at most 512 UTF-8 bytes. Signup names retain the existing server maximum of 80 UTF-16 units and plain-text/nonblank validation. New-password validation runs before signup/reset requests. HTML UTF-16 length constraints do not replace the Unicode policy. Login rules, password hashing, email tokens, sessions and authoritative paid-access gates remain unchanged.
+New passwords require 12–128 well-formed Unicode code points and at most 512 UTF-8 bytes. Signup names retain the existing server maximum of 80 UTF-16 units and plain-text/nonblank validation. New-password validation runs before signup/reset requests, and server login validation accepts passwords meeting the same minimum. HTML UTF-16 length constraints do not replace the Unicode policy. Login-form behavior, password hashing, email tokens, sessions and authoritative paid-access gates remain unchanged.
 
 ## Correcting an initial domain typo
 

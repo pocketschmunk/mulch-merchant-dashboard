@@ -10,8 +10,8 @@ import { errorResponse } from '../src/security.js';
 // schema in an explicitly supplied, loopback, test-named PostgreSQL database.
 const DATABASE = process.env.TEST_DATABASE_URL;
 const ORIGIN = 'https://merchant.mulchcheckout.com';
-const PASSWORD = 'An isolated merchant password 🔐';
-const NEW_PASSWORD = 'A different isolated password 🪴';
+const PASSWORD = 'a'.repeat(12);
+const NEW_PASSWORD = '🪴'.repeat(12);
 const EMAIL = 'auth-isolated@example.test';
 const ENV = {
   APP_ORIGIN: ORIGIN,

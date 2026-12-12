@@ -19,11 +19,11 @@ let active = 0;
 export function validatePassword(password) {
   if (typeof password !== 'string' || !password.isWellFormed() ||
       Buffer.byteLength(password, 'utf8') > 512) {
-    fail('invalid_password', 'Use a password of 15–128 Unicode characters (at most 512 UTF-8 bytes).');
+    fail('invalid_password', 'Use a password of 12–128 Unicode characters (at most 512 UTF-8 bytes).');
   }
   const length = [...password].length;
-  if (length < 15 || length > 128) {
-    fail('invalid_password', 'Use a password of 15–128 Unicode characters (at most 512 UTF-8 bytes).');
+  if (length < 12 || length > 128) {
+    fail('invalid_password', 'Use a password of 12–128 Unicode characters (at most 512 UTF-8 bytes).');
   }
   // Preserve spaces, Unicode and punctuation exactly; never trim or normalize.
   return password;

@@ -191,9 +191,12 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     if (value?.verified !== true || value.storeId !== scope.storeId || value.customerId !== scope.customerId
       || value.accountId !== scope.accountId) unavailable();
   }
-  async function scopeFor(row, customerId) {
+  async function scopeFor(row, customerId, authenticated = false) {
     customerKey(customerId);
-    const binding = await callAdapter('resolveCustomer', { row, storeId: row.id, customerId });
+    // This flag is internal only: never read from a request or a public identity
+    // field. Owner-issued links still require an existing enrolled customer.
+    const method = authenticated && typeof adapter.resolveAuthenticatedCustomer === 'function' ? 'resolveAuthenticatedCustomer' : 'resolveCustomer';
+    const binding = await callAdapter(method, { row, storeId: row.id, customerId });
     if (binding?.verified !== true || binding.storeId !== row.id || binding.customerId !== customerId
       || !/^biz_[A-Za-z0-9]{1,100}$/.test(binding.accountId || '') || binding.accountId === 'biz_9mMz04b8KEJcd7') unavailable();
     return { row, storeId: row.id, customerId, accountId: binding.accountId };
@@ -238,7 +241,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     const session = await db.authorize(row.id, hash(token));
     if (!session || new Date(session.expiresAt).getTime() <= Date.now()) denied();
     if (mutation && (!validToken(req.headers['x-mulch-portal-csrf']) || hash(req.headers['x-mulch-portal-csrf']) !== session.csrfHash)) fail('csrf_invalid', 'The current customer portal CSRF token is required.', 403);
-    const scope = await scopeFor(row, session.customerId);
+    const scope = await scopeFor(row, session.customerId, true);
     if (scope.accountId !== session.accountId) unavailable();
     return { session, scope };
   }
@@ -402,11 +405,11 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
           try { verifiedCsrf = await customerAuth.verifyCsrf(req, identity); } catch { unavailable(); }
           if (verifiedCsrf !== true) fail('csrf_invalid', 'Verified customer sign-in CSRF validation is required.', 403);
           customerId = customerKey(identity.customerId);
-          ({ accountId } = await scopeFor(row, customerId));
+          ({ accountId } = await scopeFor(row, customerId, true));
           value.expiresAt = new Date(Math.min(Date.parse(value.expiresAt), Date.parse(identity.expiresAt))).toISOString();
           await db.createSession({ ...value, customerId, accountId });
         }
-        try { if ((await scopeFor(row, customerId)).accountId !== accountId) unavailable(); } catch (error) { await db.logout(value.id); throw error; }
+        try { if ((await scopeFor(row, customerId, true)).accountId !== accountId) unavailable(); } catch (error) { await db.logout(value.id); throw error; }
         send(res, 201, { token, csrfToken, expiresAt: value.expiresAt, policyVersion: CUSTOMER_PORTAL_POLICY }); return true;
       }
       const { session, scope } = await authorize(req, row, mutation);

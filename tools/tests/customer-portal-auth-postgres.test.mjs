@@ -5,6 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { Pool } from 'pg';
 import { createCustomerPortalWhopAuth, CUSTOMER_PORTAL_POLICY } from '../../server/src/customer-portal-whop-auth.js';
+import { createCustomerPortal } from '../../server/src/customer-portal.js';
+import { createCustomerSubscriptionPortalAdapter } from '../../server/src/customer-subscription-portal-adapter.js';
 import { fail } from '../../server/src/security.js';
 
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -35,7 +37,9 @@ test('standalone portal sign-in works against real disposable PostgreSQL without
   try {
     for (const file of ['000_auth', '001_entitlements']) await pool.query(await readFile(new URL('../../server/migrations/' + file + '.sql', import.meta.url), 'utf8'));
     await pool.query(await readFile(new URL('../../fee-service/migrations/001_fee_ledger.sql', import.meta.url), 'utf8'));
-    for (const file of ['002_app', '005_merchant_whop_onboarding', '010_customer_portal', '019_customer_portal_whop_auth', '019_customer_portal_whop_auth'])
+    for (const file of ['002_app', '003_shopify', '004_merchant_shopify_apps', '005_merchant_whop_onboarding',
+      '006_shopper_checkout', '007_shopper_orders', '008_shopper_completion', '009_customer_subscriptions',
+      '010_customer_portal', '019_customer_portal_whop_auth', '019_customer_portal_whop_auth'])
       await pool.query(await readFile(new URL('../../server/migrations/' + file + '.sql', import.meta.url), 'utf8'));
     async function fixture(loseExchange = false) {
       const ownerId = randomUUID(), storeId = randomUUID(), suffix = randomBytes(6).toString('hex');
@@ -49,10 +53,12 @@ test('standalone portal sign-in works against real disposable PostgreSQL without
             'metadata',jsonb_build_object('mulch_store_id',$1::uuid::text),'send_customer_emails',false),'mulch-merchant-whop-v1:' || $1::uuid::text)`,
         [storeId, ownerId, parent, suffix + '@example.test', shop, origin, accountId]);
       let paid = true, exchanges = 0;
+      const models = { async storeRow(owner, id) { if (!paid) fail('payment_required', 'Synthetic unpaid fixture.', 402);
+        const row = (await pool.query('SELECT * FROM mulch_app_stores WHERE owner_id=$1 AND id=$2', [owner, id])).rows[0];
+        assert.ok(row); return { ...row, plan: 'premium', consent: true }; } };
       const auth = createCustomerPortalWhopAuth({ pool,
         env: { APP_ORIGIN: origin, MULCH_CUSTOMER_AUTH_ENABLED: 'yes', MULCH_CUSTOMER_OAUTH_APP_ID: 'app_kvKMQEHEskWmPe', MULCH_CUSTOMER_AUTH_KEY: '57'.repeat(32) },
-        models: { async storeRow(owner, id) { if (!paid) fail('payment_required', 'Synthetic unpaid fixture.', 402);
-          const row = (await pool.query('SELECT * FROM mulch_app_stores WHERE owner_id=$1 AND id=$2', [owner, id])).rows[0]; assert.ok(row); return { ...row, plan: 'premium', consent: true }; } },
+        models,
         fetcher: async (url, options) => {
           if (url === 'https://api.whop.com/oauth/token') {
             exchanges++; const flow = (await pool.query('SELECT * FROM mulch_customer_portal_auth_flows WHERE store_id=$1', [storeId])).rows[0];
@@ -72,7 +78,7 @@ test('standalone portal sign-in works against real disposable PostgreSQL without
       assert.equal(authorize.searchParams.get('scope'), 'openid'); assert.match(authorize.searchParams.get('nonce'), /^[A-Za-z0-9_-]{43}$/);
       const stateCookie = started.headers['set-cookie'].split(';')[0], callbackUrl = new URL(origin + '/api/customer-auth/callback');
       callbackUrl.search = new URLSearchParams({ state, code: 'SyntheticCode' }).toString();
-      return { auth, storeId, subject, state, stateCookie, callbackUrl, setPaid(value) { paid = value; }, exchanges: () => exchanges };
+      return { auth, models, storeId, subject, state, stateCookie, callbackUrl, setPaid(value) { paid = value; }, exchanges: () => exchanges };
     }
     await t.test('real state claim, encrypted session, genuine-subject binding and exact issuer CSRF work without enrollment', async () => {
       const f = await fixture(), returned = response();
@@ -96,6 +102,22 @@ test('standalone portal sign-in works against real disposable PostgreSQL without
       assert.equal(stored.private_ciphertext.includes('SYNTHETIC_PORTAL_TOKEN'), false); assert.equal(stored.cookie_hash, sha(cookie.split('=')[1]));
       const replay = response(); await f.auth.maybeHandleCallback(request('GET', undefined, { cookie: f.stateCookie }), replay, f.callbackUrl);
       assert.equal(replay.status, 401); assert.equal(f.exchanges(), 1);
+      const portal = createCustomerPortal({ pool, models: f.models, env: { APP_ORIGIN: origin },
+        customerAuth: f.auth, subscriptionAdapter: createCustomerSubscriptionPortalAdapter({ pool, models: f.models }) });
+      const signInUrl = new URL(origin + `/api/customer-portal/stores/${f.storeId}/sign-in`);
+      const body = { accepted: true, policyVersion: CUSTOMER_PORTAL_POLICY }, denied = response();
+      await portal.handle(request('POST', body, { origin, cookie }), denied, signInUrl);
+      assert.equal(denied.status, 403);
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM mulch_portal_sessions WHERE store_id=$1', [f.storeId])).rows[0].n, 0);
+      const entered = response();
+      await portal.handle(request('POST', body, { origin, cookie, 'x-mulch-customer-csrf': session.csrfToken }), entered, signInUrl);
+      assert.equal(entered.status, 201, entered.body);
+      const capability = JSON.parse(entered.body), listed = response();
+      await portal.handle(request('GET', undefined, { 'x-mulch-portal-token': capability.token }), listed,
+        new URL(origin + `/api/customer-portal/stores/${f.storeId}/subscriptions`));
+      assert.equal(listed.status, 200); assert.deepEqual(JSON.parse(listed.body), { subscriptions: [], nativeVerified: false });
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM mulch_portal_sessions WHERE store_id=$1', [f.storeId])).rows[0].n, 1);
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM mulch_customer_subscriptions WHERE store_id=$1', [f.storeId])).rows[0].n, 0);
       f.setPaid(false); assert.deepEqual(await f.auth.portalSession(req, { storeId: f.storeId }), { authenticated: false });
       assert.equal(await f.auth.verifyCsrf(req, identity), false);
     });

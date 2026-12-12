@@ -204,10 +204,16 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     if (!subscriptions.length) notFound();
     return binding(context);
   }
+  async function resolveAuthenticatedCustomer(input) {
+    // Only the portal calls this after genuine sign-in + issuer-bound CSRF, or
+    // after validating an existing customer capability. It grants no enrollment,
+    // link-issuance or action authority from a public user_ identifier alone.
+    const { context } = await bound(input);
+    return binding(context);
+  }
   async function listSubscriptions(input) {
     if (!/^biz_[A-Za-z0-9]{1,100}$/.test(input?.accountId || '')) unavailable();
     const { context, subscriptions } = await bound(input);
-    if (!subscriptions.length) notFound();
     const result = [];
     for (const saved of subscriptions) result.push(await normalize(saved, context));
     return result;
@@ -347,7 +353,7 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     if (!subscriptions.length) return null;
     return receipt(input, input.type, inputHash);
   }
-  return Object.freeze({ configured, nativeVerified: false, resolveCustomer, listSubscriptions, getSubscription,
+  return Object.freeze({ configured, nativeVerified: false, resolveCustomer, resolveAuthenticatedCustomer, listSubscriptions, getSubscription,
     cancelAtPeriodEnd: input => change(input, 'cancel'), pause: input => change(input, 'pause'),
     resume: input => change(input, 'resume'), listDeliveries, reconcileAction });
 }

@@ -157,6 +157,16 @@ test('resolveCustomer binds only an existing enrolled subject to the permanent c
   assert.equal(f.log[0].model, true); assert.equal(writes(f).length, 0);
   f.subscriptions.clear(); await assert.rejects(() => f.adapter.resolveCustomer(f.scope), code('not_found'));
 });
+test('authenticated empty resolution verifies permanent store binding but never creates enrollment or owner-link authority', async () => {
+  const f = fixture(); f.subscriptions.clear();
+  assert.deepEqual(await f.adapter.resolveAuthenticatedCustomer(f.scope), { verified: true, storeId: f.scope.storeId, customerId: f.scope.customerId, accountId: f.scope.accountId });
+  assert.deepEqual(await f.adapter.listSubscriptions(f.scope), []);
+  assert.equal(await f.adapter.getSubscription(f.scope), null);
+  await assert.rejects(() => f.adapter.resolveCustomer(f.scope), code('not_found'));
+  assert.equal(writes(f).length, 0); assert.equal(f.receipts.size, 0);
+  f.account.account_id = MERCHANT_WHOP_PARENT;
+  await assert.rejects(() => f.adapter.resolveAuthenticatedCustomer(f.scope), code('portal_unavailable'));
+});
 test('arbitrary emails, native IDs, unbound user_ IDs and foreign scoped subscriptions are not bindings', async () => {
   const f = fixture();
   for (const customerId of ['buyer@example.test', 'mber_IsolatedBuyer', 'mem_IsolatedBuyer', randomUUID(), 'user_NoEnrollment']) {
@@ -345,6 +355,7 @@ function portalRepository() {
   const links = new Map(), sessions = new Map(), actions = new Map();
   return { links, sessions, actions, async schemaReady() { return true; }, async rateLimit() {},
     async createLink(value) { links.set(value.id, clone(value)); },
+    async createSession(value) { sessions.set(value.id, clone(value)); },
     async consumeLink(value) {
       const link = links.get(value.linkId);
       if (!link || link.storeId !== value.storeId || link.tokenHash !== value.linkHash || link.consumed) fail('portal_unauthorized', 'Capability required.', 401);
@@ -364,7 +375,7 @@ function portalRepository() {
     async getAction(storeId, customerId, id) { const a = actions.get(id); return a?.store_id === storeId && a.customer_key === customerId ? clone(a) : null; },
   };
 }
-async function withPortal(work) {
+async function withPortal(work, customerAuth) {
   const f = fixture(), repository = portalRepository(), origin = 'https://isolated-portal.example.test';
   const pool = { ...f.pool, async query(sql, params) {
     if (sql.startsWith('SELECT owner_id FROM mulch_app_stores')) return { rows: params[0] === f.scope.storeId ? [{ owner_id: f.row.owner_id }] : [] };
@@ -372,7 +383,8 @@ async function withPortal(work) {
   } };
   let portal;
   const restart = () => { portal = createCustomerPortal({ pool, models: f.models, env: { APP_ORIGIN: origin },
-    subscriptionAdapter: createCustomerSubscriptionPortalAdapter({ pool, models: f.models }), repository }); };
+    subscriptionAdapter: createCustomerSubscriptionPortalAdapter({ pool, models: f.models }), repository,
+    customerAuth: customerAuth?.(f) }); };
   restart();
   const server = createServer(async (req, res) => {
     const context = req.headers['x-test-owner'] === 'yes' ? { row: f.scope.row, session: { user: { id: f.row.owner_id } } } : {};
@@ -399,6 +411,29 @@ async function withPortal(work) {
   try { await work({ ...f, repository, request, pub, login, restart }); }
   finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 }
+test('verified sign-in enters an empty portal, but public subject, missing CSRF, owner link and foreign subscription stay unauthorized', async () => withPortal(async f => {
+  f.subscriptions.clear(); const body = { accepted: true, policyVersion: CUSTOMER_PORTAL_POLICY };
+  const headers = { cookie: 'SYNTHETIC_SIGNIN=verified', 'x-mulch-customer-csrf': 'c'.repeat(43) };
+  assert.equal((await f.request(f.pub('sign-in'), { body, headers: { 'x-customer-id': f.scope.customerId } })).status, 503);
+  assert.equal((await f.request(f.pub('sign-in'), { body, headers: { cookie: headers.cookie } })).status, 403);
+  assert.equal(f.repository.sessions.size, 0);
+  const entered = await f.request(f.pub('sign-in'), { body, headers }); assert.equal(entered.status, 201);
+  const listed = await f.request(f.pub('subscriptions'), { session: entered.data });
+  assert.equal(listed.status, 200); assert.deepEqual(listed.data, { subscriptions: [], nativeVerified: false });
+  assert.equal((await f.request(f.pub('subscriptions'), { headers: { 'x-customer-id': f.scope.customerId } })).status, 401);
+  const issued = await f.request(`/api/stores/${f.scope.storeId}/customer-portal/access-links`, { owner: true, body: { customerId: f.scope.customerId, confirmed: true } });
+  assert.equal(issued.status, 503); assert.equal(f.repository.links.size, 0);
+  const cancel = await f.request(f.pub(`subscriptions/${f.scope.subscriptionId}/cancel`), { session: entered.data, body: { requestId: randomUUID(), confirmed: true } });
+  assert.equal(cancel.status, 404); assert.equal(f.repository.actions.size, 0); assert.equal(writes(f).length, 0);
+  f.restart(); assert.equal((await f.request(f.pub('subscriptions'), { session: entered.data })).status, 200);
+}, f => {
+  const identities = new WeakMap();
+  return { async verify(req, scope) {
+    if (req.headers.cookie !== 'SYNTHETIC_SIGNIN=verified' || scope.storeId !== f.scope.storeId) fail('portal_unauthorized', 'Synthetic sign-in required.', 401);
+    const identity = Object.freeze({ verified: true, storeId: f.scope.storeId, customerId: f.scope.customerId, expiresAt: future() });
+    identities.set(identity, req); return identity;
+  }, async verifyCsrf(req, identity) { return identities.get(identity) === req && req.headers['x-mulch-customer-csrf'] === 'c'.repeat(43); } };
+}));
 test('actual portal requires customer possession and CSRF before invoking the durable adapter; DTOs stay local', async () => withPortal(async f => {
   const route = f.pub(`subscriptions/${f.scope.subscriptionId}/cancel`);
   const body = { requestId: randomUUID(), confirmed: true };

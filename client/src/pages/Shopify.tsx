@@ -6,6 +6,7 @@ import { navigate } from '../lib/navigation';
 import { canConnectShopify, canSyncShopify, isCurrentShopifyOperation, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE, shopifyAmount, shopifyAuthorizationCredentials, startShopifyAuthorization, syncShopifyView } from '../lib/shopify';
 import type { ShopifyAppCredentials, ShopifyOperationScope, ShopifyView } from '../lib/shopify';
 import { Badge, Empty, Field, Loading, Metric, Notice, Panel } from '../components/UI';
+import { openShopifyWalkthrough, ShopifySetupWalkthrough } from '../components/ShopifySetupWalkthrough';
 
 type Operation = 'loading' | 'syncing' | 'connecting' | null;
 
@@ -32,39 +33,11 @@ export function ShopifyOrdersTable({ items }: { items: ShopifyOrder[] }) {
   </table></div>;
 }
 
-export function ShopifyMerchantAppGuide({ app }: { app: NonNullable<ShopifyStatus['merchantApp']> }) {
-  const paidOrders = app.scopes.includes('write_orders');
-  return <div className="stack" id="shopify-app-setup">
-    <h3>Your Shopify setup, from connection to launch</h3>
-    <p className="muted">Follow these steps for the selected store. Connection, verification, review and payment activation are separate; nothing goes live automatically.</p>
-    <ol>
-      <li><strong>Confirm your selected store.</strong> Check the shop domain shown above and in the connection form below. Use that same store in Shopify Admin throughout setup.</li>
-      <li><strong>{app.saved ? 'Update this store’s saved Shopify app.' : 'Create this store’s Shopify app.'}</strong> Open this store’s Shopify Admin and its <strong>Dev Dashboard</strong>. {app.saved ? <>Open the saved, dedicated <strong>Mulch Dashboard Sync</strong> app and update that same app; do not create a replacement app or change another store’s apps.</> : <>Select <strong>Create app → Start from Dev Dashboard</strong>. Name the dedicated app <strong>Mulch Dashboard Sync</strong> and confirm it belongs to this store’s organization. Do not reuse a checkout, sandbox or shared app, or credentials from another store. Leave existing checkout and sandbox apps unchanged.</>} Create a version. Copy the displayed <strong>App URL</strong> and <strong>callback / redirect URL</strong> below exactly, and turn <strong>Embedded app OFF</strong>. Set the required access scopes to <strong>{app.scopes.join(', ')}</strong> only, with no optional scopes. Use Shopify API <strong>2026-10</strong>, then <strong>Release</strong> the version.{paidOrders && <> Shopify may report write_orders without read_orders because write_orders includes read_orders.</>}</li>
-      <li><strong>Connect and approve Shopify.</strong> {app.saved ? <>Return to the connection form and reconnect with the saved credentials by leaving both credential fields blank. Select <strong>Connect Shopify</strong> or <strong>Reconnect Shopify</strong> as shown.</> : <>Return to Mulch, choose <strong>Enter app credentials</strong>, enter this app’s Client ID and Client Secret, and select <strong>Connect Shopify</strong>.</>} Approve Shopify OAuth for this same store in this tab, then check that the connection status confirms it.</li>
-      <li><strong>Import your store data.</strong> Select <strong>Sync now</strong> after connection. Check the sync evidence and imported products and recent orders below; these are Shopify snapshots, not verified Mulch payments.</li>
-      <li><strong>Accept the fee policy.</strong> Open <a href="/dashboard/settings/payments" onClick={event => { event.preventDefault(); navigate('/dashboard/settings/payments'); }}>Payments settings</a>, review the Mulch per-sale policy for this store, accept it and select <strong>Record fee-policy consent</strong>. Consent does not activate payments.</li>
-      <li><strong>Complete payment verification.</strong> In Payments, select the actual registered country of the person or company being verified and select <strong>Connect payments</strong>. Complete identity, business and bank details in Whop’s hosted setup, then return to Mulch and select <strong>Refresh verification</strong>. If more information is needed, use <strong>Continue verification</strong> to resume the same store account, not create another one. Returning alone does not prove approval.</li>
-      <li><strong>Review products, tax and shipping with Mulch.</strong> Ask Mulch to help review this store’s supported products and variants, tax and shipping settings in Payments. A saved connection or completed Whop verification is not store-review approval or payment activation.</li>
-      <li><strong>Install the store-specific connector.</strong> Download this store’s connector ZIP from Payments. In Shopify → Online Store → Themes, duplicate your current theme and keep the duplicate unpublished. Follow the ZIP’s <strong>INSTALL.md</strong> to manually copy its files and update the checkout controls on that duplicate. The ZIP is not a full theme and cannot be uploaded as one. Remove accelerated and alternate checkout controls as instructed; there is no Shop Pay or native Shopify checkout fallback.</li>
-      <li><strong>Check the handoff without a payment.</strong> Preview the unpublished duplicate and confirm that a supported cart reaches this store’s Mulch checkout without submitting a payment. A successful handoff does not prove payment or order completion.</li>
-      <li><strong>Arrange separately authorized payment testing.</strong> Only after explicit authorization, run controlled payment testing with Mulch and reconcile the payment, fees and Shopify order records. Do not treat a redirect or Shopify-reported sale as a verified Mulch payment.</li>
-      <li><strong>Publish only after approval.</strong> Keep the duplicate unpublished until store review and payment activation are explicitly approved and the controlled tests and reconciliation have been reviewed. Setup, sync and connector download do not publish a theme or automatically activate customer payments.</li>
-    </ol>
-    <div className="form-grid">
-      <Field label="App URL" hint="Server-provided Mulch application origin. Select and copy exactly into Shopify; do not use your shop domain.">
-        <input readOnly autoComplete="off" value={app.applicationUrl} placeholder="Application URL unavailable" onFocus={event => event.currentTarget.select()} />
-      </Field>
-      <Field label="Callback / redirect URL" hint="Server-provided callback. Select and copy exactly into the released app version.">
-        <input readOnly autoComplete="off" value={app.callbackUrl} placeholder="Callback URL unavailable" onFocus={event => event.currentTarget.select()} />
-      </Field>
-    </div>
-    <p className="fine-print">{paidOrders ? 'The additional order permission allows the separate completion controller to record verified external paid checkouts, using Shopify inventory policy and leaving fulfillment to Shopify. Granting it does not activate customer payments or prove an order has been recorded.' : 'This connector does not automatically install storefront scripts, write production orders or activate customer payments.'}</p>
-  </div>;
-}
+export { ShopifySetupWalkthrough as ShopifyMerchantAppGuide } from '../components/ShopifySetupWalkthrough';
 
 // A presentational surface supports fixture-only SSR tests without API/provider calls.
-export function ShopifyPanel({ shopDomain, view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
-  shopDomain: string; view: ShopifyView | null; operation?: Operation; error?: string; message?: string;
+export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
+  shopDomain: string; storeId?: string; view: ShopifyView | null; operation?: Operation; error?: string; message?: string;
   clientId?: string; clientSecret?: string; onClientId?: (value: string) => void; onClientSecret?: (value: string) => void;
   credentialsOpen?: boolean; onOpenCredentials?: () => void; onCloseCredentials?: () => void;
   onConnect?: () => void; onRefresh?: () => void; onSync?: () => void;
@@ -97,8 +70,8 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
       <p className="muted">Authorize ownership and explicitly import read-only products and recent orders. Authorization does not activate payments or native Shopify checkout.</p>
       {status && !status.connected && !revoked && !redacted && <div className="stack">
         <h3>Welcome — let’s set up your store</h3>
-        <p>Begin by confirming your selected Shopify store, then follow the setup steps below. You can connect Shopify first and continue payment setup in Payments; nothing goes live automatically.</p>
-        <div className="row wrap"><a className="button primary" href={app ? '#shopify-app-setup' : '#shopify-connection'}>Begin setup</a><a className="button" href="/dashboard/settings/payments" onClick={event => { event.preventDefault(); navigate('/dashboard/settings/payments'); }}>Open Payments settings</a></div>
+        <p>Begin by confirming your selected Shopify store, then follow the popup walkthrough. You can connect Shopify first and continue payment setup in Payments; nothing goes live automatically.</p>
+        <div className="row wrap"><a className="button primary" href="#shopify-app-setup" aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>Begin setup</a><a className="button" href="/dashboard/settings/payments" onClick={event => { event.preventDefault(); navigate('/dashboard/settings/payments'); }}>Open Payments settings</a></div>
       </div>}
       {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
       {status ? <>
@@ -118,7 +91,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
         {paidOrders && !status.scopes.includes('write_orders') && <Notice>Paid-order recording is awaiting Shopify consent. Release the same dedicated app version with write_orders, then reconnect to approve the additional permission. Customer payments remain separately controlled.</Notice>}
         {status.status === 'authorization_pending' && <Notice>Authorization is pending. Only a fresh server status after the authenticated callback can confirm connection.</Notice>}
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
-      {app && <ShopifyMerchantAppGuide app={app} />}
+      {status && !redacted && <ShopifySetupWalkthrough key={storeId || shopDomain} app={app} status={status} shopDomain={shopDomain} storeId={storeId} />}
       <form id="shopify-connection" className="form-stack" method="post" autoComplete="off" onSubmit={event => { event.preventDefault(); onConnect?.(); }}>
         {app && <>
           <Field label="Bound Shopify shop domain" hint="Read-only here. Initial unused-store typo recovery is a separate action; this form cannot rebind your store.">
@@ -144,7 +117,7 @@ export function ShopifyPanel({ shopDomain, view, operation = null, error = '', m
         </>}
         <div className="row wrap">
           <button type="submit" className="button primary" disabled={!canConnectShopify(status, shopDomain, { clientId, clientSecret }, busy)}>{operation === 'connecting' ? 'Opening Shopify authorization…' : revoked || status?.connected ? 'Reconnect Shopify' : 'Connect Shopify'}</button>
-          <button type="button" className="button" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>
+          <button type="button" className="button" data-shopify-sync="true" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>
         </div>
       </form>
     </Panel>
@@ -254,7 +227,7 @@ export function ShopifyIntegration({ store, csrf, api }: { store: Store; csrf: s
     setDraft({ scope: scope.current, fields: { clientId: '', clientSecret: '' } });
   }
 
-  return <ShopifyPanel shopDomain={store.shopDomain} view={view} operation={operation} error={error} message={message}
+  return <ShopifyPanel shopDomain={store.shopDomain} storeId={store.id} view={view} operation={operation} error={error} message={message}
     credentialsOpen={draft?.scope === scope.current} onOpenCredentials={openCredentials} onCloseCredentials={() => setDraft(null)}
     clientId={fields.clientId} clientSecret={fields.clientSecret} onClientId={value => editCredential('clientId', value)} onClientSecret={value => editCredential('clientSecret', value)}
     onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />;

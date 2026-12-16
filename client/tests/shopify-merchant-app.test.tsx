@@ -9,6 +9,8 @@ import { canConnectShopify, canSyncShopify, isCurrentShopifyOperation, shopifyAu
 import type { ShopifyAppCredentials, ShopifyOperationScope, ShopifyView } from '../src/lib/shopify';
 import { ShopifyPanel } from '../src/pages/Shopify';
 import type { ShopifyStatus } from '../src/types';
+import { ShopifyWalkthroughDialog } from '../src/components/ShopifySetupWalkthrough';
+import { shopifyWalkthroughSteps } from '../src/lib/shopify-walkthrough';
 
 // Synthetic fixtures only. No browser, network, provider, storage or account access.
 const store = { id: 'merchant-app-fixture', shopDomain: 'merchant-app-fixture.myshopify.com' };
@@ -28,6 +30,10 @@ const render = (current: ShopifyStatus, fields: ShopifyAppCredentials = blank, c
   const view: ShopifyView = { status: current, products: null, orders: null, productsError: '', ordersError: '' };
   return renderToStaticMarkup(<ShopifyPanel shopDomain={store.shopDomain} view={view} credentialsOpen={credentialsOpen} {...fields} />);
 };
+const renderGuide = (current: ShopifyStatus) => {
+  const steps = shopifyWalkthroughSteps(current.merchantApp ?? null);
+  return steps.map((_, index) => renderToStaticMarkup(<ShopifyWalkthroughDialog app={current.merchantApp ?? null} status={current} shopDomain={store.shopDomain} steps={steps} index={index} onClose={() => {}} onStep={() => {}} onAction={() => {}} />)).join('');
+};
 const renderWithDefaultCredentialsEditor = (current: ShopifyStatus, fields: ShopifyAppCredentials = blank) => {
   const view: ShopifyView = { status: current, products: null, orders: null, productsError: '', ordersError: '' };
   return renderToStaticMarkup(<ShopifyPanel shopDomain={store.shopDomain} view={view} {...fields} />);
@@ -46,7 +52,7 @@ function recordingApi(calls: { path: string; options: unknown }[]): Requester {
 }
 
 test('merchant guide follows the store-created, released, nonembedded app model with only current read scopes', () => {
-  const html = render(status);
+  const html = renderGuide(status);
   for (const text of ['Dev Dashboard', 'Create app → Start from Dev Dashboard', 'Mulch Dashboard Sync', 'Create a version',
     'Embedded app OFF', 'read_products', 'read_orders', '2026-10', 'Release', 'Approve Shopify OAuth', 'in this tab']) {
     assert.ok(html.includes(text), text);
@@ -57,7 +63,7 @@ test('merchant guide follows the store-created, released, nonembedded app model 
 });
 
 test('onboarding requires the selected store’s dedicated app without reusing checkout or sandbox credentials', () => {
-  const html = render(status);
+  const html = render(status) + renderGuide(status);
   for (const text of ['Confirm your selected store', 'Do not reuse a checkout, sandbox or shared app',
     'Leave existing checkout and sandbox apps unchanged', 'credentials from another store',
     'Approve Shopify OAuth for this same store', 'no optional scopes', 'not your Mulch email']) {
@@ -78,13 +84,13 @@ test('server-reported incompatible app scopes offer fresh authorization without 
 });
 
 test('guide offers exact server-provided application/callback values and a read-only bound domain', () => {
-  const html = render(status);
+  const html = render(status) + renderGuide(status);
   assert.match(html, /<input[^>]*readOnly=""[^>]*value="https:\/\/mulch-fixture\.onrender\.com"/);
   assert.match(html, /<input[^>]*readOnly=""[^>]*value="https:\/\/mulch-fixture\.onrender\.com\/api\/shopify\/callback"/);
   assert.match(html, /<input[^>]*readOnly=""[^>]*value="merchant-app-fixture\.myshopify\.com"/);
   assert.match(html, /Select and copy exactly/);
   assert.match(html, /Initial unused-store typo recovery is a separate action/);
-  const alternate = render({ ...status, merchantApp: { ...app, applicationUrl: 'https://trusted-fixture.example.test', callbackUrl: 'https://trusted-fixture.example.test/api/shopify/callback' } });
+  const alternate = renderGuide({ ...status, merchantApp: { ...app, applicationUrl: 'https://trusted-fixture.example.test', callbackUrl: 'https://trusted-fixture.example.test/api/shopify/callback' } });
   assert.ok(alternate.includes('value="https://trusted-fixture.example.test"'));
   assert.ok(alternate.includes('value="https://trusted-fixture.example.test/api/shopify/callback"'));
   assert.ok(!alternate.includes(origin), 'Do not construct URLs from an assumed host');

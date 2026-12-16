@@ -1,127 +1,157 @@
 import * as React from 'react';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ShopifyMerchantAppGuide, ShopifyPanel } from '../src/pages/Shopify';
+import { ShopifyWalkthroughDialog } from '../src/components/ShopifySetupWalkthrough';
+import { shopifyWalkthroughSteps } from '../src/lib/shopify-walkthrough';
+import { SHOPIFY_WALKTHROUGH_SCREENSHOTS } from '../src/lib/shopify-walkthrough-images';
+import { CONNECTOR_RENDER_CODE } from '../src/lib/storefront-connector';
 import type { ShopifyStatus } from '../src/types';
 
-// Synthetic, presentational fixtures only. No browser, API, provider or account calls.
 const origin = 'https://onboarding-fixture.example.test';
-const app: NonNullable<ShopifyStatus['merchantApp']> = {
-  enabled: true, ready: true, saved: false, applicationUrl: origin,
-  callbackUrl: `${origin}/api/shopify/callback`, scopes: ['read_products', 'read_orders'],
-};
-const status: ShopifyStatus = {
-  configured: true, connected: false, status: 'unconnected', shopDomain: 'onboarding-fixture.myshopify.com',
+const app: NonNullable<ShopifyStatus['merchantApp']> = { enabled: true, ready: true, saved: false,
+  applicationUrl: origin, callbackUrl: `${origin}/api/shopify/callback`, scopes: ['read_products', 'read_orders'] };
+const status: ShopifyStatus = { configured: true, connected: false, status: 'unconnected', shopDomain: 'onboarding-fixture.myshopify.com',
   apiVersion: '2026-10', scopes: [...app.scopes], orderWindowDays: 60, merchantApp: app,
-  sync: { state: 'idle', lastSyncedAt: null, products: 0, orders: 0 },
-};
-const guide = (current = app) => renderToStaticMarkup(<ShopifyMerchantAppGuide app={current} />);
+  sync: { state: 'idle', lastSyncedAt: null, products: 0, orders: 0 } };
 const panel = (current = status) => renderToStaticMarkup(<ShopifyPanel shopDomain={current.shopDomain}
   view={{ status: current, products: null, orders: null, productsError: '', ordersError: '' }} />);
+const dialog = (stepId: string, current = status) => {
+  const steps = shopifyWalkthroughSteps(current.merchantApp ?? null), index = steps.findIndex(step => step.id === stepId);
+  assert.ok(index >= 0, stepId);
+  return renderToStaticMarkup(<ShopifyWalkthroughDialog app={current.merchantApp ?? null} status={current} shopDomain={current.shopDomain}
+    steps={steps} index={index} onClose={() => {}} onStep={() => {}} onAction={() => {}} />);
+};
 const textOf = (html: string) => html.replace(/<[^>]*>/g, '');
 
-test('one onboarding list replaces technical-only setup with the ordered connection-to-launch sequence', () => {
-  const html = guide();
-  assert.equal((html.match(/<ol>/g) ?? []).length, 1, 'Do not append a second onboarding list');
-  assert.equal((html.match(/<li>/g) ?? []).length, 11);
-  let previous = -1;
-  for (const step of ['Confirm your selected store.', 'Create this store’s Shopify app.', 'Connect and approve Shopify.',
-    'Import your store data.', 'Accept the fee policy.', 'Complete payment verification.',
-    'Review products, tax and shipping with Mulch.', 'Install the store-specific connector.',
-    'Check the handoff without a payment.', 'Arrange separately authorized payment testing.', 'Publish only after approval.']) {
-    const index = html.indexOf(`<strong>${step}</strong>`);
-    assert.ok(index > previous, `Missing or out-of-order step: ${step}`);
-    previous = index;
-  }
-  const text = textOf(html);
-  for (const phrase of ['Sync now', 'Record fee-policy consent', 'actual registered country', 'Connect payments',
-    'identity, business and bank details in Whop', 'Refresh verification', 'Continue verification',
-    'same store account, not create another one', 'reconcile the payment, fees and Shopify order records']) {
-    assert.ok(text.includes(phrase), phrase);
-  }
-});
-
-test('new customers have a welcoming begin-setup link to a real local section and the existing Payments route', () => {
+test('the existing instructions anchor opens a popup instead of rendering the old onboarding list', () => {
   const html = panel();
   assert.match(html, /Welcome — let’s set up your store/);
-  assert.match(html, /<a class="button primary" href="#shopify-app-setup">Begin setup<\/a>/);
+  assert.match(html, /href="#shopify-app-setup" aria-haspopup="dialog">Begin setup/);
+  assert.match(html, /href="#shopify-app-setup" aria-haspopup="dialog">Get instructions/);
   assert.match(html, /id="shopify-app-setup"/);
-  assert.match(html, /<a class="button" href="\/dashboard\/settings\/payments">Open Payments settings<\/a>/);
+  assert.doesNotMatch(html, /<ol>|<dialog|Create app → Start from Dev Dashboard/);
   assert.match(html, /<form id="shopify-connection"/);
   assert.match(html, /disabled=""[^>]*>Connect Shopify/);
   assert.match(html, /disabled=""[^>]*>Sync now/);
-  assert.doesNotMatch(html, /target="_blank"|href="https?:\/\//);
+  assert.match(html, /href="\/dashboard\/settings\/payments">Open Payments settings/);
 });
 
-test('legacy unconnected customers can begin at the actual connection form without invented app endpoints', () => {
+test('the modal renders one action at a time with accessible structure and reading progress', () => {
+  const first = dialog('confirm-store');
+  assert.match(first, /<dialog[^>]*aria-modal="true"[^>]*aria-labelledby="shopify-walkthrough-title"/);
+  assert.match(first, /Step 1 of 20/);
+  assert.match(first, /aria-label="Walkthrough reading progress"/);
+  assert.match(first, /disabled=""[^>]*>Back/);
+  assert.match(first, />Next<\/button>/);
+  assert.match(first, /aria-label="Close setup walkthrough"/);
+  assert.doesNotMatch(first, /Copy the App URL|Copy the two connector files|<ol>/);
+  const last = dialog('publish-after-approval');
+  assert.match(last, /Step 20 of 20/);
+  assert.match(last, />Close walkthrough<\/button>/);
+  assert.doesNotMatch(last, />Next<\/button>|Setup complete|Payments active/);
+});
+
+test('legacy and saved merchants get the same instruction entry without invented app configuration', () => {
   const { merchantApp: _app, ...legacy } = status;
-  const html = panel(legacy);
-  assert.match(html, /href="#shopify-connection">Begin setup/);
-  assert.match(html, /<form id="shopify-connection"/);
-  assert.doesNotMatch(html, /href="#shopify-app-setup"|id="shopify-app-setup"/);
+  assert.match(panel(legacy), /href="#shopify-app-setup" aria-haspopup="dialog">Begin setup/);
+  assert.match(dialog('connect-shopify', legacy), /does not require creating a merchant app/);
+  assert.match(dialog('dedicated-app', { ...status, merchantApp: { ...app, saved: true } }), /Update this store’s saved Shopify app/);
+  const text = textOf(dialog('app-credentials', { ...status, merchantApp: { ...app, saved: true } }));
+  assert.match(text, /leaving BOTH the Client ID and Client Secret fields blank/);
+  assert.match(text, /saved Client Secret is never returned or refilled/);
+  assert.match(text, /Client Secret must be different from the Client ID/);
+  assert.doesNotMatch(panel({ ...status, connected: true, status: 'connected' }), />Begin setup</);
+  assert.match(panel({ ...status, connected: true, status: 'connected' }), />Get instructions</);
 });
 
-test('saved read-only and paid-order apps are updated rather than replaced and reuse blank credentials', () => {
+test('configuration pages copy the exact server-provided URLs and required scopes', () => {
+  const html = dialog('app-urls');
+  assert.ok(html.includes(`value="${origin}"`));
+  assert.ok(html.includes(`value="${app.callbackUrl}"`));
+  assert.match(html, />Copy App URL</);
+  assert.match(html, />Copy Callback \/ redirect URL</);
+  assert.match(dialog('app-version'), /Embedded app OFF/);
   for (const scopes of [['read_products', 'read_orders'], ['read_products', 'read_orders', 'write_orders']]) {
-    const current = { ...status, connected: true, status: 'connected', scopes, orderWriteRequested: scopes.includes('write_orders'),
-      merchantApp: { ...app, saved: true, clientId: 'SAVED_FIXTURE_PUBLIC_ID', scopes } };
-    const html = panel(current);
-    const text = textOf(html);
-    assert.match(text, /Update this store’s saved Shopify app/);
-    assert.match(text, /update that same app; do not create a replacement app/);
-    assert.match(text, /reconnect with the saved credentials by leaving both credential fields blank/);
-    assert.match(text, /saved Client Secret is never returned or refilled/);
-    assert.doesNotMatch(html, /Create app → Start from Dev Dashboard|Create this store’s Shopify app|Welcome — let’s set up your store|>Begin setup</);
-    assert.doesNotMatch(html, /name="mulch-shopify-app-public-id"|name="mulch-shopify-app-private-key"/);
-    assert.doesNotMatch(html, /disabled=""[^>]*>Reconnect Shopify/);
+    const page = dialog('release-app', { ...status, merchantApp: { ...app, scopes } });
+    assert.ok(page.includes(`value="${scopes.join(', ')}"`));
+    assert.match(page, /no optional scopes/);
+    assert.match(page, /Shopify API 2026-10/);
+    if (scopes.includes('write_orders')) assert.match(page, /write_orders includes read_orders/);
+    else assert.doesNotMatch(page, /write_orders/);
   }
 });
 
-test('the app configuration remains concrete and uses server-provided URLs and required scope values', () => {
-  for (const scopes of [['read_products', 'read_orders'], ['read_products', 'read_orders', 'write_orders']]) {
-    const html = guide({ ...app, scopes });
-    const text = textOf(html);
-    assert.ok(html.includes(`<strong>${scopes.join(', ')}</strong>`));
-    assert.match(text, /Dev Dashboard/);
-    assert.match(text, /Embedded app OFF/);
-    assert.match(text, /no optional scopes/);
-    assert.match(text, /Shopify API 2026-10, then Release/);
-    assert.ok(html.includes(`readOnly="" autoComplete="off" placeholder="Application URL unavailable" value="${origin}"`));
-    assert.ok(html.includes(`value="${app.callbackUrl}"`));
-    if (scopes.includes('write_orders')) assert.match(text, /write_orders includes read_orders/);
-    else assert.doesNotMatch(html, /write_orders/);
+test('technical pages contain intentional screenshot placeholders, not missing or fabricated images', () => {
+  for (const id of ['dedicated-app', 'app-version', 'app-urls', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls']) {
+    const html = dialog(id);
+    assert.match(html, /Screenshot coming soon/);
+    assert.match(html, /role="img" aria-label="Screenshot placeholder:/);
+    assert.doesNotMatch(html, /<img|src="undefined"|data:image/);
   }
+  assert.deepEqual(SHOPIFY_WALKTHROUGH_SCREENSHOTS, {});
 });
 
-test('connector installation stays manual, store-specific and unpublished without native checkout fallback', () => {
-  const text = textOf(guide());
-  for (const phrase of ['Download this store’s connector ZIP from Payments', 'duplicate your current theme',
-    'keep the duplicate unpublished', 'INSTALL.md', 'manually copy its files', 'ZIP is not a full theme',
-    'cannot be uploaded as one', 'no Shop Pay or native Shopify checkout fallback', 'without submitting a payment',
-    'Only after explicit authorization', 'store review and payment activation are explicitly approved',
-    'do not publish a theme or automatically activate customer payments']) {
-    assert.ok(text.includes(phrase), phrase);
-  }
+test('a later supplied screenshot supports enlargement and unsafe external image paths are never used', () => {
+  try {
+    SHOPIFY_WALKTHROUGH_SCREENSHOTS['copy-connector-files'] = { src: '/onboarding/shopify/copy-connector-files.png', alt: 'Redacted theme editor example' };
+    const html = dialog('copy-connector-files');
+    assert.match(html, /src="\/onboarding\/shopify\/copy-connector-files.png"/);
+    assert.match(html, /aria-label="Enlarge screenshot"/);
+    SHOPIFY_WALKTHROUGH_SCREENSHOTS['copy-connector-files'] = { src: 'https://untrusted.example.test/image.png', alt: 'Unsafe path' };
+    assert.doesNotMatch(dialog('copy-connector-files'), /<img|untrusted\.example/);
+  } finally { delete SHOPIFY_WALKTHROUGH_SCREENSHOTS['copy-connector-files']; }
 });
 
-test('deleted technical paragraphs are absent from both new and saved onboarding surfaces', () => {
-  for (const html of [panel(), panel({ ...status, connected: true, status: 'connected',
-    merchantApp: { ...app, saved: true, scopes: ['read_products', 'read_orders', 'write_orders'] } })]) {
-    for (const removed of ['The same onboarding works for test and production stores.',
-      'Each merchant creates their own app in their store’s organization.',
-      'Authorization does not enable native Shopify checkout.',
-      'Continue in this tab to this store’s Shopify authorization screen.',
-      'A submitted domain or OAuth return query is not proof of connection.',
-      'No unattended snapshot-import worker runs.', 'Verified shopper-payment completion uses a separate durable queue']) {
-      assert.ok(!html.includes(removed), `Removed copy must not return: ${removed}`);
-    }
-  }
+test('theme installation uses the real two-file connector and selectable render code, not generic layout injection', () => {
+  const files = textOf(dialog('copy-connector-files'));
+  assert.match(files, /assets\/mulch-shopper-checkout.js/);
+  assert.match(files, /snippets\/mulch-shopper-checkout.liquid/);
+  assert.match(files, /INSTALL.md/);
+  assert.match(files, /unpublished duplicate/);
+  const code = dialog('replace-checkout-controls');
+  assert.match(code, /<pre><code>/);
+  assert.ok(textOf(code).includes(CONNECTOR_RENDER_CODE.replaceAll("'", '&#x27;')));
+  assert.match(code, /Copy Liquid render code/);
+  assert.match(code, /actual cart form ID/);
+  assert.match(code, /cart page, cart drawer and cart notification/);
+  assert.doesNotMatch(code, /theme\.liquid|<script>/);
 });
 
-test('snapshot revenue disclaimer is preserved exactly as fine print rather than muted copy', () => {
+test('connection and import verification stay based on current server evidence, not reading progress', () => {
+  assert.match(dialog('connect-shopify'), /Not verified by current server status/);
+  const connected = { ...status, connected: true, status: 'connected' };
+  assert.match(dialog('connect-shopify', connected), /Server confirms Shopify connection/);
+  assert.match(dialog('sync-snapshots', connected), /Not verified by current server status/);
+  assert.match(dialog('sync-snapshots', { ...connected, sync: { ...status.sync, state: 'completed', lastSyncedAt: '2026-12-16T00:00:00Z' } }), /Server confirms read-only sync/);
+  assert.match(dialog('sync-snapshots', { ...connected, sync: { ...status.sync, state: 'partial', lastSyncedAt: '2026-12-16T00:00:00Z' } }), /Not verified by current server status/);
+});
+
+test('the complete content retains separate fee consent, hosted verification, review and authorized launch', () => {
+  const content = shopifyWalkthroughSteps(app).flatMap(step => [step.title, ...step.paragraphs, step.tip ?? '']).join(' ');
+  for (const phrase of ['Record fee-policy consent', 'actual registered country', 'Connect payments', 'identity, business and bank details in Whop',
+    'Refresh verification', 'Continue verification', 'same store account, not create another one', 'products and variants, tax and shipping',
+    'ZIP is not a full theme', 'cannot be uploaded as one', 'no Shop Pay or native Shopify checkout fallback', 'without submitting a payment',
+    'Only after explicit authorization', 'reconcile the payment, fees and Shopify order records', 'store review and payment activation are explicitly approved']) assert.ok(content.includes(phrase), phrase);
+});
+
+test('credential data never enters the dialog, its progress or screenshot registry', async () => {
+  const contaminated = { ...status, merchantApp: { ...app, clientSecret: 'SYNTHETIC_SECRET_MUST_NOT_RENDER', encryptedSecret: 'SYNTHETIC_CIPHERTEXT' } };
+  assert.doesNotMatch(dialog('app-credentials', contaminated), /SYNTHETIC_SECRET_MUST_NOT_RENDER|SYNTHETIC_CIPHERTEXT|type="password"/);
+  const source = await readFile(new URL('../src/components/ShopifySetupWalkthrough.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /app\.clientSecret|JSON\.stringify\(app|localStorage|fetch\(|startShopifyAuthorization|onConnect\(/);
+  assert.match(source, /showModal/);
+  assert.match(source, /onCancel=/);
+  assert.match(source, /previousFocus\?\.isConnected/);
+});
+
+test('deleted copy stays absent and snapshot accounting disclaimer remains fine print', () => {
   const html = panel();
+  for (const removed of ['The same onboarding works for test and production stores.', 'Each merchant creates their own app in their store’s organization.',
+    'Authorization does not enable native Shopify checkout.', 'Continue in this tab to this store’s Shopify authorization screen.', 'No unattended snapshot-import worker runs.']) assert.ok(!html.includes(removed));
   const disclaimer = 'These snapshots do not contribute to Mulch-verified collected revenue, paid-order counts or fees. Shopify-reported sales appear separately on Home and Analytics. No order writes, payment activation or fulfillment verification are performed by this snapshot import.';
   assert.ok(html.includes(`<p class="fine-print">${disclaimer}</p>`));
-  assert.ok(!html.includes(`<p class="muted">${disclaimer}</p>`));
+  assert.doesNotMatch(renderToStaticMarkup(<ShopifyMerchantAppGuide app={app} />), /<ol>/);
 });

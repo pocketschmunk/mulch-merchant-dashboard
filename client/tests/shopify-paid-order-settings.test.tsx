@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ShopifyPanel } from '../src/pages/Shopify';
 import type { ShopifyStatus } from '../src/types';
+import { ShopifyWalkthroughDialog } from '../src/components/ShopifySetupWalkthrough';
+import { shopifyWalkthroughSteps } from '../src/lib/shopify-walkthrough';
 const origin = 'https://fixture.example.test';
 const status: ShopifyStatus = { configured: true, connected: true, status: 'connected', shopDomain: 'fixture.myshopify.com',
   apiVersion: '2026-10', scopes: ['read_products', 'read_orders'], orderWindowDays: 60, orderWriteRequested: true,
@@ -12,6 +14,10 @@ const status: ShopifyStatus = { configured: true, connected: true, status: 'conn
   sync: { state: 'idle', lastSyncedAt: null, products: 0, orders: 0 } };
 const render = (current: ShopifyStatus) => renderToStaticMarkup(<ShopifyPanel shopDomain={current.shopDomain}
   view={{ status: current, products: null, orders: null, productsError: '', ordersError: '' }} />);
+const renderGuide = (current: ShopifyStatus) => {
+  const steps = shopifyWalkthroughSteps(current.merchantApp ?? null);
+  return steps.map((_, index) => renderToStaticMarkup(<ShopifyWalkthroughDialog app={current.merchantApp ?? null} status={current} shopDomain={current.shopDomain} steps={steps} index={index} onClose={() => {}} onStep={() => {}} onAction={() => {}} />)).join('');
+};
 const scopeErrors = [
   'Shopify must grant read_products and write_orders for paid-order recording; write_orders includes read_orders.',
   'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.',
@@ -33,8 +39,8 @@ function assertReportedScopes(html: string, scopes: string[]) {
 }
 
 test('paid-order consent reuses the saved app and does not imply payment activation', () => {
-  const html = render(status);
-  for (const text of ['Update this store’s saved Shopify app', 'update that same app', 'write_orders',
+  const html = render(status) + renderGuide(status);
+  for (const text of ['Update this store’s saved Shopify app', 'Update that same app', 'write_orders',
     'awaiting Shopify consent', 'saved credentials', 'does not activate customer payments',
     'separately authorized payment testing', 'Only after explicit authorization']) assert.ok(html.includes(text), text);
   assert.doesNotMatch(html, /Use a new, dedicated read-only app/);
@@ -44,7 +50,7 @@ test('canonical and explicit-read paid-order grants show real permissions withou
   for (const scopes of validPaidGrants) {
     const html = render({ ...status, scopes });
     assertReportedScopes(html, scopes);
-    assert.match(html, /write_orders includes read_orders/);
+    assert.match(renderGuide({ ...status, scopes }), /write_orders includes read_orders/);
     assert.doesNotMatch(html, /awaiting Shopify consent|The saved app needs the reviewed paid-order permissions|Shopify sync failed|Awaiting sync/);
   }
 });

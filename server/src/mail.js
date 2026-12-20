@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { AppError } from './security.js';
 
+const supportText = 'For Mulch account or billing support, email main@mulchcheckout.com.';
+const supportHtml = '<p>For Mulch account or billing support, email <a href="mailto:main@mulchcheckout.com">main@mulchcheckout.com</a>.</p>';
+
 export function authOrigin(value) {
   if (typeof value !== 'string' || value.length > 2048 ||
       /[\s\\\u0000-\u001f\u007f]/.test(value)) return null;
@@ -76,19 +79,19 @@ export function createMailer({ env = {}, fetchImpl = globalThis.fetch } = {}) {
     async sendVerification({ email, token }) {
       const link = tokenLink('/verify-email', token);
       await send(email, 'Verify your Mulch email',
-        `Verify your email: ${link}\nThis single-use link expires in 24 hours. If you did not request it, ignore this email. Email verification does not grant a paid plan or dashboard access.`,
-        `<p>Verify your Mulch email. This single-use link expires in 24 hours.</p><p><a href="${escapeHtml(link)}">Verify email</a></p><p>If you did not request this, ignore this email. Verification does not grant a paid plan or dashboard access.</p>`);
+        `Verify your email: ${link}\nThis single-use link expires in 24 hours. If you did not request it, ignore this email. Email verification does not grant a paid plan or dashboard access.\n\n${supportText}`,
+        `<p>Verify your Mulch email. This single-use link expires in 24 hours.</p><p><a href="${escapeHtml(link)}">Verify email</a></p><p>If you did not request this, ignore this email. Verification does not grant a paid plan or dashboard access.</p>${supportHtml}`);
     },
     async sendPasswordReset({ email, token }) {
       const link = tokenLink('/reset-password', token);
       await send(email, 'Reset your Mulch password',
-        `Reset your password: ${link}\nThis single-use link expires in 15 minutes. If you did not request it, ignore this email.`,
-        `<p>Reset your Mulch password. This single-use link expires in 15 minutes.</p><p><a href="${escapeHtml(link)}">Reset password</a></p><p>If you did not request this, ignore this email.</p>`);
+        `Reset your password: ${link}\nThis single-use link expires in 15 minutes. If you did not request it, ignore this email.\n\n${supportText}`,
+        `<p>Reset your Mulch password. This single-use link expires in 15 minutes.</p><p><a href="${escapeHtml(link)}">Reset password</a></p><p>If you did not request this, ignore this email.</p>${supportHtml}`);
     },
     async sendPasswordChanged({ email }) {
       await send(email, 'Your Mulch password was changed',
-        'Your Mulch password was changed and all sign-in sessions were revoked. Sign in normally with your new password. If this was not you, request a password reset immediately.',
-        '<p>Your Mulch password was changed and all sign-in sessions were revoked. Sign in normally with your new password.</p><p>If this was not you, request a password reset immediately.</p>');
+        `Your Mulch password was changed and all sign-in sessions were revoked. Sign in normally with your new password. If this was not you, request a password reset immediately.\n\n${supportText}`,
+        `<p>Your Mulch password was changed and all sign-in sessions were revoked. Sign in normally with your new password.</p><p>If this was not you, request a password reset immediately.</p>${supportHtml}`);
     },
   });
 }

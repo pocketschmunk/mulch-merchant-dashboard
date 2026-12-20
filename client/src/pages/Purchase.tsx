@@ -8,7 +8,7 @@ import { Brand, Badge, Field, Notice } from '../components/UI';
 import { MerchantBillingRecovery } from '../components/MerchantBillingRecovery';
 export const purchasePlans = [
   { code: 'standard', name: 'Standard', price: '$150', detail: 'One-time checkout operations', features: ['Checkout block builder and branding', 'One-time offers, discounts and surveys', 'Checkout analytics and configuration', 'Shipping, integration and design-test drafts'] },
-  { code: 'premium', name: 'Premium', price: '$250', detail: 'Standard + recurring subscriptions', features: ['Everything in Standard', 'Customer subscription rule drafts', 'Portal and cancellation configuration', 'Recovery preferences and MRR evidence'] },
+  { code: 'premium', name: 'Premium', price: '$250', detail: 'Standard + recurring subscriptions', features: ['Everything in Standard', 'Customer subscription rules', 'Portal and cancellation configuration', 'Subscription-specific MRR and renewal reporting'] },
 ];
 export function PlanCards() {
   return <div className="plan-grid">{purchasePlans.map(plan => <section className="plan-card" key={plan.code}><div className="row between"><h3>{plan.name}</h3>{plan.code === 'premium' && <Badge tone="blue">Recurring</Badge>}</div><p className="plan-price">{plan.price}<small>/ month per store</small></p><p className="muted">{plan.detail}</p><ul>{plan.features.map(feature => <li key={feature}>{feature}</li>)}</ul><a className={`button ${plan.code === 'premium' ? 'primary' : ''}`} href={`https://pay.mulchcheckout.com/?plan=${plan.code}`} target="_blank" rel="noopener noreferrer">Purchase {plan.name} ↗</a></section>)}</div>;

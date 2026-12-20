@@ -23,15 +23,18 @@ test('domain API issues only exact selected-store operations with CSRF and expli
   const api: Requester = async <T,>(path: string, options?: unknown) => { calls.push({ path, options }); return value as T; };
   const status = await loadCheckoutDomains(api, storeId); assert.doesNotMatch(status.message, /PRIVATE_PROVIDER/);
   await mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'claim', hostname);
+  await mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'provision');
   await mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'verify');
   await mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'disable');
   assert.deepEqual(calls, [
     { path: `/api/stores/${storeId}/checkout-domain`, options: undefined },
     { path: `/api/stores/${storeId}/checkout-domain/claim`, options: { method: 'POST', csrf: 'isolated-csrf', body: { hostname, confirmed: true } } },
+    { path: `/api/stores/${storeId}/checkout-domain/provision`, options: { method: 'POST', csrf: 'isolated-csrf', body: { confirmed: true, costAcknowledged: true } } },
     { path: `/api/stores/${storeId}/checkout-domain/verify`, options: { method: 'POST', csrf: 'isolated-csrf', body: {} } },
     { path: `/api/stores/${storeId}/checkout-domain/disable`, options: { method: 'POST', csrf: 'isolated-csrf', body: { confirmed: true } } }
   ]);
   await assert.rejects(mutateCheckoutDomains(api, storeId, '', 'verify'));
+  await assert.rejects(mutateCheckoutDomains(api, storeId, '', 'provision'));
   await assert.rejects(mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'claim', 'https://unrelated.com'));
 });
 test('foreign stores malformed snapshots and unearned availability fail closed', async () => {
@@ -143,4 +146,30 @@ test('reserved/private/rebinding-friendly hostnames cannot enter domain snapshot
     assert.throws(() => createCheckoutDomainShopperApi({ origin: `https://${host}` }));
   }
   assert.equal(calls, 0);
+});
+
+test('provisioning UI requires separate merchant confirmation and included-only acknowledgment; never auto-executes or claims native proof', () => {
+  const status = parseCheckoutDomainsStatus({ ...value, registrationApproved: true, provisioningSchemaReady: true }, storeId);
+  let provisions = 0;
+  const html = renderToStaticMarkup(<CheckoutDomainsPanel status={status} csrfAvailable onProvision={() => { provisions++; }} onVerify={() => {}} />);
+  assert.match(html, /Add only this chosen hostname/); assert.match(html, /no paid overage is approved/);
+  assert.match(html, /Provision domain/); assert.match(html, /read-only bounded check/);
+  assert.match(html, /disabled=""[^>]*>Provision domain/); assert.equal(provisions, 0);
+  assert.doesNotMatch(html, /Open verified checkout domain|PRIVATE_PROVIDER_MESSAGE/);
+  assert.equal(checkoutDomainIsCurrent(status), false);
+  const unconfigured = renderToStaticMarkup(<CheckoutDomainsPanel status={parseCheckoutDomainsStatus(value, storeId)} csrfAvailable onProvision={() => {}} />);
+  assert.match(unconfigured, /not configured or approved/);
+  assert.match(unconfigured, /disabled=""[^>]*>Provision domain/);
+});
+test('unearned provisioning approval and malformed provisioning configuration fail closed', () => {
+  for (const patch of [{ registrationApproved: true }, { registrationApproved: true, provisioningSchemaReady: false },
+    { registrationApproved: true, provisioningSchemaReady: true, configured: false },
+    { registrationApproved: true, provisioningSchemaReady: true, schemaReady: false }, { provisioningSchemaReady: 'true' }]) {
+    assert.throws(() => parseCheckoutDomainsStatus({ ...value, ...patch }, storeId));
+  }
+  const status = parseCheckoutDomainsStatus({ ...value, configuration: { readOnly: true, hostnameRequired: false,
+    requirements: ['domain_provisioning_schema_required','separate_render_provision_key_required','domain_capacity_exclusive_writer_required','domain_cost_approval_required'] } }, storeId);
+  const html = renderToStaticMarkup(<CheckoutDomainsPanel status={status} />);
+  assert.match(html, /migration 029/); assert.match(html, /Existing Render access/); assert.match(html, /atomic no-overage API flag/);
+  assert.doesNotMatch(html, /Open verified checkout domain/);
 });

@@ -4,6 +4,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Vault } from '../../fee-service/src/vault.js';
 import { createCustomerSubscriptionPortalAdapter } from '../src/customer-subscription-portal-adapter.js';
+import { createCustomerFutureDeliveries } from '../src/customer-future-deliveries.js';
 import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
 import { API_VERSION_DATE } from '../../fee-service/src/whop.js';
 import { fail } from '../src/security.js';
@@ -34,7 +35,7 @@ function fixture() {
     customer_subject: subscription.customer_subject, account_id: account.account_id, version: 1, state: 'scheduled', delivery_at: future(2),
     billed_at: null, order_reference: null };
   delivery.address_ciphertext = vault.seal({ address }, `mulch-customer-portal-delivery:${delivery.id}`);
-  const receipts = new Map(), logs = [], cycles = [], engine = { configured: true }, f = { paid: true, schema: true, busy: false, ignoreWrite: false, ignoreReceipt: false, lostCommit: false };
+  const receipts = new Map(), logs = [], cycles = [], f = { paid: true, schema: true, busy: false, ignoreWrite: false, ignoreReceipt: false, lostCommit: false };
   const models = { async storeRow(owner, id, client, lock) {
     logs.push({ model: true, lock }); if (f.onModel) f.onModel(lock);
     if (!f.paid || owner !== ownerId || id !== storeId) fail('not_found', 'Synthetic ownership expired.', 404);
@@ -49,6 +50,8 @@ function fixture() {
     else if (q === 'COMMIT') { client.snapshot = null; client.receipts = null; if (f.lostCommit) throw Error('Synthetic lost commit response'); }
     else if (q === 'ROLLBACK') { if (client.snapshot) { for (const key of Object.keys(delivery)) delete delivery[key]; Object.assign(delivery, client.snapshot); receipts.clear(); for (const [id, value] of client.receipts) receipts.set(id, value); } }
     else if (q.startsWith("SELECT to_regclass('mulch_customer_portal_deliveries')")) rows = [{ deliveries: f.schema ? 'deliveries' : null, receipts: f.schema ? 'receipts' : null, installed: f.schema }];
+    else if (q.startsWith("SELECT to_regclass('mulch_customer_delivery_seeds')")) rows = [{ seeds: 'seeds', proposals: 'proposals', consumptions: 'consumptions', checkouts: 'checkouts', orders: 'orders', installed: f.schema }];
+    else if (q.startsWith('SELECT id FROM mulch_customer_delivery_consumptions')) rows = [];
     else if (q.startsWith('SELECT * FROM mulch_merchant_whop_accounts')) rows = params[0] === storeId && params[1] === ownerId ? [account] : [];
     else if (q.startsWith('SELECT * FROM mulch_customer_subscriptions')) rows = params[0] === storeId && params[1] === subscription.customer_subject && params[2] === ownerId && params[3] === account.account_id && (!params[4] || params[4] === subscriptionId) ? [subscription] : [];
     else if (q.startsWith('SELECT d.*')) rows = params[0] === subscriptionId ? [{ ...delivery,
@@ -77,6 +80,8 @@ function fixture() {
     const client = { query(sql, params) { return query(sql, params, client); }, release() { logs.push({ released: true }); } }; return client;
   } };
   const scope = { row: copy(row), storeId, customerId: subscription.customer_subject, accountId: account.account_id, subscriptionId };
+  const engine = { ...createCustomerFutureDeliveries({ pool, models, deliveryVault: vault, executionHooksInstalled: true,
+    shopperCheckout: { configured: true, quoteForSubscription() { assert.fail('Date-only unit tests never quote'); } } }) };
   const recreate = () => createCustomerSubscriptionPortalAdapter({ pool, models, deliveryVault: vault, futureDeliveryEngine: engine });
   const input = () => { const id = randomUUID(); return { ...scope, deliveryId: delivery.id, expectedVersion: delivery.version, deliveryAt: future(3), actionId: id, idempotencyKey: id, onlyFuture: true }; };
   return Object.assign(f, { adapter: recreate(), recreate, pool, models, scope, row, account, subscription, address, delivery, cycles, receipts, logs, input, vault, engine });
@@ -97,9 +102,9 @@ test('actual engine integration and encrypted receipt schema are required before
 
 test('future delivery listing decrypts only bound customer data and never exposes provider identifiers/envelopes', async () => {
   const f = fixture(), [delivery] = await f.adapter.listDeliveries(f.scope);
-  assert.equal(delivery.id, f.delivery.id); assert.equal(delivery.addressEditable, false); assert.equal(delivery.billed, false);
-  assert.deepEqual(delivery.address, f.address); assert.equal(delivery.deliveryAt, f.delivery.delivery_at);
-  assert.doesNotMatch(JSON.stringify(delivery), /payt_|sint_|mber_|address_ciphertext|result_ciphertext/);
+  assert.equal(delivery.id, f.delivery.id); assert.equal(delivery.addressEditable, true); assert.equal(delivery.billed, false);
+  assert.equal(delivery.address, undefined); assert.equal(delivery.addressSummary.country, f.address.country); assert.equal(delivery.deliveryAt, f.delivery.delivery_at);
+  assert.doesNotMatch(JSON.stringify(delivery), /SYNTHETIC_PRIVATE|payt_|sint_|mber_|address_ciphertext|result_ciphertext/);
   await assert.rejects(f.adapter.listDeliveries({ ...f.scope, customerId: 'user_Foreign' }), code('not_found'));
   f.delivery.customer_subject = 'user_Foreign'; await assert.rejects(f.adapter.listDeliveries(f.scope), code('portal_unavailable'));
 });
@@ -123,7 +128,7 @@ test('address change cannot be used to silently change tax/shipping or accepted 
   await assert.rejects(f.adapter.updateFutureDelivery({ ...input, address: { ...f.address, line1: 'Other address' } }), code('portal_delivery_pricing_required'));
   assert.deepEqual(f.delivery, before); assert.equal(mutations(f).length, 0);
   const result = await f.adapter.updateFutureDelivery({ ...input, address: copy(f.address) });
-  assert.deepEqual(result.delivery.address, f.address); assert.equal(f.subscription.terms.grossMinor, '10800');
+  assert.equal(result.delivery.address, undefined); assert.equal(result.delivery.addressSummary.country, f.address.country); assert.equal(f.subscription.terms.grossMinor, '10800');
 });
 
 test('billed, paid, checkout/order bound, nonfuture, terminal and previously submitted cycles are immutable', async () => {

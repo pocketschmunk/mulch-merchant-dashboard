@@ -109,7 +109,7 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
   }
   return <div className="shopper-checkout"><header className="shopper-header"><Brand /><span>Optional customer offers</span></header>
     <main className="shopper-main"><section className="panel"><span className="eyebrow">YOUR CHOICE</span><h1>{acceptance?.acceptance.kind === 'retention' ? 'Review your retention offer' : 'An optional additional purchase'}</h1>
-      <p>Nothing is charged or discounted automatically. A completed original purchase is not permission to reuse your card.</p>
+      <p>{acceptance?.acceptance.kind === 'retention' ? 'No payment or plan change occurs on acceptance. Your agreed discount applies only to the next recurring cycle at this exact total; your existing recurring authorization remains unchanged.' : 'No additional purchase is charged without explicit acceptance. A completed original purchase is not permission to reuse your card.'}</p>
       {loading ? <Loading text="Verifying customer offer access…" /> : <>
         {error && <Notice error>{error}</Notice>}
         {!acceptance && offers.length === 0 && <Notice>No currently verified published offers are available for this purchase or cancellation intent.</Notice>}
@@ -123,6 +123,9 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
             <p>Goods discount {money(acceptance.checkout.checkout.discountMinor)} · shipping {money(acceptance.checkout.checkout.shippingMinor)} · tax {money(acceptance.checkout.checkout.taxMinor)}</p><strong>Additional total: {money(acceptance.checkout.checkout.grossMinor)} USD</strong>
             <p>Payment status: {acceptance.checkout.status}. Shopify order status: {acceptance.order?.state ?? 'not recorded'}; fulfillment remains with Shopify.</p></>}
           {acceptance.terms && <Notice>{acceptance.terms}</Notice>}
+          {acceptance.retentionPricing && <><p>Next-cycle goods {money(Number(acceptance.retentionPricing.goodsMinor))} · goods discount {money(Number(acceptance.retentionPricing.discountMinor))} · shipping {money(Number(acceptance.retentionPricing.shippingMinor))} · tax {money(Number(acceptance.retentionPricing.taxMinor))}</p>
+            <strong>Accepted next-cycle total: {money(Number(acceptance.retentionPricing.grossMinor))} USD</strong>
+            <p>This replaces the goods discount for one next cycle only. It does not stack discounts, charge now, change your recurring authorization or alter later-cycle original pricing. If goods, shipping, tax or the total change, renewal is blocked until new consent.</p></>}
           {showCard && <><p>Supply a new secure card confirmation for this additional purchase. This is not a saved-card one-click charge.</p><div ref={cardNode} aria-label="Secure card details" /><div ref={branding} /></>}
           {savedCard && <Notice>Your previously authorized saved card is used only for this explicitly accepted total. Your bank may require an additional verification step. No card details are displayed or collected here.</Notice>}
           {canSubmit && !attempted && <><label className="shopper-check"><input type="checkbox" checked={consented} onChange={event => setConsented(event.target.checked)} />

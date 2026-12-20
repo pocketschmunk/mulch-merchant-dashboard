@@ -39,7 +39,7 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
     {['checkout/design','checkout/buy-links','checkout/surveys','checkout/tests'].includes(route.path) && <CustomerEngagement key={`engagement-${storeId}`} storeId={storeId} csrf={csrf} api={api} resources={Object.values(bootstrap.resources).flat()} />}
     {route.path === 'subscriptions/portal' && <CustomerPortalAccessLinks key={`portal-${storeId}`} storeId={storeId} csrf={csrf} api={api} />}
     {route.path === 'checkout/upsells' && <CustomerUpsellPublisher key={`upsells-${storeId}`} storeId={storeId} csrf={csrf} api={api} resources={bootstrap.resources.offer??[]} />}
-    {route.path === 'settings/integrations' && <CustomerTracking key={`tracking-${storeId}`} storeId={storeId} requester={api} />}
+    {route.path === 'settings/integrations' && <CustomerTracking key={`tracking-${storeId}`} storeId={storeId} csrf={csrf} requester={api} />}
     {route.path === 'settings/general' && <CheckoutDomains key={`domains-${storeId}`} storeId={storeId} csrfToken={csrf} api={api} />}
   </div>;
   switch (route.path) {

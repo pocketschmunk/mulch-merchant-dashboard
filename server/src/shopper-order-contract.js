@@ -85,8 +85,11 @@ export function openOrderSnapshot(row, key) {
     if (config.offerPricing) {
       const pricing = config.offerPricing;
       check(UUID.test(pricing.offerId) && Number.isSafeInteger(pricing.offerVersion) && pricing.offerVersion > 0
-        && ['subscription-rule','offer'].includes(pricing.kind) && Number.isSafeInteger(pricing.basisPoints)
+        && ['subscription-rule','offer','cancel-flow'].includes(pricing.kind) && Number.isSafeInteger(pricing.basisPoints)
         && pricing.basisPoints >= 0 && pricing.basisPoints <= 10000);
+      if (pricing.kind === 'cancel-flow') check(UUID.test(pricing.retentionAgreementId) && UUID.test(pricing.retentionQuoteId)
+        && UUID.test(pricing.subscriptionId) && /^[a-f0-9]{64}$/.test(pricing.retentionTermsHash)
+        && Number.isSafeInteger(pricing.cycleNumber) && pricing.cycleNumber >= 1 && pricing.cycleNumber <= 120);
       check(catalog.variants.filter(v => input.items.some(i => i.variantId === v.id)).every(v => v.productId === pricing.productId));
       const adjusted = discountedGoodsMinor(goods.toString(), pricing.basisPoints);
       check(adjusted.originalGoodsMinor === pricing.originalGoodsMinor && adjusted.discountMinor === pricing.discountMinor
@@ -107,8 +110,19 @@ export function openOrderSnapshot(row, key) {
       && typeof input.billing.email === 'string' && input.billing.email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.billing.email)
       && !/[\p{Cc}\p{Cf}]/u.test(input.billing.name + input.billing.email));
     validAddress(input.billing.address); validAddress(input.shippingAddress);
+    if (config.delivery) deliveryAttributes(config.delivery);
     return { ...snapshot, goodsMinor: goods.toString(), discountMinor, shippingMinor: shippingMinor.toString() };
   } catch { throw orderIssue('snapshot_mismatch'); }
+}
+function deliveryAttributes(value) {
+  check(value && UUID.test(value.subscriptionId) && UUID.test(value.deliveryId)
+    && Number.isSafeInteger(value.cycleNumber) && value.cycleNumber >= 1 && value.cycleNumber <= 120
+    && Number.isSafeInteger(value.deliveryVersion) && value.deliveryVersion >= 1
+    && typeof value.requestedDeliveryAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.requestedDeliveryAt)
+    && Number.isFinite(Date.parse(value.requestedDeliveryAt)) && new Date(value.requestedDeliveryAt).toISOString() === value.requestedDeliveryAt);
+  return { mulch_delivery_id: value.deliveryId, mulch_delivery_version: String(value.deliveryVersion),
+    mulch_subscription_id: value.subscriptionId, mulch_subscription_cycle: String(value.cycleNumber),
+    mulch_requested_delivery_at: value.requestedDeliveryAt };
 }
 /** Required Decimal rate is the aggregate effective rate, not a jurisdiction claim. */
 function effectiveRate(tax, base) {
@@ -121,6 +135,7 @@ export function buildShopperOrderPayload(row, attempt, snapshot) {
   const tax = cents(cart.taxMinor), price = cents(cart.priceMinor);
   const attrs = { mulch_checkout_id:row.id,mulch_attempt_id:attempt.id,mulch_payment_id:attempt.payment_id,
     mulch_store_id:row.store_id,mulch_account_id:row.account_id,mulch_shop_id:row.shop_id,mulch_quote_id:attempt.quote_id };
+  if (snapshot.config.delivery) Object.assign(attrs, deliveryAttributes(snapshot.config.delivery));
   const discount = cents(snapshot.discountMinor ?? '0');
   return { order: {
     currency:'USD', presentmentCurrency:'USD', test:false, sourceIdentifier:`mulch-checkout:${row.id}`,

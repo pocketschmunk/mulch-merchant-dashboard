@@ -9,6 +9,8 @@ import { fail } from './security.js';
 // https://render.com/docs/api-keys
 // https://render.com/docs/custom-domains
 // https://render.com/docs/configure-other-dns
+// https://api-docs.render.com/reference/create-custom-domain.md (201: array)
+// https://api-docs.render.com/reference/refresh-custom-domain (202: accepted)
 export const CHECKOUT_DOMAIN_RENDER_SERVICE = 'srv-dc3mffl9el5s738v1960';
 export const CHECKOUT_DOMAIN_RENDER_OWNER = 'tea-dbtall6k1f9s73bbkdog';
 const unavailable = () => fail('checkout_domain_provider_unavailable', 'Checkout domain provider verification is unavailable. No native success is implied.', 503);
@@ -61,39 +63,62 @@ export function checkoutDomainPublicIPv4(value) {
     || (a === 203 && b === 0 && c === 113));
 }
 
-/** Read-only default: no registration, verification POST, deletion, DNS edits,
- * plan changes, env-var reads, discovery or financial operations. Render documents
- * workspace/resource-type key permissions, NOT a per-service key introspection API.
- * The service pin and read-only confirmation below are operator configuration,
- * not proof of the key's native permissions. Never fall back to a deployment key.
+/** Read-only unless provisioning credentials are explicitly configured. Existing
+ * native credentials may be deliberately reviewed and configured under separate
+ * domain settings; their value is never discovered or used as an implicit fallback.
+ * Render's documented scopes are workspace/resource-type, not per-service.
+ * Application transport pins every path and checks service ownership; operator
+ * confirmation is not native scope proof. No broad/deployment key fallback,
+ * service mutation, domain purchase/deletion, DNS edits or secret discovery.
  */
 export function createCheckoutDomainRenderProvider({ env = {}, fetchImpl = globalThis.fetch, requestTimeoutMs = 5000 } = {}) {
   const key = env.MULCH_CHECKOUT_DOMAINS_RENDER_API_KEY;
   const target = checkoutDomainRenderTarget(env.MULCH_CHECKOUT_DOMAINS_RENDER_TARGET);
   const keyValid = typeof key === 'string' && /^[\x21-\x7e]{1,4096}$/.test(key);
+  const readAndProvision = env.MULCH_CHECKOUT_DOMAINS_RENDER_READ_AND_PROVISION_CONFIRMED === 'yes';
+  const existingKeyApproved = readAndProvision && env.MULCH_CHECKOUT_DOMAINS_RENDER_EXISTING_KEY_APPROVED === 'yes';
   const reused = keyValid && Object.entries(env).some(([name, value]) => name !== 'MULCH_CHECKOUT_DOMAINS_RENDER_API_KEY'
     && /RENDER.*KEY/.test(name) && typeof value === 'string' && value === key);
+  const provisionKey = env.MULCH_CHECKOUT_DOMAINS_RENDER_PROVISION_API_KEY;
+  const provisionKeyValid = typeof provisionKey === 'string' && /^[\x21-\x7e]{1,4096}$/.test(provisionKey);
+  const provisionKeyReused = provisionKeyValid && Object.entries(env).some(([name, value]) => name !== 'MULCH_CHECKOUT_DOMAINS_RENDER_PROVISION_API_KEY'
+    && /RENDER.*KEY/.test(name) && typeof value === 'string' && value === provisionKey);
   const requirements = Object.freeze([
     ...(!target ? ['render_target_required'] : []),
     ...(!keyValid ? ['separate_render_read_key_required'] : []),
-    ...(reused ? ['deployment_key_reuse_forbidden'] : []),
+    ...(reused && !existingKeyApproved ? ['deployment_key_reuse_forbidden'] : []),
     ...(env.MULCH_CHECKOUT_DOMAINS_RENDER_KEY_SERVICE_ID !== CHECKOUT_DOMAIN_RENDER_SERVICE ? ['exact_service_key_pin_required'] : []),
-    ...(env.MULCH_CHECKOUT_DOMAINS_RENDER_READ_ONLY_CONFIRMED !== 'yes' ? ['read_only_key_confirmation_required'] : [])
+    ...(env.MULCH_CHECKOUT_DOMAINS_RENDER_READ_ONLY_CONFIRMED !== 'yes' && !readAndProvision ? ['read_only_key_confirmation_required'] : [])
   ]);
   const configured = requirements.length === 0 && typeof fetchImpl === 'function';
+  const provisioningRequirements = Object.freeze([
+    ...(!provisionKeyValid ? ['separate_render_provision_key_required'] : []),
+    ...(provisionKeyReused && !existingKeyApproved ? ['provision_key_reuse_forbidden'] : []),
+    ...(env.MULCH_CHECKOUT_DOMAINS_RENDER_PROVISION_KEY_SERVICE_ID !== CHECKOUT_DOMAIN_RENDER_SERVICE ? ['exact_provision_service_pin_required'] : []),
+    ...(env.MULCH_CHECKOUT_DOMAINS_RENDER_PROVISION_PERMISSIONS_CONFIRMED !== 'yes' ? ['provision_permissions_confirmation_required'] : []),
+    ...(env.MULCH_CHECKOUT_DOMAINS_RENDER_CAPACITY_EXCLUSIVE_WRITER_CONFIRMED !== 'yes' ? ['domain_capacity_exclusive_writer_required'] : []),
+    ...(env.MULCH_CHECKOUT_DOMAINS_PROVIDER_MUTATIONS_APPROVED !== 'yes' ? ['domain_mutations_approval_required'] : []),
+    ...(env.MULCH_CHECKOUT_DOMAINS_COST_APPROVED !== 'yes' ? ['domain_cost_approval_required'] : [])
+  ]);
+  const mutationsApproved = configured && provisioningRequirements.length === 0;
   const prefix = `/services/${CHECKOUT_DOMAIN_RENDER_SERVICE}`;
   const timeoutMs = boundedMs(requestTimeoutMs, 5000);
-  async function request(path, { signal: parentSignal, missing = false } = {}) {
-    if (!configured) unavailable();
+  async function request(path, { signal: parentSignal, missing = false, method = 'GET', body, status = 200, inventory = false } = {}) {
+    if (!configured || (method !== 'GET' && !mutationsApproved)) unavailable();
     const deadline = linkedSignal(parentSignal, timeoutMs), signal = deadline.signal;
     let response;
     try {
-      response = await abortable(() => fetchImpl(`https://api.render.com/v1${prefix}${path}`, {
-        method: 'GET', redirect: 'error', signal,
-        headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' }
+      response = await abortable(() => fetchImpl(`https://api.render.com/v1${inventory ? path : prefix + path}`, {
+        method, redirect: 'error', signal,
+        headers: { Authorization: `Bearer ${method === 'GET' ? key : provisionKey}`, Accept: 'application/json',
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
       }), signal);
       if (missing && response.status === 404) { void response.body?.cancel().catch(() => {}); return null; }
-      if (response.status !== 200) { void response.body?.cancel().catch(() => {}); unavailable(); }
+      if (response.status !== status) { void response.body?.cancel().catch(() => {}); unavailable(); }
+      // 202 is only acceptance, not DNS or TLS verification. Render does not
+      // document a response JSON contract here; never infer readiness from it.
+      if (status === 202) { void response.body?.cancel().catch(() => {}); signal.throwIfAborted(); return null; }
       const reader = response.body?.getReader();
       if (!reader) unavailable();
       const chunks = []; let size = 0;
@@ -117,12 +142,7 @@ export function createCheckoutDomainRenderProvider({ env = {}, fetchImpl = globa
       || url.pathname !== '/' || url.search || url.hash) unavailable();
     return { id: value.id, ownerId: value.ownerId, target, type: value.type, suspended: value.suspended };
   }
-  async function domain(hostname, options = {}) {
-    const name = checkoutDomainHostname(hostname);
-    await service(options);
-    const value = await request(`/custom-domains/${encodeURIComponent(name)}`, { signal: options.signal, missing: true });
-    await service(options); // Do not accept a service/owner rebind during the read.
-    if (value === null) return null;
+  function project(value, name) {
     if (!value || value.name !== name || value.domainType !== 'subdomain' || value.redirectForName !== ''
       || typeof value.id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(value.id)
       || !['verified', 'unverified'].includes(value.verificationStatus)
@@ -131,7 +151,88 @@ export function createCheckoutDomainRenderProvider({ env = {}, fetchImpl = globa
     return { id: value.id, name, domainType: value.domainType, redirectForName: '', verificationStatus: value.verificationStatus,
       ...(value.server ? { server: { id: CHECKOUT_DOMAIN_RENDER_SERVICE } } : {}) };
   }
-  return Object.freeze({ configured, requirements, mutationsApproved: false, service, domain });
+  async function domain(hostname, options = {}) {
+    const name = checkoutDomainHostname(hostname);
+    await service(options);
+    const value = await request(`/custom-domains/${encodeURIComponent(name)}`, { signal: options.signal, missing: true });
+    await service(options); // Do not accept a service/owner rebind during the read.
+    return value === null ? null : project(value, name);
+  }
+  function provisionName(hostname) {
+    const name = checkoutDomainHostname(hostname);
+    // Never permit apex/www pairing, service aliases, wildcards or URL paths.
+    if (name.split('.').length < 3 || name.startsWith('www.') || name.endsWith('.onrender.com') || name.endsWith('.myshopify.com')) unavailable();
+    return name;
+  }
+  async function capacity(options = {}) {
+    if (!mutationsApproved) unavailable();
+    // Render documents 2/15/25 included workspace domains (Hobby/Pro/Scale),
+    // but the owner API does NOT expose the plan or an atomic no-overage flag.
+    // Use the minimum documented allowance (2), never an asserted larger plan.
+    // Count all native domains, including apex/www aliases and unverified ones.
+    // An operator must control all other workspace writers; DB serialization
+    // only coordinates this application's writers, not the Render Dashboard.
+    const services = await request(`/services?ownerId=${CHECKOUT_DOMAIN_RENDER_OWNER}&includePreviews=true&limit=100`,
+      { signal: options.signal, inventory: true });
+    // Bound inventory instead of ever treating an incomplete page as free.
+    if (!Array.isArray(services) || !services.length || services.length >= 100) unavailable();
+    const ids = new Set(); let used = 0;
+    for (const entry of services) {
+      const value = entry?.service;
+      if (typeof entry?.cursor !== 'string' || value?.ownerId !== CHECKOUT_DOMAIN_RENDER_OWNER
+        || typeof value.id !== 'string' || !/^srv-[a-z0-9]{20}$/.test(value.id) || ids.has(value.id)
+        || !['web_service','static_site','private_service','background_worker','cron_job'].includes(value.type)) unavailable();
+      ids.add(value.id);
+      if (!['web_service','static_site'].includes(value.type)) continue;
+      const domains = await request(`/services/${value.id}/custom-domains?limit=100`, { signal: options.signal, inventory: true });
+      if (!Array.isArray(domains) || domains.length >= 100) unavailable();
+      const domainIds = new Set();
+      for (const item of domains) {
+        const d = item?.customDomain;
+        if (typeof item?.cursor !== 'string' || typeof d?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(d.id)
+          || domainIds.has(d.id) || typeof d.name !== 'string' || !['apex','subdomain'].includes(d.domainType)
+          || (d.server !== undefined && d.server?.id !== value.id)) unavailable();
+        domainIds.add(d.id); used++;
+      }
+    }
+    if (!ids.has(CHECKOUT_DOMAIN_RENDER_SERVICE)) unavailable();
+    return Object.freeze({ includedLimit: 2, used, canAdd: used < 2, scope: 'workspace', conservative: true });
+  }
+  async function register(hostname, options = {}) {
+    if (!mutationsApproved) unavailable();
+    const name = provisionName(hostname);
+    await service(options);
+    if (!(await capacity(options)).canAdd) {
+      fail('checkout_domain_free_capacity_exhausted', 'The conservative included custom-domain allowance is exhausted. No domain was added and no paid overage is authorized.', 409);
+    }
+    await service(options);
+    if (options.beforeMutation) await options.beforeMutation();
+    options.signal?.throwIfAborted();
+    const values = await request('/custom-domains', { signal: options.signal, method: 'POST', body: { name }, status: 201 });
+    // The OFFICIAL create response is an array, not a domain object. A dedicated
+    // non-www subdomain must produce exactly one domain, never a paired alias.
+    if (!Array.isArray(values) || values.length !== 1) unavailable();
+    const created = project(values[0], name);
+    if (typeof values[0].publicSuffix !== 'string' || !values[0].publicSuffix
+      || typeof values[0].createdAt !== 'string' || !Number.isFinite(Date.parse(values[0].createdAt))) unavailable();
+    await service(options);
+    const observed = await domain(name, options);
+    if (observed?.id !== created.id) unavailable();
+    return observed;
+  }
+  async function verify(hostname, options = {}) {
+    if (!mutationsApproved) unavailable();
+    const name = provisionName(hostname);
+    const prior = await domain(name, options);
+    if (!prior || (options.domainId && options.domainId !== prior.id)) unavailable();
+    if (options.beforeMutation) await options.beforeMutation();
+    options.signal?.throwIfAborted();
+    await request(`/custom-domains/${encodeURIComponent(name)}/verify`, { signal: options.signal, method: 'POST', status: 202 });
+    await service(options);
+    return Object.freeze({ triggered: true, domainId: prior.id });
+  }
+  return Object.freeze({ configured, requirements, provisioningRequirements, mutationsApproved, service, domain,
+    ...(mutationsApproved ? { register, verify, capacity } : {}) });
 }
 
 /** DNS/TLS read-only probes. Exact direct CNAME, retained TXT, no AAAA, and public

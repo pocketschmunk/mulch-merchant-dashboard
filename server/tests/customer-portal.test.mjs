@@ -401,3 +401,51 @@ test('delivery commands reject invalid calendar rollover and version overflow be
   }
   assert.equal(f.db.actions.size, 0); assert.equal(f.calls.length, 0);
 }));
+
+
+test('delivery address quotation is authenticated, CSRF guarded, no-charge and masks native binding and PII', async () => withPortal(async f => {
+  const session=await f.login(),proposalId=randomUUID(),route=f.pub(`subscriptions/${SUB}/deliveries/${DELIVERY}/quote`);
+  const body={requestId:randomUUID(),expectedVersion:1,address:{country:'US',state:'CA',postal_code:'00000',city:'Test',line1:'PRIVATE_LINE'},deliveryAt:future()};
+  let quotes=0;f.adapter.quoteAddressChange=async scope=>{quotes++;assert.deepEqual(scope.address,body.address);return {...binding,proposalId,deliveryId:DELIVERY,expectedVersion:1,quoteHash:'a'.repeat(64),
+    prices:{currency:'usd',goodsMinor:'1000',shippingMinor:'100',priceMinor:'1100',taxMinor:'88',grossMinor:'1188',taxMode:'exclusive',addedBuyerFeeMinor:'0'},expiresAt:future(),deliveryAt:body.deliveryAt,
+    addressSummary:{country:'US',line1:'PRIVATE_LINE'},chargePerformed:false,nativeVerified:false,secret:'PRIVATE_NATIVE'};};
+  assert.equal(isCustomerPortalPublicPath(route),true);assert.equal(isCustomerPortalPublicPath(route+'/extra'),false);
+  assert.equal((await f.request(route,{method:'POST',body})).status,401);
+  assert.equal((await f.request(route,{method:'POST',body,session,csrf:false})).status,403);
+  assert.equal(quotes,0);const result=await f.request(route,{method:'POST',body,session});assert.equal(result.status,200);
+  assert.equal(result.data.prices.grossMinor,'1188');assert.equal(result.data.chargePerformed,false);assert.equal(f.db.actions.size,0);
+  assert.doesNotMatch(JSON.stringify(result.data),/PRIVATE_|accountId|customerId/);
+}));
+
+test('quoted address action confirms exact committed proposal without reconstructing a masked address; lost result is read-only reconciled', async()=>withPortal(async f=>{
+  const session=await f.login(),body={...actionBody(),expectedVersion:1,proposalId:randomUUID(),acceptedTotalMinor:'1188',acceptedQuoteHash:'b'.repeat(64)};
+  const route=f.pub(`subscriptions/${SUB}/deliveries/${DELIVERY}`);let accepts=0;
+  f.delivery.address=null;f.delivery.addressSummary={country:'US',masked:'Saved shipping address'};
+  f.adapter.acceptAddressChange=async scope=>{accepts++;assert.equal(scope.idempotencyKey,scope.actionId);assert.equal(scope.accepted,true);assert.equal(scope.address,undefined);
+    const result={...binding,actionId:scope.actionId,delivery:{...f.delivery,version:2,addressEditable:true},acceptedPrices:{grossMinor:body.acceptedTotalMinor},
+      acceptance:{proposalId:scope.proposalId,acceptedTotalMinor:scope.acceptedTotalMinor,acceptedQuoteHash:scope.acceptedQuoteHash},chargePerformed:false,nativeVerified:false};
+    f.observed.set(scope.actionId,result);throw Error('Lost response after durable delivery commit');};
+  const result=await f.request(route,{method:'PATCH',body,session});assert.equal(result.status,202);assert.equal(result.data.state,'unknown');
+  assert.equal((await f.request(route,{method:'PATCH',body,session})).data.state,'unknown');assert.equal(accepts,1);
+  const receipt=await f.request(f.pub(`actions/${result.data.id}`),{session});assert.equal(receipt.data.state,'succeeded');
+  assert.equal(receipt.data.result.delivery.address,null);assert.equal(receipt.data.result.delivery.addressSummary.country,'US');assert.equal(receipt.data.result.acceptedPrices.grossMinor,'1188');
+  assert.equal(accepts,1);assert.equal((await f.request(route,{method:'PATCH',body:{...body,acceptedTotalMinor:'1189'},session})).status,409);
+}));
+
+test('expired concrete address proposal is terminally rejected without blocking a corrected request; altered receipt remains unknown',async()=>withPortal(async f=>{
+  const session=await f.login(),route=f.pub(`subscriptions/${SUB}/deliveries/${DELIVERY}`),body={...actionBody(),expectedVersion:1,proposalId:randomUUID(),acceptedTotalMinor:'1188',acceptedQuoteHash:'c'.repeat(64)};
+  f.adapter.acceptAddressChange=async()=>fail('portal_delivery_quote_expired','Fresh quote required.',409);
+  const rejected=await f.request(route,{method:'PATCH',body,session});assert.equal(rejected.data.state,'rejected');
+  f.adapter.acceptAddressChange=async scope=>({...binding,actionId:scope.actionId,delivery:{...f.delivery,version:2,address:null},acceptedPrices:{grossMinor:'1189'},
+    acceptance:{proposalId:scope.proposalId,acceptedTotalMinor:'1189',acceptedQuoteHash:scope.acceptedQuoteHash},chargePerformed:false,nativeVerified:false});
+  const altered=await f.request(route,{method:'PATCH',body:{...body,requestId:randomUUID()},session});assert.equal(altered.data.state,'unknown');
+}));
+
+test('explicit future delivery seeding requires confirmed exact-customer input and never invents a billing-derived date',async()=>withPortal(async f=>{
+  const session=await f.login(),route=f.pub(`subscriptions/${SUB}/deliveries`),body={...actionBody(),deliveryAt:future()};let seeds=0;
+  f.adapter.scheduleFutureDelivery=async scope=>{seeds++;assert.equal(scope.deliveryAt,body.deliveryAt);assert.equal(scope.confirmed,true);
+    f.delivery.deliveryAt=scope.deliveryAt;return {...binding,seeded:true,subscriptionId:SUB,deliveryId:DELIVERY,nativeVerified:false};};
+  assert.equal((await f.request(route,{method:'POST',session,body:{...body,confirmed:false}})).status,400);
+  assert.equal((await f.request(route,{method:'POST',session,csrf:false,body})).status,403);assert.equal(seeds,0);
+  const result=await f.request(route,{method:'POST',session,body});assert.equal(result.status,200);assert.equal(result.data.delivery.deliveryAt,body.deliveryAt);assert.equal(result.data.chargePerformed,false);
+}));

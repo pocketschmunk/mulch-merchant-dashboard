@@ -114,7 +114,7 @@ function reviewProof(proof, context, cart) {
 /** No constructor I/O, no fabricated merchant session, no default payment adapter.
  * Public router must additionally enforce APP_ORIGIN JSON mutations and token headers.
  */
-export function createShopperCheckout({ pool, models, authority, review, provider, completion, orderWriteback, env = {} } = {}) {
+export function createShopperCheckout({ pool, models, authority, review, provider, completion, orderWriteback, retentionPricing, env = {} } = {}) {
   const settings = Object.freeze({ ...env });
   const repository = models?.fees?.repository;
   const origin = (() => { try { const url = new URL(settings.APP_ORIGIN); return url.protocol === 'https:' && url.origin === settings.APP_ORIGIN
@@ -132,6 +132,24 @@ export function createShopperCheckout({ pool, models, authority, review, provide
   const capability = id => Buffer.from(mac('buyer-capability', id), 'hex').toString('base64url');
   const checkoutUrl = id => `${origin}/checkout/shopper/${id}#token=${capability(id)}`;
   let vault;
+  function privateOfferIdentity(value) {
+    if (!Object.hasOwn(value, 'retentionAgreementId')) return offerPricingIdentity(value);
+    object(value, ['offerId','offerVersion','retentionAgreementId'], ['offerId','offerVersion','retentionAgreementId']);
+    uuid(value.retentionAgreementId);
+    if (typeof retentionPricing !== 'function') fail('customer_retention_unavailable', 'The accepted retention pricing resolver is unavailable.', 503);
+    return { ...offerPricingIdentity({ offerId: value.offerId, offerVersion: value.offerVersion }), retentionAgreementId: value.retentionAgreementId };
+  }
+  function deliveryMetadata(value) {
+    object(value, ['subscriptionId','cycleNumber','deliveryId','deliveryVersion','requestedDeliveryAt'],
+      ['subscriptionId','cycleNumber','deliveryId','deliveryVersion','requestedDeliveryAt']);
+    uuid(value.subscriptionId); uuid(value.deliveryId);
+    integer(value.cycleNumber, 'Delivery cycle', 1, 120); integer(value.deliveryVersion, 'Delivery version', 1, 2147483647);
+    if (typeof value.requestedDeliveryAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.requestedDeliveryAt)
+      || !Number.isFinite(Date.parse(value.requestedDeliveryAt)) || new Date(value.requestedDeliveryAt).toISOString() !== value.requestedDeliveryAt) {
+      fail('invalid_input', 'A frozen exact requested delivery date is required.', 400);
+    }
+    return { ...value };
+  }
   function pin() {
     if (!configured) blocked();
     // Reject transport mutation/reconnection: the saved route is Whop production only.
@@ -205,14 +223,18 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     }).sort((a, b) => a.id.localeCompare(b.id));
     if (new Set(variants.map(item => item.id)).size !== variants.length) conflict();
     const shipping = (await pool.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='shipping'", [approved.shipping_resource_id, context.row.id])).rows[0];
-    // Explicit review binds this exact resource/version; it need not claim a native deployment.
+      // Explicit review binds this exact resource/version; it need not claim a native deployment.
     if (!shipping || shipping.version !== approved.shipping_version || !['draft', 'configured', 'active'].includes(shipping.status)) conflict();
     const config = validateConfig('shipping', shipping.config, context.row.plan);
     const zone = config.zones.find(item => item.country === input.shippingAddress.country);
     if (!zone) fail('shopper_shipping_unsupported', 'No reviewed shipping zone supports this address.', 409);
     const goodsMinor = input.items.reduce((sum, item) => sum + minor(variants.find(v => v.id === item.variantId).priceMinor) * BigInt(item.quantity), 0n);
     const catalogSnapshot = { shop: { id: shop.id, domain: shop.myshopifyDomain, currency: 'USD', taxesIncluded: shop.taxesIncluded, taxShipping: shop.taxShipping }, variants, items: input.items };
-    const offerPricing = offerIdentity ? await resolveOwnedOfferPricing({ pool, context, input, catalog: catalogSnapshot, identity: offerIdentity }) : null;
+    const offerPricing = !offerIdentity ? null : offerIdentity.retentionAgreementId
+      ? await retentionPricing({ context, input, catalog: catalogSnapshot, identity: offerIdentity })
+      : await resolveOwnedOfferPricing({ pool, context, input, catalog: catalogSnapshot, identity: offerIdentity });
+    if (offerIdentity && (!offerPricing || offerPricing.offerId !== offerIdentity.offerId || offerPricing.offerVersion !== offerIdentity.offerVersion
+      || offerIdentity.retentionAgreementId && (offerPricing.kind !== 'cancel-flow' || offerPricing.retentionAgreementId !== offerIdentity.retentionAgreementId))) conflict();
     const adjusted = discountedGoodsMinor(goodsMinor.toString(), offerPricing?.basisPoints ?? 0);
     const netGoodsMinor = minor(adjusted.goodsMinor);
     if (netGoodsMinor === 0n) fail('shopper_offer_zero_price_unsupported', 'A discounted merchandise purchase must retain a positive goods price. Free trials use the separate consented subscription schedule.', 409);
@@ -241,7 +263,9 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     if (!sameHash(mac('review', approved), checkoutRow.review_hash)) conflict();
     if (readCatalog) {
       const selectedOffer = snapshot.config.offerPricing;
-      const latest = await catalog(active, approved, snapshot.input, selectedOffer ? { offerId: selectedOffer.offerId, offerVersion: selectedOffer.offerVersion } : null);
+      const latest = await catalog(active, approved, snapshot.input, selectedOffer ? { offerId: selectedOffer.offerId, offerVersion: selectedOffer.offerVersion,
+        ...(selectedOffer.retentionAgreementId ? { retentionAgreementId: selectedOffer.retentionAgreementId } : {}) } : null);
+      if (snapshot.config.delivery) latest.config.delivery = deliveryMetadata(snapshot.config.delivery);
       if (!sameHash(mac('catalog', latest.catalog), checkoutRow.cart_hash) || !sameHash(mac('config', latest.config), checkoutRow.config_hash)
         || latest.priceMinor !== snapshot.cart.priceMinor) conflict();
       await product(active, approved);
@@ -260,10 +284,11 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const adapter = new WhopPaymentAdapter({ provider, env: { PUBLIC_APP_ORIGIN: origin } });
     return adapter.normalizeQuote(native);
   }
-  async function createCheckout(storeId, input, selectedOffer = null) {
+  async function createCheckout(storeId, input, selectedOffer = null, requestedDelivery = null) {
     uuid(storeId); const clean = checkoutInput(input); await ready();
-    const offerIdentity = selectedOffer ? offerPricingIdentity(selectedOffer) : null;
-    const requestHash = mac('create-request', { storeId, input: clean, ...(offerIdentity ? { offer: offerIdentity } : {}) });
+    const offerIdentity = selectedOffer ? privateOfferIdentity(selectedOffer) : null;
+    const delivery = requestedDelivery ? deliveryMetadata(requestedDelivery) : null;
+    const requestHash = mac('create-request', { storeId, input: clean, ...(offerIdentity ? { offer: offerIdentity } : {}), ...(delivery ? { delivery } : {}) });
     // Serialize same-store/request before quote. A retry never refreshes or requotes its cart.
     return transaction(async client => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`mulch-shopper:${storeId}:${clean.requestId}`]);
@@ -278,6 +303,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
         validContext(context);
         const approved = reviewSnapshot(await review.current(context.row), context);
         const priced = await catalog(context, approved, clean, offerIdentity); await product(context, approved);
+        if (delivery) priced.config.delivery = delivery;
         const id = randomUUID(), now = Date.now(), expiresAt = new Date(now + 15 * 60000).toISOString();
         const cart = { id, storeId, ownerId: context.row.owner_id, shopDomain: context.binding.shopDomain, shopId: context.binding.shopId,
           accountId: context.binding.accountId, parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: priced.priceMinor,
@@ -317,6 +343,54 @@ export function createShopperCheckout({ pool, models, authority, review, provide
   }
   const create = (storeId, input) => createCheckout(storeId, input);
   const createWithOffer = (storeId, input, offer) => createCheckout(storeId, input, offer);
+  const createForSubscription = (storeId, input, options = {}) => {
+    object(options, ['offer','delivery'], []);
+    return createCheckout(storeId, input, options.offer ?? null, options.delivery ?? null);
+  };
+  /** Private lifecycle pricing: a genuine native tax quote, not a checkout,
+   * fee attempt, payment, order, enrollment or native Shopify order proof. */
+  async function quoteForSubscription(storeId, input, selectedOffer = null) {
+    uuid(storeId); const clean = checkoutInput(input); await ready();
+    const selector = selectedOffer ? privateOfferIdentity(selectedOffer) : null;
+    return authority.withStore(storeId, async context => {
+      validContext(context);
+      const approved = reviewSnapshot(await review.current(context.row), context);
+      const priced = await catalog(context, approved, clean, selector);
+      await product(context, approved);
+      const id = randomUUID(), expiresAt = new Date(Date.now() + 15 * 60000).toISOString();
+      const cart = { id, storeId, ownerId: context.row.owner_id, shopDomain: context.binding.shopDomain,
+        shopId: context.binding.shopId, accountId: context.binding.accountId,
+        parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: priced.priceMinor,
+        overrideTaxType: approved.tax_mode, productId: approved.product_id, productVerified: true,
+        taxVerified: true, locationVerified: true, billingAddress: clean.billing.address,
+        shippingAddress: clean.shippingAddress, expiresAt, reviewId: approved.id };
+      await consent(context.row); await context.assertCurrent(); pin();
+      if (Math.min(context.native.deadline, timestamp(context.binding.expiresAt), timestamp(approved.expires_at), timestamp(expiresAt)) <= Date.now()) expired();
+      const native = await provider.quote({ account_id: cart.accountId,
+        variant: { product_id: cart.productId, currency: 'usd', billing_type: 'one_time',
+          initial_price: major(cart.priceMinor), override_tax_type: cart.overrideTaxType, title: 'Mulch subscription review' },
+        address: cart.billingAddress, shipping_address: cart.shippingAddress, presentment_currency: 'usd'
+      }, `mulch-subscription-review-${id}`);
+      const quoted = quoteNative(native);
+      new FeeEngine({ repository, adapter: null, vault: null }).validateQuote(quoted, cart.accountId);
+      if (minor(quoted.grossMinor) !== minor(cart.priceMinor) + (cart.overrideTaxType === 'exclusive' ? minor(quoted.taxMinor) : 0n)) conflict();
+      Object.assign(cart, { grossMinor: quoted.grossMinor, taxMinor: quoted.taxMinor });
+      const snapshot = { input: clean, binding: permanent(context.binding), review: approved,
+        catalog: priced.catalog, config: priced.config, cart };
+      const row = { id, store_id: storeId, owner_id: cart.ownerId, account_id: cart.accountId,
+        review_id: approved.id, binding_hash: mac('binding', snapshot.binding), review_hash: mac('review', approved),
+        cart_hash: mac('catalog', priced.catalog), config_hash: mac('config', priced.config), expires_at: expiresAt };
+      await current(context, snapshot, row);
+      const totals = { priceMinor: cart.priceMinor, grossMinor: cart.grossMinor, taxMinor: cart.taxMinor,
+        goodsMinor: priced.goodsMinor, shippingMinor: priced.shippingMinor, discountMinor: priced.discountMinor,
+        taxMode: cart.overrideTaxType, currency: 'usd' };
+      return Object.freeze({ ...totals, storeId, ownerId: cart.ownerId, accountId: cart.accountId,
+        shopId: cart.shopId, expiresAt, nativeQuoteVerified: true, shopifyOrderVerified: false,
+        chargePerformed: false, quoteHash: mac('subscription-review', { storeId,
+          items: clean.items, billingAddress: clean.billing.address, shippingAddress: clean.shippingAddress,
+          pricing: priced.config.offerPricing ?? null, ...totals }) });
+    });
+  }
   async function attempt(row) {
     const found = await pool.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1 AND command_key=$2', [row.store_id, `mulch-checkout-${row.id}`]);
     if (found.rows.length > 1) conflict();
@@ -569,6 +643,6 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     [mac('rate-limit', bucket), window, new Date((window + 2) * seconds * 1000).toISOString()])).rows[0];
     if (!found || found.hits > limit) fail('rate_limited', 'Too many checkout requests. Try again later.', 429);
   }
-  return Object.freeze({ configured, storeInfo, create, createWithOffer, authorize, get, pay, payWithSavedMethod, chargeForMerchant, checkoutAdapter, rateLimit, reconcileCompletion, schemaReady: () => schemaReady(pool) });
+  return Object.freeze({ configured, storeInfo, create, createWithOffer, createForSubscription, quoteForSubscription, authorize, get, pay, payWithSavedMethod, chargeForMerchant, checkoutAdapter, rateLimit, reconcileCompletion, schemaReady: () => schemaReady(pool) });
 }
 export default createShopperCheckout;

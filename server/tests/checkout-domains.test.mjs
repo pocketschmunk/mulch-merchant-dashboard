@@ -130,7 +130,7 @@ async function loopback(f, work) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const request = async (path, { method = 'GET', body, host = HOST, origin = `https://${HOST}`, headers = {} } = {}) => {
+  const request = async (path, { method = 'GET', body, host = HOST, origin = `https://${host}`, headers = {} } = {}) => {
     return new Promise((resolve, reject) => {
       const transport = httpRequest(`${base}${path}`, { method, headers: { Host: host, Origin: origin,
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers } }, response => {
@@ -201,13 +201,13 @@ test('paid access is checked for each host lookup; only the existing exact admin
   await admin.liveFixture(); assert.equal((await admin.domains.resolveHost(HOST)).storeId, admin.row.id);
   admin.state.user.email = 'unrelated@domain-merchant.com'; await assert.rejects(admin.domains.resolveHost(HOST), { code: 'subscription_required' });
 });
-test('no custom-domain registration without separate mutation and cost approval; unknown native write is never retried', async () => {
+test('Verify is read-only even with mutation approvals; original unknown native write is never retried', async () => {
   const noApproval = fixture(); await noApproval.claim(); noApproval.state.renderDomain = null;
   assert.equal((await noApproval.verify()).domain.issue, 'domain_registration_required'); assert.equal(noApproval.calls.register, 0);
   const approved = fixture({ approval: true }); await approved.claim(); approved.state.renderDomain = null;
-  approved.state.registerHook = async () => { assert.ok(approved.state.saved.registration_started_at); throw new Error('PRIVATE_PROVIDER_SECRET'); };
-  const first = await approved.verify(); assert.equal(first.available, false); assert.equal(approved.calls.register, 1);
-  const second = await approved.verify(); assert.equal(second.domain.issue, 'registration_unknown'); assert.equal(approved.calls.register, 1);
+  const first = await approved.verify(); assert.equal(first.domain.issue, 'domain_registration_required'); assert.equal(approved.calls.register, 0);
+  approved.state.saved.registration_started_at = new Date();
+  const second = await approved.verify(); assert.equal(second.domain.issue, 'registration_unknown'); assert.equal(approved.calls.register, 0);
 });
 test('verification is a single durable cooldown-bounded pass, no polling and no indefinite injected-provider wait', async () => {
   const f = fixture(); await f.claim(); await f.verify();

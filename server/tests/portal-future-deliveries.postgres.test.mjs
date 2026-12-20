@@ -13,6 +13,7 @@ import { Vault } from '../../fee-service/src/vault.js';
 import { API_VERSION_DATE } from '../../fee-service/src/whop.js';
 import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
 import { createCustomerSubscriptionPortalAdapter } from '../src/customer-subscription-portal-adapter.js';
+import { createCustomerFutureDeliveries } from '../src/customer-future-deliveries.js';
 import { CustomerPortalRepository } from '../src/customer-portal.js';
 
 // This test creates its OWN disposable PG16 cluster and ignores every ambient DB
@@ -44,7 +45,8 @@ test('portal future-delivery migration and adapter work in their own isolated lo
       CREATE TABLE mulch_merchant_whop_accounts(store_id uuid,owner_id uuid,account_id text,parent_account_id text,
         external_id text,shop_domain text,shop_id text,state text);`);
     for (const file of ['009_customer_subscriptions', '010_customer_portal', '018_customer_subscription_portal_changes',
-      '020_customer_portal_updates', '020_customer_portal_updates', '021_subscription_offer_extensions', '021_subscription_offer_extensions'])
+      '020_customer_portal_updates', '020_customer_portal_updates', '021_subscription_offer_extensions', '021_subscription_offer_extensions',
+      '025_customer_delivery_execution'])
       await pool.query(await readFile(new URL('../migrations/' + file + '.sql', import.meta.url), 'utf8'));
     assert.equal((await pool.query('SELECT count(*)::integer AS n FROM mulch_schema_migrations WHERE version=20')).rows[0].n, 1);
 
@@ -74,7 +76,9 @@ test('portal future-delivery migration and adapter work in their own isolated lo
       assert.equal(rows.length, 1); return { ...rows[0], plan: 'premium' };
     } };
     const row = await models.storeRow(ownerId, storeId), scope = { row, storeId, customerId, accountId, subscriptionId };
-    const adapter = createCustomerSubscriptionPortalAdapter({ pool, models, deliveryVault: vault, futureDeliveryEngine: { configured: true } });
+    const futureDeliveryEngine = createCustomerFutureDeliveries({ pool, models, deliveryVault: vault, executionHooksInstalled: true,
+      shopperCheckout: { configured: true, quoteForSubscription() { assert.fail('Date-only adapter tests cannot request a quote'); } } });
+    const adapter = createCustomerSubscriptionPortalAdapter({ pool, models, deliveryVault: vault, futureDeliveryEngine });
     const originalSubscription = (await pool.query('SELECT * FROM mulch_customer_subscriptions WHERE id=$1', [subscriptionId])).rows[0];
     const actionInput = async expectedVersion => {
       const id = randomUUID();
@@ -85,7 +89,8 @@ test('portal future-delivery migration and adapter work in their own isolated lo
 
     await t.test('real mutation and action result have encrypted immutable exact receipts', async () => {
       const input = await actionInput(1), result = await adapter.updateFutureDelivery(input);
-      assert.equal(result.delivery.version, 2); assert.deepEqual(result.delivery.address, address);
+      assert.equal(result.delivery.version, 2); assert.equal(result.delivery.addressSummary.country, address.country);
+      assert.equal(result.delivery.address, undefined); assert.doesNotMatch(JSON.stringify(result), /PG_PRIVATE/);
       const receipt = (await pool.query('SELECT * FROM mulch_customer_portal_delivery_receipts WHERE action_id=$1', [input.actionId])).rows[0];
       assert.doesNotMatch(JSON.stringify(receipt), /PG_PRIVATE/);
       const repository = new CustomerPortalRepository(pool, vault); await repository.finish(input.actionId, 'succeeded', { delivery: result.delivery });

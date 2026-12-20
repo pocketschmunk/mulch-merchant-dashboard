@@ -448,3 +448,32 @@ test('public pay rejects saved IDs and private saved-card proof cannot change ac
   await assert.rejects(f.checkout.payWithSavedMethod(created.id, created.token, auth));
   assert.equal(f.provider.native.chargeCount, 0);
 });
+
+
+test('private lifecycle quote validates real tax and shipping without checkout, fee, card or order work', async () => {
+  const f = fixture(), quoted = await f.checkout.quoteForSubscription(f.row.id, f.input);
+  assert.equal(quoted.priceMinor, '10500'); assert.equal(quoted.grossMinor, '11340'); assert.equal(quoted.taxMinor, '840');
+  assert.equal(quoted.shippingMinor, '500'); assert.equal(quoted.nativeQuoteVerified, true);
+  assert.equal(quoted.shopifyOrderVerified, false); assert.equal(quoted.chargePerformed, false);
+  assert.match(quoted.quoteHash, /^[a-f0-9]{64}$/);
+  assert.equal(f.state.checkouts.size, 0); assert.equal(f.ledger.attempts.size, 0);
+  assert.equal(f.provider.native.chargeCount, 0); assert.equal(f.provider.tokenReads, 0);
+  assert.equal(f.state.sql.some(q => q.sql.startsWith('INSERT INTO mulch_shopper_checkouts')), false);
+  assert.doesNotMatch(JSON.stringify(quoted), /Buyer Private|99 Private|buyer_private/i);
+  const changed = structuredClone(f.input); changed.shippingAddress.line1 = 'Different isolated address';
+  const other = await f.checkout.quoteForSubscription(f.row.id, changed);
+  assert.notEqual(other.quoteHash, quoted.quoteHash, 'Consent pricing binds the exact address, not only an amount');
+});
+
+test('private lifecycle quote applies owned merchandise discounts and rejects revoked quote authority', async () => {
+  const f = discountedOfferFixture(), quoted = await f.checkout.quoteForSubscription(f.row.id, f.input, f.selector);
+  assert.equal(quoted.goodsMinor, '9000'); assert.equal(quoted.discountMinor, '1000');
+  assert.equal(quoted.shippingMinor, '500'); assert.equal(quoted.grossMinor, '10260');
+  assert.equal(f.state.checkouts.size, 0); assert.equal(f.provider.native.chargeCount, 0);
+  const stale = discountedOfferFixture(); stale.provider.afterQuote = () => { stale.offer.status = 'draft'; };
+  await assert.rejects(() => stale.checkout.quoteForSubscription(stale.row.id, stale.input, stale.selector));
+  assert.equal(stale.state.checkouts.size, 0); assert.equal(stale.ledger.attempts.size, 0);
+  const blocked = fixture({ WHOP_ENVIRONMENT: 'disabled' });
+  await assert.rejects(() => blocked.checkout.quoteForSubscription(blocked.row.id, blocked.input), e => e.code === 'shopper_checkout_unavailable');
+  assert.equal(blocked.provider.native.quoteCalls.length, 0);
+});

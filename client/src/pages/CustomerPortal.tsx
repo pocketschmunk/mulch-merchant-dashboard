@@ -1,8 +1,11 @@
 import * as React from 'react';
 import { createCustomerPortalClient, customerPortalPolicy, CustomerPortalError, readCustomerPortalAccessFragment } from '../lib/customer-portal';
-import type { PendingPortalAction, PortalAction, PortalAddress, PortalDelivery, PortalPaymentMethodStatus, PortalSession, PortalSubscription, PortalTransport } from '../lib/customer-portal';
+import type { PendingPortalAction, PortalAction, PortalAddress, PortalDelivery, PortalDeliveryAddress, PortalDeliveryProposal, PortalPaymentMethodSetup, PortalPaymentMethodStatus, PortalSession, PortalSubscription, PortalTransport } from '../lib/customer-portal';
 import { Field, Notice, Panel } from '../components/UI';
 import type { Requester } from '../lib/api';
+import { mountSubscriptionSetup } from '../lib/customer-subscription-enrollment';
+import { continueShopperPayment } from '../lib/shopper-checkout';
+import type { ShopperCard } from '../lib/shopper-checkout';
 
 const blankAddress: PortalAddress = { name: '', line1: '', line2: '', city: '', region: '', postalCode: '', country: '' };
 const errorText = (error: unknown) => error instanceof CustomerPortalError ? error.message : 'The operation could not be confirmed. Keep the same action request; do not submit a duplicate.';
@@ -43,7 +46,9 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
       setAccess(typeof window === 'undefined' ? '' : readCustomerPortalAccessFragment(window.location));
       setAccepted(false);
     }
-    if (typeof window !== 'undefined' && window.location.hash) window.history.replaceState(null, '', window.location.pathname);
+    // SDK redirects may carry native setup metadata. It is never authorization
+    // or completion proof; durable same-buyer status is read instead.
+    if (typeof window !== 'undefined' && (window.location.hash || window.location.search)) window.history.replaceState(null, '', window.location.pathname);
     setLoaded(null); setSelected(''); setDeliveries([]); setPaymentMethod(null); setPending(null); setAction(null); setConfirmed(false); setError(''); setMessage(''); setBusy(false);
     setCustomerSignIn(null);
     const scope = bound();
@@ -83,8 +88,12 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
       const data = await client.subscriptions(display.session);
       if (current(scope)) { setLoaded({ ...display, ...data }); setConfirmed(false); }
       if (selected) {
-        const data = await client.deliveries(display.session, selected);
-        if (current(scope)) setDeliveries(data.deliveries);
+        const method = await client.paymentMethodStatus(display.session, selected);
+        if (current(scope)) setPaymentMethod(method);
+        if (data.subscriptions.find(value => value.id === selected)?.capabilities.delivery) {
+          const deliveries = await client.deliveries(display.session, selected);
+          if (current(scope)) setDeliveries(deliveries.deliveries);
+        }
       }
     } catch (err) { if (current(scope)) setError(errorText(err)); }
     finally { if (current(scope)) setBusy(false); }
@@ -110,6 +119,17 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
       if (current(scope)) window.location.assign(url);
     } catch (err) { if (current(scope)) setError(errorText(err)); }
     finally { if (current(scope)) setBusy(false); }
+  }
+  async function methodOperation(input: { requestId: string; confirmationToken: string; expectedVersion: number; accepted: boolean } | string): Promise<PortalPaymentMethodSetup> {
+    if (!display || !subscription || busy || pending || !signInCsrf) throw new CustomerPortalError('portal_unauthorized', 401);
+    const scope = bound(); setBusy(true); setError('');
+    try {
+      const result = typeof input === 'string'
+        ? await client.completePaymentMethodSetup(display.session, subscription.id, signInCsrf, input)
+        : await client.createPaymentMethodSetup(display.session, subscription.id, signInCsrf, input);
+      if (!current(scope)) throw new CustomerPortalError('portal_unauthorized', 401);
+      return result;
+    } finally { if (current(scope)) setBusy(false); }
   }
   async function submit(next: PendingPortalAction) {
     if (!display || busy) return;
@@ -184,53 +204,166 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
         <p>Current paid period ends {subscription.currentPeriodEnd || 'not verified'}. Cancellation stops future renewals at the end of this period; it does not refund paid orders.</p>
         <p>Pause stops future payment collection until resumed; it does not change billed shipments or create a refund.</p>
         <CustomerPortalPaymentMethodControls key={subscription.id} status={paymentMethod} disabled={busy || !!pending || !signInCsrf}
-          onConsent={() => { void consentToMethod(); }} />
+          onConsent={() => { void consentToMethod(); }} onCreate={methodOperation} onComplete={methodOperation} />
         {subscription.pauseReason && <Notice>{subscription.pauseReason}</Notice>}
         <label className="check-field"><input type="checkbox" disabled={busy || !!pending} checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />I confirm the selected subscription action and understand it affects future billing.</label>
         <div className="row wrap">{(['cancel', 'pause', 'resume'] as const).map(type => <button key={type} type="button" className="button" disabled={busy || !!pending || !confirmed || !(type === 'cancel' ? subscription.capabilities.cancelAtPeriodEnd && !subscription.cancelAtPeriodEnd : type === 'pause' ? subscription.capabilities.pause && !subscription.paused : subscription.capabilities.resume && subscription.paused)}
           onClick={() => { setAction(null); void submit({ subscriptionId: subscription.id, type, requestId: crypto.randomUUID(), confirmed: true }); }}>{type === 'cancel' ? 'Cancel at period end' : type === 'pause' ? 'Pause billing' : 'Resume billing'}</button>)}</div>
         {subscription.capabilities.delivery && <section><h3>Delivery management</h3><p>Billed, past, paid and Shopify-order-bound deliveries are immutable. Eligible future fulfillment dates can be changed without moving billing cadence or changing accepted totals.</p>
           {deliveries.length === 0 && <p>No deliveries were returned.</p>}
+          {!deliveries.some(value=>value.editable)&&<CustomerPortalDeliverySchedule key={subscription.id} disabled={busy||!!pending} onSchedule={async input=>{
+            const scope=bound();const result=await client.scheduleDelivery(display.session,subscription.id,input);
+            if(!current(scope))throw new CustomerPortalError('portal_unauthorized',401);
+            if(result.chargePerformed!==false||result.nativeVerified!==false||result.delivery.subscriptionId!==subscription.id)throw new CustomerPortalError('portal_unavailable',503);
+            setDeliveries(values=>[...values.filter(value=>value.id!==result.delivery.id),result.delivery]);return result.delivery;
+          }}/ >}
           {deliveries.map(value => <CustomerPortalDelivery key={`${value.id}:${value.version}`} delivery={value} disabled={busy || !!pending}
+            onQuote={async input => { const scope=bound(); const proposal=await client.quoteDelivery(display.session,subscription.id,value.id,input);
+              if (!current(scope)) throw new CustomerPortalError('portal_unauthorized',401); return proposal; }}
             onSubmit={update => { setAction(null); void submit({ subscriptionId: subscription.id, deliveryId: value.id, type: 'delivery', requestId: crypto.randomUUID(), expectedVersion: value.version, ...update, confirmed: true }); }} />)}</section>}
       </Panel>}
     </>}
   </main>;
 }
 
-export function CustomerPortalDelivery({ delivery, disabled, onSubmit }: { delivery: PortalDelivery; disabled: boolean;
-  onSubmit: (value: { address?: PortalAddress; deliveryAt: string }) => void }) {
+export function CustomerPortalDeliverySchedule({disabled,onSchedule}:{disabled:boolean;
+  onSchedule:(input:{requestId:string;confirmed:true;deliveryAt:string})=>Promise<PortalDelivery>}){
+  const [date,setDate]=React.useState(''),[confirmed,setConfirmed]=React.useState(false),[working,setWorking]=React.useState(false),[error,setError]=React.useState('');
+  const command=React.useRef<{requestId:string;confirmed:true;deliveryAt:string}|null>(null);
+  const mounted=React.useRef(true);React.useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  async function save(){if(disabled||working)return;
+    if(!command.current){const parsed=new Date(`${date}:00Z`);if(!confirmed||!Number.isFinite(parsed.getTime())||parsed.getTime()<=Date.now())return;
+      command.current={requestId:crypto.randomUUID(),confirmed:true,deliveryAt:parsed.toISOString()};}
+    setWorking(true);setError('');try{await onSchedule(command.current);}catch(err){if(mounted.current)setError(errorText(err));}
+    finally{if(mounted.current)setWorking(false);}}
+  return <section className="form-stack"><h4>Schedule the next eligible dispatch</h4>
+    <p>Choose an explicit future dispatch date. The current saved shipping address and accepted totals are retained. Billing cadence does not imply a delivery date or promised arrival.</p>
+    {error&&<Notice error>{error}</Notice>}<Field label="Requested dispatch date and time (UTC)"><input type="datetime-local" value={date} disabled={disabled||working||!!command.current} onChange={event=>{setDate(event.target.value);setConfirmed(false);}}/></Field>
+    <label className="check-field"><input type="checkbox" disabled={disabled||working||!!command.current} checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/>I explicitly request this date for the next unsubmitted renewal only. No charge occurs now.</label>
+    {command.current&&<p>A scheduling response was not confirmed. Check the same date; do not start a different request.</p>}
+    <button type="button" className="button" disabled={disabled||working||(!command.current&&(!confirmed||!date))} onClick={()=>{void save();}}>{command.current?'Check same requested date':'Schedule future dispatch'}</button>
+  </section>;
+}
+
+export function CustomerPortalDelivery({ delivery, disabled, onSubmit, onQuote }: { delivery: PortalDelivery; disabled: boolean;
+  onSubmit: (value: { address?: PortalAddress; deliveryAt?: string; proposalId?: string; acceptedTotalMinor?: string; acceptedQuoteHash?: string }) => void;
+  onQuote?: (input: { requestId:string;expectedVersion:number;address:PortalDeliveryAddress;deliveryAt:string }) => Promise<PortalDeliveryProposal> }) {
   const [address, setAddress] = React.useState<PortalAddress>(delivery.address || blankAddress);
   const [date, setDate] = React.useState(delivery.deliveryAt.slice(0, 16));
   const [confirm, setConfirm] = React.useState(false);
+  const [changeAddress,setChangeAddress]=React.useState(!onQuote);
+  const [proposal,setProposal]=React.useState<PortalDeliveryProposal|null>(null);
+  const [working,setWorking]=React.useState(false),[error,setError]=React.useState('');
+  const revision=React.useRef(0);
+  React.useEffect(()=>()=>{revision.current++;},[]);
+  const changed=()=>{revision.current++;setProposal(null);setConfirm(false);setError('');};
+  const quoted=!!onQuote&&changeAddress;
+  const money=(minor:string)=>{const digits=minor.padStart(3,'0');return `$${digits.slice(0,-2)}.${digits.slice(-2)}`;};
+  async function quote(){
+    if (!onQuote || disabled || working || !delivery.editable) return;
+    const parsed=new Date(`${date}:00Z`);if(!Number.isFinite(parsed.getTime())||parsed.getTime()<=Date.now())return;
+    const version=revision.current;setWorking(true);setError('');setProposal(null);setConfirm(false);
+    try { const result=await onQuote({requestId:crypto.randomUUID(),expectedVersion:delivery.version,deliveryAt:parsed.toISOString(),
+      address:{country:address.country,state:address.region||'',postal_code:address.postalCode,city:address.city,line1:address.line1,...(address.line2?{line2:address.line2}:{})}});
+      if(version===revision.current)setProposal(result);
+    }catch(err){if(version===revision.current)setError(errorText(err));}finally{setWorking(false);}
+  }
   return <form className="form-stack" onSubmit={event => {
     event.preventDefault(); const parsed = new Date(`${date}:00Z`);
-    if (confirm && delivery.editable && !disabled && Number.isFinite(parsed.getTime()) && parsed.getTime() > Date.now())
-      onSubmit({ ...(delivery.addressEditable === false ? {} : { address }), deliveryAt: parsed.toISOString() });
+    if (!confirm || !delivery.editable || disabled || working) return;
+    if(quoted){if(proposal&&Date.parse(proposal.expiresAt)>Date.now())onSubmit({proposalId:proposal.proposalId,
+      acceptedTotalMinor:proposal.prices.grossMinor,acceptedQuoteHash:proposal.quoteHash});else setError('This address quote expired. Request a fresh quote.');}
+    else if (Number.isFinite(parsed.getTime()) && parsed.getTime() > Date.now())
+      onSubmit({ ...(!onQuote&&delivery.addressEditable!==false?{address}:{}), deliveryAt: parsed.toISOString() });
   }}>
     <h4>{delivery.deliveryAt} · {delivery.state}{delivery.editable ? '' : ' · immutable'}</h4>
+    {delivery.addressSummary&&<p>Saved shipping country: {delivery.addressSummary.country}. The full address is not disclosed.</p>}
+    <p>This is a requested dispatch date, not a promised arrival date. Existing billed orders and renewal cadence remain unchanged.</p>
+    {error&&<Notice error>{error}</Notice>}
     {delivery.addressEditable === false && <Notice>{delivery.addressReason || 'Address changes require fresh tax/shipping pricing and consent to changed totals. Only the future delivery date can change here.'}</Notice>}
-    <fieldset disabled={disabled || !delivery.editable} style={{ border: 0, padding: 0 }}><div className="form-grid">
-      <Field label="Delivery date and time (UTC)"><input required type="datetime-local" value={date} onChange={event => setDate(event.target.value)} /></Field>
-      {(['name', 'line1', 'line2', 'city', 'region', 'postalCode', 'country'] as const).map(key => <Field key={key} label={key === 'line1' ? 'Address line 1' : key === 'line2' ? 'Address line 2' : key === 'postalCode' ? 'Postal code' : key === 'country' ? 'Country (two-letter code)' : key}>
-        <input disabled={delivery.addressEditable === false} readOnly={delivery.addressEditable === false} required={!['line2', 'region'].includes(key)} maxLength={key === 'country' ? 2 : key === 'postalCode' ? 32 : ['line1', 'line2'].includes(key) ? 200 : 100} value={address[key] || ''} onChange={event => setAddress({ ...address, [key]: key === 'country' ? event.target.value.toUpperCase() : event.target.value })} /></Field>)}
-    </div><label className="check-field"><input type="checkbox" checked={confirm} onChange={event => setConfirm(event.target.checked)} />I confirm this future delivery change. Billing cadence, accepted totals and existing billed orders will not change.</label></fieldset>
-    <button className="button" type="submit" disabled={disabled || !delivery.editable || !confirm}>Update future delivery</button>
+    <fieldset disabled={disabled || working || !delivery.editable} style={{ border: 0, padding: 0 }}>
+      {onQuote&&<label className="check-field"><input type="checkbox" disabled={delivery.addressEditable===false} checked={changeAddress}
+        onChange={event=>{changed();setChangeAddress(event.target.checked);}}/>Change shipping address and review fresh shipping/tax totals</label>}
+      <div className="form-grid"><Field label="Delivery date and time (UTC)"><input required type="datetime-local" value={date} onChange={event => {changed();setDate(event.target.value);}} /></Field>
+      {(!onQuote||changeAddress)&&(['name', 'line1', 'line2', 'city', 'region', 'postalCode', 'country'] as const).filter(key=>!onQuote||key!=='name').map(key => <Field key={key} label={key === 'line1' ? 'Address line 1' : key === 'line2' ? 'Address line 2' : key === 'postalCode' ? 'Postal code' : key === 'country' ? 'Country (two-letter code)' : key}>
+        <input disabled={delivery.addressEditable === false} readOnly={delivery.addressEditable === false} required={!['line2', 'region'].includes(key)} maxLength={key === 'country' ? 2 : key === 'postalCode' ? 32 : ['line1', 'line2'].includes(key) ? 200 : 100} value={address[key] || ''} onChange={event => {changed();setAddress({ ...address, [key]: key === 'country' ? event.target.value.toUpperCase() : event.target.value });}} /></Field>)}
+      </div>{quoted&&<button className="button" type="button" disabled={working} onClick={()=>{void quote();}}>Get address quote</button>}
+      {proposal&&<Notice>Requested dispatch {proposal.deliveryAt}. Country {proposal.addressSummary.country}. Goods {money(proposal.prices.goodsMinor)}, shipping {money(proposal.prices.shippingMinor)}, tax {money(proposal.prices.taxMinor)} ({proposal.prices.taxMode}), total {money(proposal.prices.grossMinor)} USD. Quote expires {proposal.expiresAt}. No payment is charged now.</Notice>}
+      <label className="check-field"><input type="checkbox" disabled={quoted&&!proposal} checked={confirm} onChange={event => setConfirm(event.target.checked)} />
+        {quoted?'I accept this exact quoted total, shipping address and requested dispatch date for the next eligible renewal only.':'I confirm this future delivery change. Billing cadence, accepted totals and existing billed orders will not change.'}</label>
+    </fieldset><button className="button" type="submit" disabled={disabled || working || !delivery.editable || !confirm || (quoted&&!proposal)}>Update future delivery</button>
   </form>;
 }
 
-export function CustomerPortalPaymentMethodControls({ status, disabled, onConsent }: {
+export function CustomerPortalPaymentMethodControls({ status, disabled, onConsent, onCreate, onComplete }: {
   status: PortalPaymentMethodStatus | null; disabled: boolean; onConsent: () => void;
+  onCreate?: (input: { requestId: string; confirmationToken: string; expectedVersion: number; accepted: boolean }) => Promise<PortalPaymentMethodSetup>;
+  onComplete?: (setupId: string) => Promise<PortalPaymentMethodSetup>;
 }) {
   const [consent, setConsent] = React.useState(false);
   const authorized = status?.state === 'buyer_oauth_authorized_setup_unavailable';
+  const canSetup = status?.setupCreationAvailable === true && !!onCreate && !!onComplete;
+  const email = React.useRef<HTMLDivElement>(null), payment = React.useRef<HTMLDivElement>(null), branding = React.useRef<HTMLDivElement>(null);
+  const card = React.useRef<ShopperCard | null>(null), abort = React.useRef<AbortController | null>(null);
+  const [ready, setReady] = React.useState(false), [complete, setComplete] = React.useState(false), [working, setWorking] = React.useState(false);
+  const [error, setError] = React.useState(''), [setup, setSetup] = React.useState<PortalPaymentMethodSetup | null>(null);
+  const command = React.useRef<{ requestId: string; confirmationToken: string; expectedVersion: number; accepted: boolean } | null>(null);
+  const active = setup || status?.setup;
+  const unresolved = !!command.current || (!!active && !['succeeded','canceled','conflict'].includes(active.state));
+  React.useEffect(() => {
+    const controller = new AbortController(); abort.current = controller; setReady(false); setComplete(false);
+    if (canSetup && email.current && payment.current && branding.current && status?.paymentAccountId && status.returnUrl) {
+      void mountSubscriptionSetup(status.paymentAccountId, status.returnUrl, { email: email.current, payment: payment.current, branding: branding.current },
+        { onReady: () => setReady(true), onComplete: setComplete, onError: () => setError('Whop card setup is unavailable. No card was replaced.') }, controller.signal)
+        .then(value => { if (!controller.signal.aborted) card.current = value; else value.destroy(); })
+        .catch(() => { if (!controller.signal.aborted) setError('Whop card setup is unavailable. No card was replaced.'); });
+    }
+    return () => { controller.abort(); card.current?.destroy(); card.current = null; };
+  }, [canSetup, status?.paymentAccountId, status?.returnUrl]);
+  async function finish(value: PortalPaymentMethodSetup) {
+    if (abort.current?.signal.aborted) return;
+    setSetup(value);
+    // SDK output and redirect are never completion evidence. Only this scoped
+    // server complete operation does a native GET and optimistic receipt commit.
+    if (value.state === 'requires_action' && value.clientSecret && abort.current)
+      await continueShopperPayment(value.clientSecret, abort.current.signal);
+    if (abort.current?.signal.aborted) return;
+    if (onComplete && !['succeeded','canceled','conflict'].includes(value.state)) value = await onComplete(value.setupId);
+    if (!abort.current?.signal.aborted) { setSetup(value); if (['succeeded','canceled','conflict'].includes(value.state)) command.current = null; }
+  }
+  async function save(check = false) {
+    if (disabled || working || !onCreate || !onComplete || !abort.current) return;
+    const signal = abort.current.signal; setWorking(true); setError('');
+    try {
+      if (check && active) { await finish(await onComplete(active.setupId)); return; }
+      if (!command.current) {
+        if (!consent || !ready || !complete || !card.current || status?.version === undefined) return;
+        const result = await card.current.createConfirmationToken({});
+        if (signal.aborted) return;
+        if (result.type !== 'card') throw new CustomerPortalError('portal_method_unavailable', 503);
+        command.current = { requestId: crypto.randomUUID(), confirmationToken: result.confirmationToken, expectedVersion: status.version, accepted: true };
+      }
+      await finish(await onCreate(command.current));
+    } catch (err) { if (!signal.aborted) setError(errorText(err)); }
+    finally { if (!signal.aborted) setWorking(false); }
+  }
   return <section><h3>Saved payment method</h3>
-    <p>Replacing an existing subscription’s saved card is not available in this release. The initial enrollment does not prove a replacement.</p>
-    {authorized ? <Notice>Whop buyer permission was verified for this subscription. A new setup has not been created and your current saved method has not changed.</Notice>
-      : <p>Customer sign-in and separate Whop buyer permission are required before a future setup flow can save a new method. Permission alone does not replace a card or charge you.</p>}
-    {!authorized && <><label className="check-field"><input type="checkbox" disabled={disabled || !status?.consentAvailable} checked={consent}
+    <p>A replacement applies only to future renewals not yet submitted. Original payments keep their original card identity. No payment is charged by card setup.</p>
+    {!status?.replacementImplemented && <p>Replacing an existing subscription’s saved card is not available until the secure setup runtime is configured. The initial enrollment does not prove a replacement.</p>}
+    {error && <Notice error>{error}</Notice>}
+    {authorized && <Notice>Whop buyer permission was verified for this subscription. A new setup has not been created and your current saved method has not changed.</Notice>}
+    {!authorized && !canSetup && <><p>Permission alone does not replace a card or charge you. Additional displayed OAuth permission: member:payment_methods:use (use your saved payment methods), alongside openid sign-in.</p>
+      <label className="check-field"><input type="checkbox" disabled={disabled || !status?.consentAvailable} checked={consent}
       onChange={event => setConsent(event.target.checked)} />I authorize Whop buyer permission for a new saved method for this subscription’s future off-session charges. I understand no card is replaced now.</label>
       <button type="button" className="button" disabled={disabled || !status?.consentAvailable || !consent} onClick={onConsent}>Request Whop buyer permission</button></>}
+    {canSetup && <><div ref={email} /><div ref={payment} /><div ref={branding} />
+      <label className="check-field"><input type="checkbox" disabled={disabled || working || unresolved} checked={consent} onChange={event => setConsent(event.target.checked)} />
+        I explicitly authorize this new card for this subscription’s future recurring off-session charges under the existing accepted terms. Setup charges nothing and does not enroll a new subscription.</label>
+      <button type="button" className="button" disabled={disabled || working || !ready || !complete || !consent || unresolved || active?.state === 'succeeded'} onClick={() => { void save(); }}>Save replacement card</button></>}
+    {active?.state === 'succeeded' && <Notice>Native card setup and replacement were verified. Future unsubmitted renewals use method version {active.version}. Submitted payments are unchanged.</Notice>}
+    {(active?.state === 'canceled' || active?.state === 'conflict') && <Notice>The card was not replaced. Reload and reauthorize before starting another setup.</Notice>}
+    {unresolved && <Notice>Card setup outcome is {active?.state || 'response not received'}. Do not start another setup. A redirect or buyer permission is not proof of replacement.
+      <button type="button" className="button" disabled={disabled || working || !onComplete} onClick={() => { void save(true); }}>Check same card setup</button></Notice>}
   </section>;
 }
 

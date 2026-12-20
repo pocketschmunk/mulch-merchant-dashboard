@@ -16,19 +16,27 @@ export const checkoutDomainConfigurationActions: Record<string, string> = Object
   canonical_https_origin_required: 'Configure one exact canonical HTTPS merchant origin. The Render routing target is not an alternate merchant or customer login origin.',
   render_target_required: 'Configure the exact onrender.com hostname of the pinned checkout service; do not use a URL, another service or an IP address.',
   domain_schema_required: 'The operator must install and validate the existing domain reservation and immutable consent schema.',
+  domain_provisioning_schema_required: 'The operator must install additive migration 029 for immutable provisioning attempts and native acceptance receipts.',
   shopify_ownership_provider_required: 'Connect the exact Shopify store so the runtime can read and verify its merchant-owned primary domain.',
   separate_render_read_provider_required: 'The operator must configure the separately approved read-only Render verification provider for the exact service.',
-  separate_render_read_key_required: 'Supply a separate workspace-scoped Render key with service Read permission only. Do not use the deployment key or grant access to environment variables or secret files.',
-  deployment_key_reuse_forbidden: 'The supplied domain credential duplicates another Render key. Use a separate read-only credential, never the deployment key.',
+  separate_render_read_key_required: 'Supply a separate workspace-scoped Render key with service Read permission, or explicitly review and configure existing Render access with read-and-provision capability. Never discover or silently fall back to deployment credentials; do not grant environment-variable or secret-file access.',
+  deployment_key_reuse_forbidden: 'The supplied domain credential duplicates another Render key without explicit review. Configure a separate credential, or deliberately confirm existing-key use and read-and-provision capability.',
   exact_service_key_pin_required: 'The operator must explicitly pin the domain read credential to the authorized checkout service in configuration.',
-  read_only_key_confirmation_required: 'The operator must independently review and confirm the key’s workspace and read-only permissions. Render does not expose a per-service key-scope proof through these read endpoints.'
+  read_only_key_confirmation_required: 'The operator must independently review and confirm the key’s workspace and read-only permissions, or explicitly confirm read-and-provision access. Render does not expose a per-service key-scope proof through these read endpoints.',
+  separate_render_provision_key_required: 'Configure the domain provisioning credential explicitly. Existing Render access can be deliberately reviewed and configured; there is no automatic deployment-key fallback.',
+  provision_key_reuse_forbidden: 'Review deliberate existing-key use and explicit read-and-provision capability, or configure a distinct provisioning credential.',
+  exact_provision_service_pin_required: 'Pin provisioning to the existing authorized checkout service. No other service is writable.',
+  provision_permissions_confirmation_required: 'Review native workspace service permissions for add/verify operations. This page does not change credential permissions.',
+  domain_mutations_approval_required: 'The operator must explicitly enable hostname add/verify operations. Read-only verification remains available without them.',
+  domain_cost_approval_required: 'The operator must approve included-capacity-only additions. No paid overage, plan change or domain purchase is authorized.',
+  domain_capacity_exclusive_writer_required: 'The operator must control other workspace domain writers. Native inventory uses the conservative two-domain included allowance; exhausted, incomplete or failed inventory blocks additions. Render has no atomic no-overage API flag.'
 });
 const issueActions: Record<string, string> = Object.freeze({
   ownership_required: 'Keep the exact TXT ownership record below, wait for DNS propagation, then verify again.',
   dns_target_mismatch: 'Set one direct CNAME to the exact target below. Remove AAAA and conflicting A records, disable proxying, and allow letsencrypt.org and pki.goog in restrictive CAA records.',
-  domain_registration_required: 'An authorized operator must arrange this exact hostname on the pinned Render service independently. This dashboard does not add domains, purchase resources or change plans.',
+  domain_registration_required: 'Configure explicitly scoped provisioning and included/free capacity, then confirm Provision domain. No paid overage is authorized. Read-only verification never adds a hostname.',
   registration_unknown: 'An earlier provider operation has an unknown outcome. The operator must reconcile the existing domain; do not retry or recreate it.',
-  render_unverified: 'Ask the operator to review the existing exact-service registration and DNS verification in Render, then refresh this read-only check.',
+  render_unverified: 'Wait for DNS propagation, then explicitly provision to trigger one native verification, or refresh this read-only check. Native acceptance is not TLS readiness.',
   tls_unhealthy: 'Wait for certificate issuance or renewal. TLS must authenticate this exact hostname on every observed target address beyond the routing lease.',
   verification_unavailable: 'A DNS, TLS or read-only provider check failed or timed out. Check permissions and DNS propagation, then wait at least 30 seconds before checking again.',
   binding_changed: 'The original store, primary domain or provider binding changed. Routing is blocked; ask the operator to review the permanent reservation without reassigning it.',
@@ -45,7 +53,7 @@ export type CheckoutDomain = {
   ssl: { healthy: boolean; validFrom: string | null; expiresAt: string | null }; checkoutUrl: string | null;
 };
 export type CheckoutDomainsStatus = { storeId: string; sourceImplemented: boolean; nativeVerified: boolean; configured: boolean;
-  schemaReady: boolean; domain: CheckoutDomain | null; available: boolean; registrationApproved: boolean; message: string;
+  schemaReady: boolean; provisioningSchemaReady: boolean; domain: CheckoutDomain | null; available: boolean; registrationApproved: boolean; message: string;
   configuration: { readOnly: boolean; requirements: string[]; hostnameRequired: boolean; hostnameRule: string } };
 export function checkoutDomainIsCurrent(status: CheckoutDomainsStatus | null, now = Date.now()): boolean {
   const domain = status?.domain;
@@ -59,6 +67,8 @@ export function checkoutDomainIsCurrent(status: CheckoutDomainsStatus | null, no
 }
 export function parseCheckoutDomainsStatus(value: unknown, storeId: string): CheckoutDomainsStatus {
   if (!UUID.test(storeId) || !record(value) || value.storeId !== storeId || !['sourceImplemented', 'nativeVerified', 'configured', 'schemaReady', 'available', 'registrationApproved'].every(key => typeof value[key] === 'boolean')) throw invalid();
+  if (value.provisioningSchemaReady !== undefined && typeof value.provisioningSchemaReady !== 'boolean') throw invalid();
+  if (value.registrationApproved && (value.provisioningSchemaReady !== true || value.schemaReady !== true || value.configured !== true)) throw invalid();
   let domain: CheckoutDomain | null = null;
   if (value.domain !== null) {
     const d = value.domain;
@@ -74,7 +84,7 @@ export function parseCheckoutDomainsStatus(value: unknown, storeId: string): Che
       || !/^[a-z0-9][a-z0-9-]*\.onrender\.com$/.test(i.routing.value) || i.removeAAAA !== true || i.proxyMode !== 'DNS only') throw invalid();
     if (d.checkoutUrl !== null && d.checkoutUrl !== `https://${d.hostname}/checkout`) throw invalid();
     domain = { id: d.id, hostname: d.hostname, state: d.state as CheckoutDomain['state'], verified: d.verified, available: d.available,
-      issue: d.issue as string | null, action: issueActions[String(d.issue)] || 'Follow the DNS instructions and run one read-only verification check.',
+      issue: d.issue as string | null, action: issueActions[String(d.issue)] || 'Follow the DNS instructions, explicitly provision when configured, then check DNS and TLS readiness.',
       lastCheckedAt: d.lastCheckedAt as string | null, verificationExpiresAt: d.verificationExpiresAt as string | null,
       ssl: { healthy: d.ssl.healthy, validFrom: d.ssl.validFrom as string | null, expiresAt: d.ssl.expiresAt as string | null }, checkoutUrl: d.checkoutUrl as string | null,
       instructions: { ownership: { type: 'TXT', name: i.ownership.name as string, value: i.ownership.value },
@@ -91,6 +101,7 @@ export function parseCheckoutDomainsStatus(value: unknown, storeId: string): Che
   }
   const result: CheckoutDomainsStatus = { storeId, sourceImplemented: value.sourceImplemented as boolean, nativeVerified: value.nativeVerified as boolean,
     configured: value.configured as boolean, schemaReady: value.schemaReady as boolean, available: value.available as boolean,
+    provisioningSchemaReady: value.provisioningSchemaReady === true,
     registrationApproved: value.registrationApproved as boolean, domain,
     configuration: { readOnly: !value.registrationApproved, requirements: [...new Set(requirements)], hostnameRequired: !domain, hostnameRule },
     message: !value.schemaReady ? 'Checkout domain schema is not installed.' : !value.configured ? 'Checkout domain verification providers are not configured.'
@@ -105,10 +116,10 @@ export function parseCheckoutDomainsStatus(value: unknown, storeId: string): Che
 export async function loadCheckoutDomains(api: Requester, storeId: string): Promise<CheckoutDomainsStatus> {
   return parseCheckoutDomainsStatus(await api(storePath(storeId, 'checkout-domain')), storeId);
 }
-export async function mutateCheckoutDomains(api: Requester, storeId: string, csrf: string, action: 'claim' | 'verify' | 'disable', hostname?: string): Promise<CheckoutDomainsStatus> {
-  if (!csrf || !UUID.test(storeId) || !['claim', 'verify', 'disable'].includes(action)) throw invalid();
+export async function mutateCheckoutDomains(api: Requester, storeId: string, csrf: string, action: 'claim' | 'provision' | 'verify' | 'disable', hostname?: string): Promise<CheckoutDomainsStatus> {
+  if (!csrf || !UUID.test(storeId) || !['claim', 'provision', 'verify', 'disable'].includes(action)) throw invalid();
   if (action === 'claim' && (!hostname || !publicHostname(hostname))) throw new ApiError(400, 'invalid_checkout_domain', 'Enter a plain dedicated public checkout hostname.');
-  const body = action === 'claim' ? { hostname, confirmed: true } : action === 'disable' ? { confirmed: true } : {};
+  const body = action === 'claim' ? { hostname, confirmed: true } : action === 'provision' ? { confirmed: true, costAcknowledged: true } : action === 'disable' ? { confirmed: true } : {};
   return parseCheckoutDomainsStatus(await api(storePath(storeId, `checkout-domain/${action}`), { method: 'POST', csrf, body }), storeId);
 }
 

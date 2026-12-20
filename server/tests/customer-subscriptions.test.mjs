@@ -32,7 +32,11 @@ class TestProvider extends WhopProvider {
   quote(...args) { return this.fixture.quote(...args); }
   async createPayment(...args) {
     try { return await this.fixture.createPayment(...args); }
-    finally { for (const p of this.fixture.payments.values()) Object.assign(p, { member_id: 'mber_SyntheticBuyer', user: { id: 'user_SyntheticBuyer' } }); }
+    finally { for (const p of this.fixture.payments.values()) {
+      const submitted = this.fixture.paymentCalls.find(c => c.body.quote_id === p.quote_id);
+      Object.assign(p, { member_id: 'mber_SyntheticBuyer', user: { id: 'user_SyntheticBuyer' },
+        payment_method_id: submitted.body.payment_method_id ?? 'payt_SyntheticCard' });
+    } }
   }
   async payment(id) { this.reads++; return this.fixture.payment(id); }
   applicationFee(...args) { return this.fixture.applicationFee(...args); }
@@ -67,7 +71,7 @@ class Ledger {
   async review(id, issue) { const a = this.attempts.get(id); Object.assign(a, { status: 'review', issue }); this.store.fee_review_required = true; return clone(a); }
 }
 
-function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 'exclusive', discountPercent = 0, shippingRate = '0', freeOverMinor = '0' } = {}) {
+function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 'exclusive', discountPercent = 0, shippingRate = '0', freeOverMinor = '0', deliveryLeadDays } = {}) {
   const storeId = randomUUID(), ownerId = randomUUID(), offerId = randomUUID(), shippingId = randomUUID(), reviewId = randomUUID();
   const binding = { storeId, ownerId, shopDomain: 'synthetic-subscriptions.myshopify.com', shopId: 'gid://shopify/Shop/1',
     parentAccountId: MERCHANT_WHOP_PARENT, accountId: 'biz_SyntheticChild', email: 'test-owner@example.test', registeredCountry: 'US' };
@@ -80,7 +84,8 @@ function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 
     account_id: binding.accountId, product_id: 'prod_Test', tax_code_id: 'ptc_Test', tax_mode: taxMode, allowed_variants: [input.items[0].variantId],
     shipping_resource_id: shippingId, shipping_version: 1, expires_at: new Date(Date.now() + 3600000).toISOString(), approved_by: ownerId, enabled: true };
   const offer = { id: offerId, store_id: storeId, kind: 'subscription-rule', status: 'active', version: 1, config: { name: 'Synthetic Catalog Subscription',
-    cadence: 'monthly', discountPercent, trialDays, productId: 'gid://shopify/Product/1', priceMinor, currency: 'usd', taxMode } };
+    cadence: 'monthly', discountPercent, trialDays, productId: 'gid://shopify/Product/1', priceMinor, currency: 'usd', taxMode,
+    ...(deliveryLeadDays === undefined ? {} : { deliveryLeadDays }) } };
   const checkouts = new Map(), subscriptions = new Map(), cycles = new Map(), held = new Set(), queue = [], orders = [];
   const provider = new TestProvider();
   if (taxMode === 'inclusive') {
@@ -173,8 +178,9 @@ function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 
   } };
   let customerSubject = 'user_SyntheticBuyer', setupSubject = customerSubject, scopes = true, access = true;
   const customers = { async authenticate() { return { provider: 'whop', subject: customerSubject, accountId: binding.accountId, expiresAt: new Date(Date.now() + 600000).toISOString() }; } };
+  const setupMethods = new Map();
   const subscriptionProvider = { paymentProvider: provider, guard() {}, async permissions(_account, actions) { return { data: actions.map(action => ({ action, granted: scopes })) }; },
-    async setupIntent(id) { return { id, account_id: binding.accountId, user: { id: setupSubject }, member_id: 'mber_SyntheticBuyer', status: 'succeeded', payment_method_id: 'payt_SyntheticCard', payment_method_type: 'card' }; },
+    async setupIntent(id) { return { id, account_id: binding.accountId, user: { id: setupSubject }, member_id: 'mber_SyntheticBuyer', status: 'succeeded', payment_method_id: setupMethods.get(id) ?? 'payt_SyntheticCard', payment_method_type: 'card' }; },
     async member(id) { return { id, account_id: binding.accountId, user: { id: setupSubject }, status: 'joined' }; } };
   let authorityActive = false;
   const nativeCounts = [];
@@ -216,6 +222,7 @@ function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 
   const terms = customerSubscriptionTerms(offer, initial, openOrderSnapshot(initial, env.PAYLOAD_ENCRYPTION_KEY));
   return { options, controller, provider, ledger, pool, appRow, binding, offer, initial, req, subscriptions, cycles, checkouts, orders, queue, terms, nativeCounts, approved,
     setTaxExtra(v) { taxExtra = BigInt(v); },
+    setSetupMethod(id, paymentMethodId) { setupMethods.set(id, paymentMethodId); },
     setCustomer(v) { customerSubject = v; }, setSetup(v) { setupSubject = v; }, setScopes(v) { scopes = v; }, setAccess(v) { access = v; } };
 }
 async function http(f, work) {
@@ -643,5 +650,69 @@ test('trusted initial offer pricing refuses missing explicit intent, revoked pub
     if(change==='submitted')f.checkouts.get(f.initial.id).command_hash='f'.repeat(64);
     await assert.rejects(f.controller.createOfferCheckout(f.initial.id,f.offer.id,'SYNTHETIC_BUYER_CAPABILITY',{requestId:randomUUID(),confirmed:change!=='consent'}));
     assert.equal(f.provider.fixture.chargeCount,0);
+  }
+});
+
+function replacement(f, version) {
+  const selected = { subject: 'user_SyntheticBuyer', memberId: 'mber_SyntheticBuyer', accountId: f.binding.accountId,
+    setupIntentId: `sint_Replacement${version}`, paymentMethodId: `payt_Replacement${version}`, version,
+    receiptId: randomUUID(), originalHash: 'a'.repeat(64), nativeVerified: true };
+  f.setSetupMethod(selected.setupIntentId, selected.paymentMethodId); return selected;
+}
+test('parent selects replacement only for a new unsubmitted renewal, never original enrollment or cycle zero', async () => {
+  const f = fixture(); let selected = replacement(f, 1), selections = 0;
+  f.controller = createCustomerSubscriptions({ ...f.options, paymentMethods: { configured: true,
+    async currentMethodForSubscription() { selections++; return selected; } } });
+  await http(f, async request => {
+    const { id } = await started(f, request), original = clone(f.subscriptions.get(id));
+    assert.equal(selections, 0); assert.equal(f.provider.fixture.paymentCalls[0].body.confirmation_token, 'ctok_SyntheticBuyer');
+    await withCycleClock(f, id, async () => {
+      const result = await f.controller.processSubscription(id); assert.equal(result.currentCycle, 1, JSON.stringify(result));
+    });
+    assert.equal(selections, 1); assert.equal(f.provider.fixture.paymentCalls[1].body.payment_method_id, selected.paymentMethodId);
+    const firstRenewal = [...f.cycles.values()].find(c => c.cycle_number === 1), frozen = clone(f.checkouts.get(firstRenewal.checkout_id));
+    const command = vault.open(frozen.engine_input_ciphertext, `mulch-shopper-command:${frozen.id}`);
+    assert.equal(command.subscriptionBuyer.methodVersion, 1); assert.equal(command.subscriptionBuyer.methodReceiptId, selected.receiptId);
+    assert.equal(command.credential.offSession, true); selected = replacement(f, 2);
+    await withCycleClock(f, id, async () => {
+      const result = await f.controller.processSubscription(id); assert.equal(result.currentCycle, 2, JSON.stringify(result));
+    });
+    assert.equal(selections, 2); assert.equal(f.provider.fixture.paymentCalls[2].body.payment_method_id, selected.paymentMethodId);
+    assert.deepEqual(f.checkouts.get(firstRenewal.checkout_id), frozen);
+    for (const key of ['customer_subject','member_id','setup_intent_id','payment_method_id','terms','terms_hash','snapshot_ciphertext','accepted_at'])
+      assert.deepEqual(f.subscriptions.get(id)[key], original[key]);
+    assert.equal(f.orders.length, 3); assert.equal(f.ledger.captures, 3);
+  });
+});
+test('parent submitted and unknown GET/event reconciliation uses the sealed original cycle method after a later replacement', async () => {
+  for (const outcome of ['pending', 'unknown']) {
+    const f = fixture(); let selected = replacement(f, 1), selections = 0, forbidSelection = false;
+    f.controller = createCustomerSubscriptions({ ...f.options, paymentMethods: { configured: true,
+      async currentMethodForSubscription() { assert.equal(forbidSelection, false, 'Submitted reconciliation must not read a new overlay'); selections++; return selected; } } });
+    await http(f, async request => {
+      const { id } = await started(f, request);
+      f.provider.fixture.pending = outcome === 'pending'; f.provider.fixture.failOnce = outcome === 'unknown';
+      await withCycleClock(f, id, async () => {
+        await f.controller.processSubscription(id);
+        assert.equal(selections, 1); assert.equal(f.provider.fixture.paymentCalls.length, 2);
+        const savedCycle = [...f.cycles.values()].find(c => c.cycle_number === 1), checkoutRow = f.checkouts.get(savedCycle.checkout_id);
+        const frozen = clone(checkoutRow), submittedBuyer = vault.open(frozen.engine_input_ciphertext, `mulch-shopper-command:${frozen.id}`).subscriptionBuyer;
+        const payment = [...f.provider.fixture.payments.values()][1], attempt = [...f.ledger.attempts.values()][1];
+        assert.equal(submittedBuyer.paymentMethodId, selected.paymentMethodId); assert.equal(submittedBuyer.methodVersion, 1);
+        selected = replacement(f, 2); forbidSelection = true;
+        const reads = f.provider.reads;
+        await f.controller.processSubscription(id); // Existing pending payment GET, or read-only unknown-without-ID path.
+        if (outcome === 'pending') assert.ok(f.provider.reads > reads);
+        else { assert.equal(attempt.payment_id, undefined); assert.equal(f.provider.reads, reads); }
+        assert.equal((await request(`/api/customer-subscriptions/${id}`)).status, 200);
+        payment.status = 'paid'; payment.paid_at = new Date().toISOString();
+        assert.equal(payment.payment_method_id, submittedBuyer.paymentMethodId);
+        const event = { type: 'payment.succeeded', paymentId: payment.id, accountId: f.binding.accountId, attemptId: attempt.id, storeId: f.appRow.id };
+        assert.equal((await f.controller.paymentEvent(event)).currentCycle, 1);
+        await f.controller.paymentEvent(event); await f.controller.processSubscription(id);
+        assert.equal(selections, 1); assert.equal(f.provider.fixture.paymentCalls.length, 2);
+        assert.equal(f.ledger.captures, 2); assert.equal(f.orders.length, 2); assert.deepEqual(checkoutRow, frozen);
+      });
+    });
   }
 });

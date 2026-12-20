@@ -7,7 +7,7 @@ export type SubscriptionTaxMode = 'inclusive' | 'exclusive';
 export interface SubscriptionProduct { id: string; title: string; status: string }
 export interface SubscriptionConfig {
   name: string; productId: string; cadence: SubscriptionCadence; discountPercent: number;
-  trialDays: number; priceMinor: string; currency: 'usd'; taxMode: SubscriptionTaxMode;
+  trialDays: number; priceMinor: string; currency: 'usd'; taxMode: SubscriptionTaxMode; deliveryLeadDays?: number;
 }
 export interface SubscriptionPreview {
   currency: 'usd'; basePriceMinor: string; renewalPriceMinor: string; firstChargeMinor: string;
@@ -27,6 +27,7 @@ export interface SubscriptionDraft {
   discountPercent: string; currency: string; taxMode: string;
   // null retains missing/invalid legacy values until an explicit bounded trial edit.
   trialDays: number | null;
+  deliveryLeadDays?: string;
 }
 export interface SubscriberSetupScope { storeId: string; csrf: string; api: Requester; generation: number }
 export interface SavedSubscriptionSelection { id: string; version: number }
@@ -77,7 +78,7 @@ export function previewSubscription(config: SubscriptionConfig): SubscriptionPre
   };
 }
 export function validateSubscriptionConfig(config: SubscriptionConfig, products: SubscriptionProduct[]): string | null {
-  const keys = ['name', 'productId', 'cadence', 'discountPercent', 'trialDays', 'priceMinor', 'currency', 'taxMode'];
+  const keys = ['name', 'productId', 'cadence', 'discountPercent', 'trialDays', 'priceMinor', 'currency', 'taxMode', 'deliveryLeadDays'];
   if (Object.keys(config).some(key => !keys.includes(key))) return 'Unsupported subscription configuration field.';
   if (!validText(config.name)) return 'Enter a subscription name of at most 100 plain-text characters.';
   if (!activeSubscriptionProducts(products).some(product => product.id === config.productId)) return 'Select a real ACTIVE product from this store’s saved Shopify products.';
@@ -87,6 +88,7 @@ export function validateSubscriptionConfig(config: SubscriptionConfig, products:
   if (!validMinor(config.priceMinor)) return 'Price must be canonical USD cents from 100 to 100000000.';
   if (config.currency !== 'usd') return 'Only USD is supported in this first recipe.';
   if (!['inclusive', 'exclusive'].includes(config.taxMode)) return 'Choose tax-inclusive or tax-exclusive pricing.';
+  if (config.deliveryLeadDays !== undefined && (!Number.isSafeInteger(config.deliveryLeadDays) || config.deliveryLeadDays < 1 || config.deliveryLeadDays > 90)) return 'Requested dispatch lead days must be a whole number from 1 to 90, or omitted.';
   try { previewSubscription(config); } catch (error) { return error instanceof Error ? error.message : 'Invalid subscription price.'; }
   return null;
 }
@@ -102,6 +104,7 @@ export function draftFromSubscriptionOffer(offer: SubscriptionOffer): Subscripti
     discountPercent: typeof config.discountPercent === 'number' && Number.isFinite(config.discountPercent) ? String(config.discountPercent) : '',
     currency: text('currency'), taxMode: text('taxMode'),
     trialDays: typeof config.trialDays === 'number' && Number.isSafeInteger(config.trialDays) && config.trialDays >= 0 ? config.trialDays : null,
+    ...(Object.hasOwn(config, 'deliveryLeadDays') ? { deliveryLeadDays: String(config.deliveryLeadDays) } : {}),
   };
 }
 export type SubscriptionDraftValidation = { error: string; config: null; preview: null } | { error: null; config: SubscriptionConfig; preview: SubscriptionPreview };
@@ -117,6 +120,10 @@ export function validateSubscriptionDraft(draft: SubscriptionDraft, products: Su
     name: draft.name.trim(), productId: draft.productId, cadence: draft.cadence as SubscriptionCadence,
     priceMinor, discountPercent: Number(basisPoints) / 100, currency: draft.currency as 'usd', taxMode: draft.taxMode as SubscriptionTaxMode, trialDays: draft.trialDays,
   };
+  if (draft.deliveryLeadDays !== undefined && draft.deliveryLeadDays !== '') {
+    if (!/^[1-9][0-9]?$/.test(draft.deliveryLeadDays) || Number(draft.deliveryLeadDays) > 90) return fail('Requested dispatch lead days must be a whole number from 1 to 90, or left blank.');
+    config.deliveryLeadDays = Number(draft.deliveryLeadDays);
+  }
   const error = validateSubscriptionConfig(config, products);
   return error ? fail(error) : { error: null, config, preview: previewSubscription(config) };
 }

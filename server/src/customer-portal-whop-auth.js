@@ -3,6 +3,7 @@ import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { AppError, fail, object, readBody, send, uuid } from './security.js';
 import { premium } from './validation.js';
 import { CUSTOMER_PORTAL_POLICY } from './customer-portal.js';
+import { createCustomerPaymentMethods } from './customer-payment-methods.js';
 
 export { CUSTOMER_PORTAL_POLICY };
 const APP = 'app_kvKMQEHEskWmPe', PARENT = 'biz_9mMz04b8KEJcd7', API = 'https://api.whop.com';
@@ -11,8 +12,8 @@ const CALLBACK = '/api/customer-auth/callback';
 const STATE_COOKIE = '__Host-mulch-customer-portal-state', SESSION_COOKIE = '__Host-mulch-customer-portal-auth';
 const FLOWS = 'mulch_customer_portal_auth_flows', SESSIONS = 'mulch_customer_portal_auth_sessions';
 // Official OAuth + Create Setup Intent contracts checked 2026-12-20. This is
-// buyer permission, NEVER the subscriptions read-only account key. No setup POST
-// or native membership update is implemented/advertised by this auth controller.
+// buyer permission, NEVER the subscriptions read-only account key. Concrete
+// setup transport is in customer-payment-methods; no native membership update.
 // https://docs.whop.com/developer/guides/oauth
 // https://docs.whop.com/api-reference/setup-intents/create-setup-intent
 // https://docs.whop.com/developer/guides/save-payment-methods
@@ -61,6 +62,7 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
     && /^[a-fA-F0-9]{64}$/.test(key || '') && !/^0{64}$/.test(key) && validOrigin
     && typeof pool?.query === 'function' && typeof models?.storeRow === 'function' && typeof fetcher === 'function';
   const vault = configured ? new Vault(key) : null, identities = new WeakMap();
+  const paymentMethods = createCustomerPaymentMethods({ pool, vault, fetcher, origin });
   const flowFields = `id ${BINDING.join(' ')} cookie_hash state_hash nonce_hash policy_version private_ciphertext created_at expires_at consumed_at`.split(' ');
   const sessionFields = `id flow_id ${BINDING.join(' ')} subject cookie_hash csrf_hash private_ciphertext created_at expires_at revoked_at`.split(' ');
   async function ready() {
@@ -170,7 +172,7 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       || saved.account_id !== binding.account_id || saved.customer_subject !== scope.customerId
       || saved.parent_account_id !== PARENT || saved.shop_id !== binding.shop_id || saved.shop_domain !== binding.shop_domain
       || saved.provider !== 'whop' || saved.environment !== 'production' || saved.accepted_at == null
-      || !['enrolled', 'active', 'paused'].includes(saved.state) || saved.canceled_at != null) denied();
+      || !['enrolled', 'active', 'paused', 'trialing'].includes(saved.state) || saved.canceled_at != null) denied();
     return saved;
   }
   async function beginPaymentMethodConsent(req, res, scope) {
@@ -181,11 +183,13 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
     if (identity.customerId !== scope.customerId || await verifyCsrf(req, identity) !== true)
       fail('csrf_invalid', 'Current genuine Whop buyer sign-in and its CSRF token are required.', 403);
     const binding = await fresh(scope.storeId);
-    await subscriptionBinding({ ...scope, expectedSubject: identity.customerId }, binding);
+    const subscription = await subscriptionBinding({ ...scope, expectedSubject: identity.customerId }, binding);
+    const methodBinding = await paymentMethods.ready() ? await paymentMethods.snapshot(subscription) : null;
     // The portal has already checked accepted+allowOffSession+current policy.
     // Store exact intended subject/subscription encrypted BEFORE leaving browser.
     return issueFlow(res, binding, { subscriptionId: scope.subscriptionId, subject: scope.customerId,
-      accountId: binding.account_id, ownerId: binding.owner_id, allowOffSession: true, policyVersion: CUSTOMER_PORTAL_POLICY });
+      accountId: binding.account_id, ownerId: binding.owner_id, allowOffSession: true, policyVersion: CUSTOMER_PORTAL_POLICY,
+      ...(methodBinding ? { methodBinding } : {}) });
   }
   async function paymentMethodStatus(req, scope) {
     const result = { state: 'buyer_sign_in_required', consentAvailable: false, setupCreationAvailable: false,
@@ -194,13 +198,48 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
     try {
       const { row, data } = await proof(req, { storeId: scope.storeId });
       if (row.subject !== scope.customerId || row.account_id !== scope.accountId) return result;
-      await subscriptionBinding({ ...scope, expectedSubject: row.subject }, row);
+      const subscription = await subscriptionBinding({ ...scope, expectedSubject: row.subject }, row);
       const grant = data.replacement;
       const authorized = data.scopes.includes(METHOD_SCOPE) && grant?.subject === row.subject
         && grant.subscriptionId === scope.subscriptionId && grant.accountId === row.account_id && grant.ownerId === row.owner_id
         && grant.allowOffSession === true && grant.policyVersion === CUSTOMER_PORTAL_POLICY;
+      if (await paymentMethods.ready()) {
+        const method = await paymentMethods.status(subscription);
+        const currentGrant = authorized && grant.methodBinding?.version === method.version;
+        return { ...result, ...method, state: currentGrant ? 'buyer_oauth_setup_ready' : 'buyer_oauth_consent_required',
+          consentAvailable: true, setupCreationAvailable: currentGrant, replacementImplemented: true,
+          setup: authorized && !(currentGrant && method.setup?.state === 'succeeded') ? method.setup : undefined,
+          ...(currentGrant ? { paymentAccountId: row.account_id, returnUrl: `${origin}/customer-portal/${row.store_id}` } : {}) };
+      }
       return { ...result, state: authorized ? 'buyer_oauth_authorized_setup_unavailable' : 'buyer_oauth_consent_required', consentAvailable: true };
     } catch { return result; }
+  }
+  async function paymentMethodAuthority(req, scope) {
+    const { row, data } = await proof(req, { storeId: scope.storeId });
+    if (row.subject !== scope.customerId || row.account_id !== scope.accountId) denied();
+    const identity = await verify(req, { storeId: scope.storeId });
+    if (identity.customerId !== row.subject || await verifyCsrf(req, identity) !== true) fail('csrf_invalid', 'Current buyer CSRF is required.', 403);
+    const subscription = await subscriptionBinding({ ...scope, expectedSubject: row.subject }, row), grant = data.replacement;
+    if (!data.scopes.includes(METHOD_SCOPE) || grant?.subject !== row.subject || grant.subscriptionId !== scope.subscriptionId
+      || grant.accountId !== row.account_id || grant.ownerId !== row.owner_id || grant.allowOffSession !== true
+      || grant.policyVersion !== CUSTOMER_PORTAL_POLICY || !grant.methodBinding) denied();
+    const recheck = async () => {
+      const current = await proof(req, { storeId: scope.storeId });
+      if (!same(current.row, row, ['id', ...BINDING, 'subject', 'cookie_hash', 'csrf_hash', 'private_ciphertext', 'expires_at'])) denied();
+      await subscriptionBinding({ ...scope, expectedSubject: row.subject }, current.row);
+    };
+    return { subscription, binding: grant.methodBinding, token: data.accessToken, recheck };
+  }
+  async function createPaymentMethodSetup(req, scope) {
+    exactOrigin(req); await rateLimit(req, 'method-setup', 20);
+    if (scope.accepted !== true || scope.allowOffSession !== true || scope.policyVersion !== CUSTOMER_PORTAL_POLICY)
+      fail('portal_consent_required', 'Explicit recurring-method consent is required.');
+    return paymentMethods.create({ ...await paymentMethodAuthority(req, scope), requestId: scope.requestId,
+      confirmationToken: scope.confirmationToken, expectedVersion: scope.expectedVersion, policyVersion: scope.policyVersion });
+  }
+  async function completePaymentMethodSetup(req, scope) {
+    exactOrigin(req); await rateLimit(req, 'method-complete', 30);
+    return paymentMethods.complete({ ...await paymentMethodAuthority(req, scope), setupId: scope.setupId });
   }
   async function handleStart(req, res, url) {
     const match = START.exec(url.pathname); if (!match) return false;
@@ -345,6 +384,7 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
     } catch { return false; }
   }
   return Object.freeze({ configured, ready, handleStart, maybeHandleCallback, portalSession, verify, verifyCsrf,
-    beginPaymentMethodConsent, paymentMethodStatus });
+    beginPaymentMethodConsent, paymentMethodStatus, createPaymentMethodSetup, completePaymentMethodSetup,
+    currentMethodForSubscription: paymentMethods.currentMethodForSubscription, pinRenewalMethod: paymentMethods.pinRenewalMethod });
 }
 export default createCustomerPortalWhopAuth;

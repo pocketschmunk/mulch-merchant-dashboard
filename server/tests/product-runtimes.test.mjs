@@ -64,3 +64,23 @@ test('standalone start and its callback dispatch before checkout auth, without c
  assert.equal(await runtime.handle({headers:{}},response(),new URL('https://merchant.example.test/api/customer-auth/callback')),true);
  assert.deepEqual(calls,['portal-start','portal-callback','checkout-callback']);
 });
+
+
+test('card replacement setup delegates preserve the exact combined buyer scope and argument contract',async()=>{
+ const req={headers:{}},res={},scope={storeId:randomUUID(),subscriptionId:randomUUID(),input:{confirmationToken:'ctok_Synthetic'}};
+ const seen=[];const standalone=Object.fromEntries(['paymentMethodStatus','createPaymentMethodSetup','completePaymentMethodSetup'].map(method=>[method,async(...args)=>{assert.deepEqual(args,[req,scope]);seen.push(method);return scope;} ]));
+ standalone.beginPaymentMethodConsent=async(...args)=>{assert.deepEqual(args,[req,res,scope]);seen.push('consent');return scope;};
+ const runtime=portalAuthRuntime({},standalone);
+ for(const method of ['paymentMethodStatus','createPaymentMethodSetup','completePaymentMethodSetup'])assert.equal(await runtime.customerPortalAuth[method](req,scope),scope);
+ assert.equal(await runtime.customerPortalAuth.beginPaymentMethodConsent(req,res,scope),scope);assert.equal(seen.length,4);
+});
+
+test('automatic Shopify monetary posting scans at most five original recorded orders, rotates fairly, isolates failures and revisits old orders',async()=>{
+ const f=fixture(),rows=Array.from({length:7},()=>({attempt_id:randomUUID(),store_id:f.row.id,payment_id:'pay_Synthetic',account_id:'biz_SyntheticChild'})).sort((a,b)=>a.attempt_id.localeCompare(b.attempt_id));
+ const scanned=[],posted=[];f.runtimeAdapters.refunds={...f.runtimeAdapters.refunds,configured:true,async postingSchemaReady(){return true;},async postEvent(job){posted.push(job);if(job.attemptId===rows[0].attempt_id)throw Error('Synthetic native read failure');}};
+ const pool={...f.pool,async query(sql,params){assert.match(sql,/o\.state='recorded'/);assert.match(sql,/a\.status='succeeded'/);assert.match(sql,/LIMIT 5/);scanned.push(params[0]);return{rows:rows.filter(row=>row.attempt_id>params[0]).slice(0,5)};}};
+ const runtime=createProductRuntimes({pool,env:{},models:{},shopperCheckout:{},adapters:f.runtimeAdapters});
+ const counts=[];for(let i=0;i<4;i++)counts.push(await runtime.dispatchRefunds());assert.deepEqual(counts,[4,2,0,4]);
+ assert.equal(posted.length,12);assert.equal(scanned[0],scanned[3]);assert.deepEqual(posted[0],{attemptId:rows[0].attempt_id,storeId:f.row.id,paymentId:'pay_Synthetic',accountId:'biz_SyntheticChild'});
+ f.runtimeAdapters.refunds.configured=false;assert.equal(await runtime.dispatchRefunds(),0);assert.equal(scanned.length,4);
+});

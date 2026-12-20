@@ -10,7 +10,7 @@ import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
 const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
 const hash=v=>createHash('sha256').update(JSON.stringify(canonical(v))).digest('hex');
 const dsn=process.env.TEST_DATABASE_URL;
-test('022 isolated PostgreSQL upgrades real 011 constraints idempotently and receipts local retention without plan or payment mutation', { skip: !dsn }, async()=>{
+test('022 isolated PostgreSQL upgrades real 011 constraints but prospective-only receipts cannot execute retention', { skip: !dsn }, async()=>{
   assert.equal(process.env.TEST_ALLOW_ISOLATED_DATABASE,'yes');
   const url=new URL(dsn);assert.ok(['127.0.0.1','localhost'].includes(url.hostname));assert.match(url.pathname,/_test$/);
   const schema=`upsells_gap_${randomUUID().replaceAll('-','')}`;
@@ -62,25 +62,17 @@ test('022 isolated PostgreSQL upgrades real 011 constraints idempotently and rec
     const req={method:'POST',headers:{'x-mulch-customer-csrf':'D'.repeat(43)}},principal={provider:'whop',subject,accountId:account,expiresAt:new Date(Date.now()+600000).toISOString()};
     const service=createCustomerUpsellsProvider({pool,env:{PAYLOAD_ENCRYPTION_KEY:'5'.repeat(64)},models:{async storeRow(who,id){assert.equal(who,owner);assert.equal(id,store);return {id,owner_id:owner,shop_domain:domain,plan:'premium'};}},
       customers:{async authenticate(request){assert.equal(request,req);assert.equal(request.headers['x-mulch-customer-csrf'],'D'.repeat(43));return principal;}},
-      shopperCheckout:{async quoteControlledRetention(id,input){assert.equal(id,subscriptionId);return {...input,subscriptionId:id,discountPercent:10,
-        goodsMinor:'900',shippingMinor:'100',priceMinor:'1000',taxMinor:'80',grossMinor:'1080',discountMinor:'100',taxMode:'exclusive',nativeTotalsMatched:true,shopifyTotalsMatched:true};}}});
+      shopperCheckout:{}});
     const before=(await pool.query('SELECT * FROM mulch_customer_subscriptions WHERE id=$1',[subscriptionId])).rows[0];
     const intent=await service.createCancellationIntent(req,subscriptionId,{requestId:randomUUID(),requested:true});assert.equal(intent.cancellationPerformed,false);
     assert.doesNotMatch(JSON.stringify(intent),/user_|payt_|mber_|sint_/);
     const again=await service.createCancellationIntent(req,subscriptionId,{requestId:randomUUID(),requested:true});assert.equal(again.id,intent.id);
     await assert.rejects(service.retentionProvider.authorizeIntent(intent.id,'W'.repeat(43),req));
-    const proof=await service.retentionProvider.authorizeIntent(intent.id,intent.token,req),quote=await service.retentionProvider.quoteRetention(proof,{discountPercent:10});
-    const retentionAcceptance=randomUUID();
-    await pool.query(`INSERT INTO mulch_customer_upsell_acceptances(id,store_id,owner_id,shop_domain,shop_id,account_id,kind,source_id,offer_id,publication_id,
-      offer_version,capability_hash,capability_expires_at,state,prepared_ciphertext,payment_mode) VALUES($1,$2,$3,$4,$5,$6,'retention',$7,$8,$9,1,$10,clock_timestamp()+interval '10 minutes','prepared','synthetic ciphertext','none')`,
-    [retentionAcceptance,store,owner,domain,shopId,account,intent.id,flow,publication,'d'.repeat(64)]);
-    const command={quoteId:quote.id,discountPercent:10,accepted:true,idempotencyKey:`mulch-retention-${retentionAcceptance}`,quote};
-    await service.retentionProvider.acceptRetention(proof,command);await service.retentionProvider.acceptRetention(proof,command);
-    const receipt=(await pool.query('SELECT * FROM mulch_customer_offer_retention_discounts')).rows;assert.equal(receipt.length,1);
-    assert.doesNotMatch(receipt[0].proof_ciphertext,/user_|sint_|payt_|account_id/);
-    assert.equal((await service.retentionProvider.readRetention(proof,command)).status,'pending');
-    const adjustment=await service.retentionForCycle(subscriptionId,1);assert.equal(adjustment.acceptanceId,retentionAcceptance);assert.equal(adjustment.pricing.grossMinor,'1080');
-    await assert.rejects(pool.query('UPDATE mulch_customer_offer_retention_discounts SET discount_percent=20 WHERE id=$1',[retentionAcceptance]));
+    const proof=await service.retentionProvider.authorizeIntent(intent.id,intent.token,req);
+    assert.equal(service.retentionProvider.capabilities().explicitRetentionDiscount,false);
+    await assert.rejects(service.retentionProvider.quoteRetention(proof,{discountPercent:10}),{code:'customer_retention_unsupported'});
+    await assert.rejects(service.retentionForCycle(subscriptionId,1),{code:'customer_retention_unavailable'});
+    assert.equal((await pool.query('SELECT count(*)::integer AS count FROM mulch_customer_offer_retention_discounts')).rows[0].count,0);
     const after=(await pool.query('SELECT * FROM mulch_customer_subscriptions WHERE id=$1',[subscriptionId])).rows[0];assert.deepEqual(after,before);
     assert.equal((await pool.query('SELECT count(*)::integer AS count FROM mulch_fee_attempts')).rows[0].count,1);
     assert.equal((await pool.query('SELECT count(*)::integer AS count FROM mulch_shopper_orders')).rows[0].count,1);

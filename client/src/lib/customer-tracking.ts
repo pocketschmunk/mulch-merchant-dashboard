@@ -6,6 +6,8 @@ export type CustomerTrackingConsent = {
   policyVersion: typeof CUSTOMER_TRACKING_POLICY;
   analytics: boolean;
   googleAnalytics: boolean;
+  googleAds?: boolean;
+  browserTags?: boolean;
   metaAds: boolean;
   adUserData: boolean;
   adPersonalization: boolean;
@@ -18,8 +20,16 @@ export type CustomerTrackingBrowser = {
   trackCart(cartId: string): Promise<CustomerTrackingResult>;
   trackCheckout(checkoutId: string, genuineCheckoutToken: string): Promise<CustomerTrackingResult>;
   trackPaymentAttempt(checkoutId: string, genuineCheckoutToken: string): Promise<CustomerTrackingResult>;
+  trackVerifiedPayment(checkoutId: string, genuineCheckoutToken: string): Promise<CustomerTrackingResult>;
 };
+export type TrackingProvider = 'meta' | 'google' | 'google_ads';
+export type TrackingDestination = { id: string; provider: TrackingProvider; destinationId: string; mode: 'server' | 'browser' | 'both';
+  credentialPresent: boolean; enabled: boolean; validationState: 'local_valid' | 'verified_read' | 'payload_valid' | 'rejected' | 'unknown';
+  checkedAt: string | null; nativeVerified: false; verificationMeaning: string };
+export type TrackingDestinationInput = { requestId: string; provider: TrackingProvider; destinationId: string; mode: TrackingDestination['mode'];
+  secret?: string; graphVersion?: string; region?: 'global' | 'eu' };
 export type CustomerTrackingStatus = {
+  destinationSchemaReady?: boolean; credentialStorageReady?: boolean; configuration?: TrackingDestination[];
   implemented: boolean; nativeVerified: boolean; policyVersion: string;
   firstParty: { available: boolean; schemaReady: boolean; reason?: string };
   destinations: { provider: 'meta' | 'google'; destinationId: string; configured: boolean; nativeVerified: boolean;
@@ -81,9 +91,10 @@ export function parseCustomerTrackingStatus(input: unknown, storeId: string): Cu
   return { implemented: true, nativeVerified: false, policyVersion: CUSTOMER_TRACKING_POLICY,
     firstParty: { available: value.firstParty.available, schemaReady: value.firstParty.schemaReady,
       ...(!value.firstParty.available ? { reason: 'Tracking is disabled, its exact-store authority is absent, or the required migration is not installed.' } : {}) },
-    destinations, delivery, scriptPath: value.scriptPath,
+    destinations, delivery, scriptPath: value.scriptPath, destinationSchemaReady: value.destinationSchemaReady === true,
+    credentialStorageReady: value.credentialStorageReady === true, configuration: parseTrackingDestinations(value.configuration ?? []),
     receiptMeaning: 'received is transport/provider acceptance, not attributed analytics reporting',
-    retention: 'Consent expires after 24 hours; no cookies, contact details or addresses are collected.',
+    retention: 'Consent expires after 24 hours; Mulch collects no contact details or addresses; consented provider browser tags may use cookies.',
     deliveryPolicy: { unknownOutcomeReplay: false, metaMaximumAttempts: 5, googleMaximumAttempts: 1,
       googleDestination: 'GA4 only; not a Google Ads conversion action',
       googleRevenue: 'Net goods value only with verified item prices; tax-inclusive or order-discounted receipts without net allocation are count-only' } };
@@ -107,4 +118,39 @@ export function customerTrackingScriptDescriptor(storeId: string, appOrigin: str
 export function customerTrackingBrowser(target: Window = window): CustomerTrackingBrowser | null {
   const candidate = (target as Window & { MulchTracking?: CustomerTrackingBrowser }).MulchTracking;
   return candidate?.policyVersion === CUSTOMER_TRACKING_POLICY && typeof candidate.setConsent === 'function' && typeof candidate.revoke === 'function' ? candidate : null;
+}
+
+export function parseTrackingDestinations(input: unknown): TrackingDestination[] {
+  if (!Array.isArray(input) || input.length > 3) throw new Error('Current advertising configuration is unavailable.');
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const states = ['local_valid','verified_read','payload_valid','rejected','unknown'];
+  const rows = input.map((row: TrackingDestination) => {
+    if (!row || !uuid.test(row.id) || !['meta','google','google_ads'].includes(row.provider) || row.nativeVerified !== false
+      || !['server','browser','both'].includes(row.mode) || !states.includes(row.validationState)
+      || (row.provider !== 'meta' && row.mode === 'both') || (row.provider === 'google_ads' && row.mode !== 'browser')
+      || (row.mode !== 'browser' && row.credentialPresent !== true)
+      || typeof row.enabled !== 'boolean' || typeof row.credentialPresent !== 'boolean'
+      || !(row.provider === 'meta' ? /^[1-9][0-9]{1,30}$/.test(row.destinationId) : row.provider === 'google' ? /^G-[A-Z0-9]{4,30}$/.test(row.destinationId)
+        : /^AW-[1-9][0-9]{1,19}\/[A-Za-z0-9_-]{1,80}$/.test(row.destinationId))) throw new Error('Current advertising configuration is unavailable.');
+    const meanings = ['pixel-read-access-not-event-acceptance','payload-only-api-secret-not-validated','local-format-only-not-provider-proof',
+      'public-tag-shape-only-no-provider-proof','credentials-unavailable','provider-validation-rejected','verification-outcome-unknown'];
+    return { id:row.id,provider:row.provider,destinationId:row.destinationId,mode:row.mode,credentialPresent:row.credentialPresent,enabled:row.enabled,
+      validationState:row.validationState,nativeVerified:false as const,checkedAt:typeof row.checkedAt === 'string' && Number.isFinite(Date.parse(row.checkedAt)) ? new Date(row.checkedAt).toISOString() : null,
+      verificationMeaning:meanings.includes(row.verificationMeaning) ? row.verificationMeaning : 'local-format-only-not-provider-proof' };
+  });
+  if (new Set(rows.map(row => row.provider)).size !== rows.length) throw new Error('Current advertising configuration is unavailable.');
+  return rows;
+}
+export async function saveTrackingDestination(storeId: string, input: TrackingDestinationInput, csrf: string, requester: Requester = request) {
+  const result = await requester<{ destination: unknown }>(storePath(storeId,'customer-tracking/destinations'),{ method:'POST',body:input,csrf });
+  return parseTrackingDestinations([result.destination])[0];
+}
+export async function verifyTrackingDestination(storeId: string, id: string, csrf: string, requester: Requester = request) {
+  const result = await requester<{ destination: unknown }>(storePath(storeId,`customer-tracking/destinations/${id}/verify`),{ method:'POST',body:{},csrf });
+  return parseTrackingDestinations([result.destination])[0];
+}
+export async function disconnectTrackingDestination(storeId: string, id: string, csrf: string, requester: Requester = request) {
+  const result = await requester<{ disconnected: boolean; nativeVerified: false }>(storePath(storeId,`customer-tracking/destinations/${id}/disconnect`),{ method:'POST',body:{},csrf });
+  if (result?.disconnected !== true || result.nativeVerified !== false) throw new Error('Disconnect was not confirmed.');
+  return result;
 }

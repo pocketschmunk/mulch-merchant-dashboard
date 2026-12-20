@@ -148,7 +148,7 @@ export function createCustomerUpsellsRepository(pool) {
  */
 export function createCustomerUpsells({ pool, env = {}, models, shopify, merchantOnboarding, entitlements,
   shopperCheckout, shopperOrders, shopperAuthority, retentionProvider: suppliedRetention, upsellsRepository, provider,
-  customers, subscriptionProvider, upsellsProvider } = {}) {
+  customers, subscriptionProvider, upsellsProvider, review, retentionRuntime } = {}) {
   const settings = Object.freeze({ ...env });
   const repo = upsellsRepository ?? createCustomerUpsellsRepository(pool);
   const authority = shopperAuthority ?? (pool?.query && models?.storeRow && entitlements?.access
@@ -156,7 +156,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
   const key = settings.PAYLOAD_ENCRYPTION_KEY;
   const configured = settings.MULCH_CUSTOMER_UPSELLS_ENABLED === 'yes' && /^[a-fA-F0-9]{64}$/.test(key || '')
     && !/^0{64}$/.test(key) && !!authority?.withStore && !!models?.storeRow;
-  const extensions = upsellsProvider ?? createCustomerUpsellsProvider({ pool, env: settings, models, customers, shopperCheckout, provider, subscriptionProvider });
+  const extensions = upsellsProvider ?? createCustomerUpsellsProvider({ pool, env: settings, models, customers, shopperCheckout, provider, subscriptionProvider, authority, review, retentionRuntime });
   const retentionProvider = suppliedRetention ?? extensions.retentionProvider;
   const savedConfigured = () => configured && extensions?.savedMethodConfigured === true
     && ['authorizeSavedMethod', 'paySavedMethod'].every(name => typeof extensions[name] === 'function');
@@ -191,7 +191,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
         savedCardRequiresPreviouslyGrantedAuthorization: true, savedCardRequiresGenuineBuyerSignInAndCsrf: true },
       retention: { available: false, configured: !!(schemaReady && row.plan === 'premium' && retentionConfigured()), requiresCancellationIntent: true,
         localControlled: retentionProvider?.localControlled === true, nativeMembershipsSupported: false,
-        discountsConfigured: typeof shopperCheckout?.quoteControlledRetention === 'function' },
+        discountsConfigured: extensions?.retention?.configured === true },
       message: 'Each offer requires current exact-store catalog, payment/customer capability and explicit acceptance. Configuration is not native verification.' };
   }
   async function resource(row, offerId, expectedVersion, client) {
@@ -369,7 +369,8 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
               ...(savedMethod ? { savedMethod } : {}) };
             childId = created.id;
           } else {
-            const quote = await retentionProvider.quoteRetention(cancellation, { discountPercent: p.terms.discountPercent });
+            const quote = await retentionProvider.quoteRetention(cancellation, { discountPercent: p.terms.discountPercent,
+              ...(retentionProvider.localControlled === true ? { offerId: p.offer_id, offerVersion: p.offer_version, publicationId: p.id } : {}) });
             if (typeof quote?.id !== 'string' || quote.id.length > 200 || !quote.id || typeof quote.terms !== 'string'
               || !quote.terms || quote.terms.length > 2000 || !Number.isFinite(time(quote.expiresAt)) || time(quote.expiresAt) <= Date.now()) changed();
             prepared = { intent: cancellation, customerToken: bearer, quote, terms: p.terms };
@@ -386,12 +387,18 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
         return present(record);
     });
   }
-  async function authorizeAcceptance(id, bearer) {
+  async function authorizeAcceptance(id, bearer, req) {
     uuid(id); await ready();
     const row = await repo.get(id);
     if (typeof bearer !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(bearer) || !row
-      || !sameHash(sha(bearer), row.capability_hash) || !Number.isFinite(time(row.capability_expires_at))
-      || time(row.capability_expires_at) <= Date.now()) hidden();
+      || !sameHash(sha(bearer), row.capability_hash) || !Number.isFinite(time(row.capability_expires_at))) hidden();
+    if (time(row.capability_expires_at) <= Date.now()) {
+      // An accepted one-next-cycle agreement outlives its 15-minute quote. Only
+      // the same signed-in buyer can read its later receipt; expired offers never submit.
+      if (row.kind !== 'retention' || !row.submission_started_at || retentionProvider.localControlled !== true
+        || typeof extensions?.customerSession !== 'function') hidden();
+      await extensions.customerSession(req, row, open(row).intent.customerId);
+    }
     await ready(row.kind); return row;
   }
   async function child(row, prepared) {
@@ -427,6 +434,8 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     } else if (prepared) {
       result.terms = prepared.quote.terms; result.discountPercent = prepared.terms.discountPercent;
       result.localControlled = prepared.quote.localControlled === true;
+      if (result.localControlled) { result.retentionTermsHash = prepared.quote.termsHash; result.retentionPricing = prepared.quote.pricing;
+        result.acceptance.expiresAt = new Date(Math.min(time(row.capability_expires_at), time(prepared.quote.expiresAt))).toISOString(); }
       result.message = result.localControlled ? 'Explicit acceptance records a next-renewal-only controlled retention adjustment. Pending does not mean discounted or paid; success requires matched captured payment and immutable Shopify order receipts. No charge or plan change is performed now.'
         : 'Only explicit acceptance applies this discount to the bound subscription cancellation intent. No charge, refund or automatic discount is performed.';
     }
@@ -442,7 +451,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     return extensions.authorizeSavedMethod(req, { row: originalRow, proof, snapshot }, prepared.savedMethod);
   }
   async function read(id, bearer, req) {
-    const row = await authorizeAcceptance(id, bearer);
+    const row = await authorizeAcceptance(id, bearer, req);
     if (row.payment_mode === 'saved_card') await verifySavedBuyer(row, open(row), req);
     if (!row.submission_started_at || ['succeeded', 'failed', 'review'].includes(row.state)) return present(row,
       row.kind === 'post_purchase' && row.submission_started_at ? await shopperCheckout.get(row.child_checkout_id, open(row).childToken) : undefined);
@@ -476,9 +485,9 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     return result.status;
   }
   async function accept(id, bearer, input, req) {
-    let row = await authorizeAcceptance(id, bearer);
+    let row = await authorizeAcceptance(id, bearer, req);
     const savedCard = row.kind === 'post_purchase' && row.payment_mode === 'saved_card';
-    const fields = row.kind === 'post_purchase' ? ['accepted', 'consentVersion', 'expectedGrossMinor', ...(savedCard ? [] : ['confirmationToken'])] : ['accepted', 'consentVersion'];
+    const fields = row.kind === 'post_purchase' ? ['accepted', 'consentVersion', 'expectedGrossMinor', ...(savedCard ? [] : ['confirmationToken'])] : ['accepted', 'consentVersion', ...(retentionProvider.localControlled === true ? ['expectedGrossMinor', 'retentionTermsHash'] : [])];
     object(input, fields, fields);
     if (input.accepted !== true || input.consentVersion !== CUSTOMER_UPSELLS_CONSENT_VERSION) fail('customer_consent_required', 'Explicit acceptance of this additional purchase or retention offer is required.', 400);
     const prepared = open(row);
@@ -491,6 +500,8 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
       tokenHash = savedCard ? null : sha(input.confirmationToken);
       if (savedCard) await verifySavedBuyer(row, prepared, req);
     }
+    if (row.kind === 'retention' && retentionProvider.localControlled === true
+      && (input.expectedGrossMinor !== prepared.quote.pricing?.grossMinor || input.retentionTermsHash !== prepared.quote.termsHash)) changed();
     const consentHash = fingerprint({ ...input, confirmationToken: tokenHash, acceptanceId: id, publicationId: row.publication_id,
       paymentMode: prepared.paymentMode ?? 'confirmation_token', ...(savedCard ? { savedAuthorizationHash: fingerprint(prepared.savedMethod) } : {}) });
     if (row.submission_started_at) {
@@ -535,6 +546,10 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
         if (fresh?.id !== prepared.intent.id || fresh.customerId !== prepared.intent.customerId || fresh.subscriptionId !== prepared.intent.subscriptionId
           || fresh.status !== 'cancellation_requested' || time(fresh.expiresAt) <= Date.now()) hidden();
         sameBinding(intentBinding(fresh), row);
+        if (retentionProvider.localControlled === true) {
+          if (typeof retentionProvider.validateRetention !== 'function') unavailable();
+          await retentionProvider.validateRetention(fresh, prepared.quote);
+        }
         await authority.withStore(row.store_id, async context => {
           sameBinding(binding(context), row);
           if (context.row.plan !== 'premium') fail('premium_required', 'Customer subscription retention requires Premium.', 403);
@@ -546,7 +561,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
           const marked = await repo.start(id, consentHash, null, client); if (!marked) changed();
           try {
             await retentionProvider.acceptRetention(fresh, { quoteId: prepared.quote.id, discountPercent: prepared.terms.discountPercent,
-              accepted: true, idempotencyKey: `mulch-retention-${id}`, ...(retentionProvider.localControlled === true ? { quote: prepared.quote } : {}) });
+              accepted: true, idempotencyKey: `mulch-retention-${id}`, ...(retentionProvider.localControlled === true ? { quote: prepared.quote, termsHash: input.retentionTermsHash, expectedGrossMinor: input.expectedGrossMinor } : {}) });
             await repo.result(id, 'pending', { issue: 'provider_verification_pending' }, client);
           } catch { await repo.result(id, 'unknown', { issue: 'retention_outcome_unknown' }, client); }
         });
@@ -577,7 +592,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
           if (typeof extensions?.customerSession !== 'function') hidden();
           let row, expectedSubject;
           if (resourceName === 'acceptances') {
-            row = await authorizeAcceptance(id, req.headers['x-mulch-upsell-token']);
+            row = await authorizeAcceptance(id, req.headers['x-mulch-upsell-token'], req);
             const prepared = open(row);
             if (row.payment_mode === 'saved_card') expectedSubject = (await verifySavedBuyer(row, prepared, req)).subject;
             else if (row.kind === 'retention' && retentionProvider.localControlled === true) expectedSubject = prepared.intent.customerId;
@@ -632,6 +647,6 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     }
   }
   return Object.freeze({ configured, handle, status, publish, offers, prepare, accept, read,
-    retentionForCycle: extensions.retentionForCycle, isPublicPath: isCustomerUpsellsPublicPath });
+    retention: extensions.retention, retentionForCycle: extensions.retentionForCycle, isPublicPath: isCustomerUpsellsPublicPath });
 }
 export default createCustomerUpsells;

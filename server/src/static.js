@@ -6,7 +6,7 @@ import elementsDirectives from './shopper-elements-csp.json' with { type: 'json'
 
 const DEFAULT_DIST = fileURLToPath(new URL('../../client/dist/', import.meta.url));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
-export function securityHeaders(res, env, shopper = false) {
+export function securityHeaders(res, env, shopper = false, trackingPage = false) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -14,8 +14,16 @@ export function securityHeaders(res, env, shopper = false) {
   // Generated from @whop/elements1.10.0 contentSecurityPolicy().directives.
   // Card-only configuration is enforced by the shopper SDK and server token check.
   const sources = directive => elementsDirectives[directive].join(' ');
+  // First-party CMP code (not inline snippets) loads tags only after explicit
+  // purpose/browser consent. These sources permit transport, not consent/proof.
+  // https://developers.google.com/tag-platform/security/guides/csp
+  const tracking = trackingPage && env.MULCH_CUSTOMER_TRACKING_ENABLED === 'yes'
+    && env.MULCH_TRACKING_CAPI_ENABLED === 'yes' && env.MULCH_TRACKING_CAPI_APPROVED === 'yes';
+  const scripts = tracking ? ' https://connect.facebook.net https://www.googletagmanager.com https://www.googleadservices.com https://www.google.com' : '';
+  const connections = tracking ? ' https://www.facebook.com https://www.googletagmanager.com https://www.google-analytics.com https://region1.google-analytics.com https://www.google.com https://www.googleadservices.com https://googleads.g.doubleclick.net https://stats.g.doubleclick.net https://ad.doubleclick.net https://pagead2.googlesyndication.com' : '';
+  const frames = tracking ? ' https://www.googletagmanager.com' : '';
   res.setHeader('Content-Security-Policy', shopper
-    ? `default-src 'self'; script-src 'self' ${sources('script-src')}; style-src 'self' 'unsafe-inline'; img-src 'self' https:; font-src 'self'; connect-src 'self' ${sources('connect-src')}; frame-src ${sources('frame-src')}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
+    ? `default-src 'self'; script-src 'self' ${sources('script-src')}${scripts}; style-src 'self' 'unsafe-inline'; img-src 'self' https:; font-src 'self'; connect-src 'self' ${sources('connect-src')}${connections}; frame-src ${sources('frame-src')}${frames}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
     : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https:; font-src 'self'; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   if (env.APP_ORIGIN?.startsWith('https://')) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
 }

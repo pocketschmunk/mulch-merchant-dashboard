@@ -6,6 +6,7 @@ import { paidOrderBinding, assertPaidOrderBinding } from './shopify-paid-order-a
 import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purgeShopPrivacy } from './shopify-privacy.js';
 import { createMerchantApps, merchantUse } from './shopify-merchant-apps.js';
 import { summarizeShopifySales } from './shopify-sales.js';
+import { createCustomerRefundNativeRecorder } from './customer-refunds-provider.js';
 
 const iso = value => value ? new Date(value).toISOString() : null;
 const safeMessages = new Set([
@@ -451,7 +452,14 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
           await check(); live();
           return appProvider.createOrder(shop, token, copied, deadline);
         };
-        const result = await work(Object.freeze({ shop, shopId: identity.id, deadline, read, createOrder }));
+        const recordExternalRefund = async command => {
+          live();
+          if (mutationUsed) fail('shopify_order_write_used', 'Only one native financial recording is permitted. Reconcile its original reference.', 409);
+          mutationUsed = true;
+          await check(); live();
+          return createCustomerRefundNativeRecorder({ shop, accessToken: token, deadline, checkOwnership: check }).recordExternalRefund(command);
+        };
+        const result = await work(Object.freeze({ shop, shopId: identity.id, deadline, read, createOrder, recordExternalRefund }));
         // Do not turn a definite created order into an unknown outcome merely
         // because ownership changes after Shopify has already returned success.
         if (!mutationUsed) await check();

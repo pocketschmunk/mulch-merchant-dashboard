@@ -2,13 +2,13 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { minor } from '@mulch/merchant-fees/src/policy.js';
 import { object, uuid, readBody, send, fail, errorResponse } from './security.js';
 import { CustomerTrackingRepository } from './customer-tracking-repository.js';
-import { createCustomerTrackingCapi, trackingProviderConsent } from './customer-tracking-capi.js';
+import { createCustomerTrackingCapi, trackingProviderConsent, validateTrackingDestination, createTrackingDestinationVault, trackingBrowserCommand } from './customer-tracking-capi.js';
 import { renderCustomerTrackingScript } from './customer-tracking-script.js';
 
 export const CUSTOMER_TRACKING_POLICY = 'mulch-tracking-2026-12-10';
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
-const PUBLIC_ROUTE = new RegExp(`^/api/tracking/stores/(${UUID})/(script\\.js|consent|events|revoke)$`, 'i');
-const PRIVATE_ROUTE = new RegExp(`^/api/stores/(${UUID})/customer-tracking(?:/(statistics))?$`, 'i');
+const PUBLIC_ROUTE = new RegExp(`^/api/tracking/stores/(${UUID})/(script\\.js|consent|events|revoke|receipt)$`, 'i');
+const PRIVATE_ROUTE = new RegExp(`^/api/stores/(${UUID})/customer-tracking(?:/(statistics|destinations)(?:/(${UUID})(?:/(verify|disconnect))?)?)?$`, 'i');
 export const isCustomerTrackingPublicPath = pathname => typeof pathname === 'string' && PUBLIC_ROUTE.test(pathname);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const time = value => new Date(value).getTime();
@@ -22,9 +22,12 @@ function exactOrigin(value) {
     && !/^(localhost|127\.|0\.|10\.|192\.168\.|169\.254\.|\[)/i.test(url.hostname) ? value : null; } catch { return null; }
 }
 function consentInput(input) {
-  object(input, ['requestId','policyVersion','analytics','googleAnalytics','metaAds','adUserData','adPersonalization'],
+  object(input, ['requestId','policyVersion','analytics','googleAnalytics','metaAds','adUserData','adPersonalization','googleAds','browserTags'],
     ['requestId','policyVersion','analytics','googleAnalytics','metaAds','adUserData','adPersonalization']);
   uuid(input.requestId);
+  if (input.browserTags !== undefined && typeof input.browserTags !== 'boolean') fail('invalid_input','Browser tags require an explicit boolean choice.');
+  if (input.googleAds !== undefined && typeof input.googleAds !== 'boolean') fail('invalid_input','Google Ads requires an explicit boolean choice.');
+  if (input.googleAds === true && input.adUserData !== true) fail('invalid_input','Google Ads requires advertising-data consent.');
   if (input.policyVersion !== CUSTOMER_TRACKING_POLICY || input.analytics !== true) fail('tracking_consent_required', 'Explicit acceptance of the current analytics policy is required.', 403);
   for (const key of ['googleAnalytics','metaAds','adUserData','adPersonalization']) if (typeof input[key] !== 'boolean') fail('invalid_input', 'Each tracking purpose requires an explicit boolean choice.');
   if (input.adPersonalization && !input.adUserData) fail('invalid_input', 'Advertising personalization requires advertising-data consent.');
@@ -89,10 +92,20 @@ export function verifiedTrackingPurchase(proof) {
  * gates before protected handle(...,{session,row}). No general auth bypass is exported.
  */
 export function createCustomerTracking({ pool, env = {}, models, storefront, shopperCheckout, provider,
-  secrets, repository: suppliedRepository } = {}) {
+  secrets, fetchImpl, repository: suppliedRepository } = {}) {
   const settings = Object.freeze({ ...env });
   const repository = suppliedRepository ?? new CustomerTrackingRepository(pool);
-  const capi = provider ?? createCustomerTrackingCapi({ env: settings, secrets });
+  const destinationVault = createTrackingDestinationVault(settings.PAYLOAD_ENCRYPTION_KEY);
+  const destinationSecrets = secrets ?? { async resolveTrackingDestination(target) {
+    if (!destinationVault || !(await repository.destinationsSchemaReady())) return null;
+    const rows = await repository.destinationRows(target.storeId);
+    const row = rows.find(value => value.provider === target.provider && value.destination_id === target.destinationId
+      && (!target.id || value.id === target.id) && value.enabled && (target.verification === true || ['local_valid','verified_read','payload_valid'].includes(value.validation_state)));
+    if (!row) return null;
+    return { ...target, approved: true, mode: row.mode, ...row.config,
+      ...(row.credentials_ciphertext ? { secret: destinationVault.open(row) } : {}) };
+  } };
+  const capi = provider ?? createCustomerTrackingCapi({ env: settings, secrets: destinationSecrets, fetchImpl });
   const appOrigin = exactOrigin(settings.APP_ORIGIN);
   const configured = settings.MULCH_CUSTOMER_TRACKING_ENABLED === 'yes' && !!appOrigin
     && /^[a-fA-F0-9]{64}$/.test(settings.MULCH_TRACKING_RATE_KEY || '') && !/^0{64}$/.test(settings.MULCH_TRACKING_RATE_KEY)
@@ -134,11 +147,30 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
     return queued;
   }
   async function record(repo, session, kind, eventKey, extra = {}) {
+    if (repo.ensureFunnel) await repo.ensureFunnel(session,kind,extra.checkout_id);
     const event = await repo.insertEvent({ id: randomUUID(), store_id: session.store_id, session_id: session.id,
       kind, source: kind === 'payment' ? 'verified-fee-ledger' : 'browser', event_key: eventKey,
       occurred_at: new Date().toISOString(), ...extra });
     if (!event) return { recorded: false, duplicate: true };
-    return { recorded: true, duplicate: false, queued: await queue(repo, event, session) };
+    return { recorded: true, duplicate: false, queued: await queue(repo, event, session),
+      ...(kind !== 'payment' ? { browserCommands: await browserCommands(repo,event,session) } : {}) };
+  }
+  async function browserCommands(repo, event, session) {
+    const commands = [];
+    if (session.browser_tags !== true || !repo.reserveBrowser || typeof capi?.canUseBrowser !== 'function') return commands;
+    for (const target of await repo.targets(event.store_id)) {
+      if (!trackingProviderConsent(target.provider,session)) continue;
+      let available = false;
+      try { available = await capi.canUseBrowser({ ...target,storeId:event.store_id }); } catch { /* No provider/configuration errors leak. */ }
+      if (!available) continue;
+      const current = repo.destination ? await repo.destination(event.store_id,target.id,true) : null;
+      if (repo.destination && (!current || current.disconnected_at || !current.enabled)) continue;
+      let command;
+      try { command = trackingBrowserCommand(target,event,session); } catch { continue; }
+      // SQL failures must roll back; never report a browser reservation that did not commit.
+      if (command && await repo.reserveBrowser(event,target)) commands.push({ ...command, expiresAt: new Date(Math.min(time(session.expires_at),Date.now()+30000)).toISOString() });
+    }
+    return commands;
   }
   async function consent(req, storeId, proof) {
     const input = consentInput(await readBody(req)); const capability = token(req);
@@ -152,9 +184,10 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
         ad_user_data: input.adUserData, ad_personalization: input.adPersonalization,
         user_agent: safeAgent(req, input), consent_at: new Date(now).toISOString(), expires_at: new Date(now + 86400000).toISOString() });
       if (!activeConsent(session)) fail('tracking_consent_expired', 'Renew consent with a new session capability.', 403);
-      await record(repo, session, 'session', `session:${session.id}`);
+      if (repo.saveAdsConsent) await repo.saveAdsConsent(session,input.googleAds === true,input.browserTags === true);
+      const result = await record(repo, session, 'session', `session:${session.id}`);
       await published(storeId, session);
-      return { sessionId: session.id, expiresAt: new Date(session.expires_at).toISOString(), policyVersion: CUSTOMER_TRACKING_POLICY, collection: 'first-party-consented' };
+      return { sessionId: session.id, expiresAt: new Date(session.expires_at).toISOString(), policyVersion: CUSTOMER_TRACKING_POLICY, collection: 'first-party-consented', browserCommands: result.browserCommands ?? [] };
     });
   }
   async function collect(req, storeId) {
@@ -165,7 +198,8 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
     if ((input.kind === 'cart' && Object.hasOwn(input,'checkoutId')) || (input.kind !== 'cart' && Object.hasOwn(input,'cartId'))) fail('invalid_input', 'Supply only the opaque identifier for this event kind.');
     const capability = token(req); await limited(req, storeId, 'events', 120);
     return repository.transaction(async repo => {
-      const session = await repo.sessionByToken(storeId, hash(capability));
+      let session = await repo.sessionByToken(storeId, hash(capability));
+      if (repo.adsConsent) session = await repo.adsConsent(session);
       if (!activeConsent(session) || req.headers.origin !== session.origin) fail('tracking_capability_required', 'An active consenting session on its exact origin is required.', 403);
       await published(storeId, session);
       if (input.kind !== 'cart') {
@@ -183,7 +217,8 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
   async function revoke(req, storeId) {
     object(await readBody(req), []); const capability = token(req);
     return repository.transaction(async repo => {
-      const session = await repo.sessionByToken(storeId, hash(capability));
+      let session = await repo.sessionByToken(storeId, hash(capability));
+      if (repo.adsConsent) session = await repo.adsConsent(session);
       // Revocation remains available after unpublish, paid-access expiry or consent expiry.
       if (!session || req.headers.origin !== session.origin) fail('tracking_capability_required', 'The original session capability and origin are required.', 403);
       await repo.revokeSession(session.id); return { revoked: true };
@@ -194,7 +229,7 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
     let available = !!configured && schemaReady;
     if (available) { try { await published(row.id); } catch { available = false; } }
     const destinations = [];
-    if (schemaReady) for (const target of await repository.targets(row.id)) {
+    if (schemaReady) for (const target of (await repository.targets(row.id)).filter(value => value.provider !== 'google_ads' && value.mode !== 'browser')) {
       const bound = { ...target, storeId: row.id }; let diagnostic = { ready: false, issue: 'credentials_unavailable' };
       try {
         if (typeof capi?.diagnose === 'function') diagnostic = await capi.diagnose(bound);
@@ -207,13 +242,15 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
         protocol: target.provider === 'meta' ? 'meta-conversions-api' : 'ga4-measurement-protocol',
         receiptMeaning: target.provider === 'meta' ? 'provider-event-acceptance-not-attribution' : 'http-receipt-not-validation-or-reporting' });
     }
-    return { implemented: true, nativeVerified: false, firstParty: { available, schemaReady,
+    const destinationSchemaReady = typeof repository.destinationsSchemaReady === 'function' && await repository.destinationsSchemaReady();
+    const configuration = destinationSchemaReady ? await destinationConfiguration(row) : [];
+    return { implemented: true, nativeVerified: false, destinationSchemaReady, configuration, credentialStorageReady: !!destinationVault, firstParty: { available, schemaReady,
       ...(!available ? { reason: 'Tracking is disabled, its exact-store authority is absent, or migration 013 is not installed.' } : {}) },
       policyVersion: CUSTOMER_TRACKING_POLICY, destinations, delivery: schemaReady ? await repository.deliveryStatistics(row.id) : [],
       receiptMeaning: 'received is transport/provider acceptance, not attributed analytics reporting',
       deliveryPolicy: { unknownOutcomeReplay: false, metaMaximumAttempts: 5, googleMaximumAttempts: 1,
         googleDestination: 'GA4 only; not a Google Ads conversion action', googleRevenue: 'Net goods value only with verified item prices; tax-inclusive or order-discounted receipts without net allocation are count-only' },
-      scriptPath: `/api/tracking/stores/${row.id}/script.js`, retention: 'Consent expires after 24 hours; no cookies, contact details or addresses are collected.' };
+      scriptPath: `/api/tracking/stores/${row.id}/script.js`, retention: 'Consent expires after 24 hours; Mulch collects no contact details or addresses; consented provider browser tags may use cookies.' };
   }
   async function statistics(row, period = '30d') {
     await ready(); const days = { '7d': 7, '30d': 30, '90d': 90 }[period];
@@ -268,16 +305,22 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
           if (!purchase || proof.checkout_id !== event.checkout_id || proof.store_id !== job.store_id || proof.payment_id !== event.payment_id
             || proof.gross_minor !== event.gross_minor || proof.fee_minor !== event.fee_minor || time(proof.counted_at) !== time(event.occurred_at)
             || event.source !== 'verified-fee-ledger'
-            || JSON.stringify(purchase.items.map(({ variantId, quantity }) => ({ variantId, quantity }))) !== JSON.stringify(event.items)) {
+            || JSON.stringify(purchase.items.map(({ variantId, quantity }) => ({ variantId, quantity }))) !== JSON.stringify(event.items?.map(({variantId,quantity}) => ({variantId,quantity})))) {
             await repo.finishJob(job.id, 'rejected', 'provider_rejected'); return;
           }
           event = { ...event, ...purchase };
         }
         try { await published(job.store_id, session); } catch { await repo.finishJob(job.id, 'cancelled', 'publication_unavailable'); return; }
-        const target = { provider: job.provider, destinationId: job.destination_id, storeId: job.store_id };
+        const target = { provider: job.provider, destinationId: job.destination_id, storeId: job.store_id, ...(job.destination_record_id ? { id: job.destination_record_id } : {}) };
         const currentTargets = await repo.targets(job.store_id);
-        if (!currentTargets.some(value => value.provider === target.provider && value.destinationId === target.destinationId)
+        if (!currentTargets.some(value => value.provider === target.provider && value.destinationId === target.destinationId
+            && (!value.id || value.id === job.destination_record_id))
           || !(await capi.canSend(target))) { await repo.finishJob(job.id, 'cancelled', 'destination_unavailable'); return; }
+        // Disconnect/replacement waits for an already-started delivery; no send may begin after it returns.
+        if (repo.destination && target.id) {
+          const original = await repo.destination(job.store_id,target.id,true);
+          if (!original || original.disconnected_at || !original.enabled || !['local_valid','verified_read','payload_valid'].includes(original.validation_state)) { await repo.finishJob(job.id,'cancelled','destination_unavailable'); return; }
+        }
         let outcome;
         try { outcome = await capi.send(target, event, session); }
         catch { outcome = { state: 'unknown', issue: 'provider_unknown' }; }
@@ -291,6 +334,61 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
       processed += 1;
     }
     return { processed };
+  }
+  function publicDestination(row) {
+    return { id: row.id, provider: row.provider, destinationId: row.destination_id, mode: row.mode,
+      credentialPresent: !!row.credentials_ciphertext, enabled: row.enabled === true && !row.disconnected_at,
+      validationState: row.validation_state, checkedAt: row.checked_at ? new Date(row.checked_at).toISOString() : null,
+      nativeVerified: false, verificationMeaning: row.validation_state === 'verified_read' ? 'pixel-read-access-not-event-acceptance'
+        : row.validation_state === 'payload_valid' ? 'payload-only-api-secret-not-validated' : 'local-format-only-not-provider-proof' };
+  }
+  async function destinationConfiguration(row) {
+    return (await repository.destinationRows(row.id,row.owner_id)).map(publicDestination);
+  }
+  async function destinationMutation(req,row, id, action) {
+    if (!destinationVault || !(await repository.destinationsSchemaReady())) fail('tracking_configuration_unavailable','Destination configuration requires installed migration 028 and the existing payload encryption key.',503);
+    if (req.headers.origin !== settings.APP_ORIGIN || typeof req.headers['x-csrf-token'] !== 'string' || !req.headers['x-csrf-token']) fail('csrf_invalid','Use the existing authenticated application CSRF API.',403);
+    await repository.rateLimit(hash(`tracking-destination:${row.id}:${row.owner_id}`),60,60);
+    if (!id) {
+      const input = validateTrackingDestination(await readBody(req));
+      const value = { id: randomUUID(), store_id: row.id, owner_id: row.owner_id, request_id: input.requestId,
+        provider: input.provider, destination_id: input.destinationId, mode: input.mode, config: input.config,
+        config_hash: destinationVault.fingerprint(input) };
+      value.credentials_ciphertext = input.secret ? destinationVault.seal(input.secret,value) : null;
+      return repository.transaction(async repo => {
+        const saved = await repo.saveDestination(value); await models.storeRow(row.owner_id,row.id);
+        return { destination: publicDestination(saved), nativeVerified: false };
+      });
+    }
+    object(await readBody(req), []);
+    return repository.transaction(async repo => {
+      const target = await repo.destination(row.id,id,true);
+      if (!target || target.owner_id !== row.owner_id) fail('not_found','Destination not found.',404);
+      if (action === 'disconnect') { const result = await repo.disconnectDestination(row.id,id); await models.storeRow(row.owner_id,row.id); return result; }
+      if (action !== 'verify' || target.disconnected_at) fail('not_found','Destination operation not found.',404);
+      const result = await capi.verify({ id: target.id, provider: target.provider, destinationId: target.destination_id, storeId: row.id });
+      await repo.verification(row.id,id,result.state); await models.storeRow(row.owner_id,row.id);
+      return { destination: { ...publicDestination(target), validationState: result.state, verificationMeaning: result.meaning }, nativeVerified: false };
+    });
+  }
+  async function browserReceipt(req,storeId) {
+    const input = object(await readBody(req),['checkoutId'],['checkoutId']); uuid(input.checkoutId);
+    const access = token(req), checkoutToken = req.headers['x-mulch-checkout-token']; await limited(req,storeId,'receipt',60);
+    return repository.transaction(async repo => {
+      let session = await repo.sessionByToken(storeId,hash(access)); if (repo.adsConsent) session = await repo.adsConsent(session);
+      if (!activeConsent(session) || req.headers.origin !== session.origin) fail('tracking_capability_required','Active original consenting session required.',403);
+      await published(storeId,session);
+      if (typeof shopperCheckout?.authorize !== 'function' || typeof checkoutToken !== 'string') fail('tracking_checkout_unavailable','Genuine buyer checkout access is required.',403);
+      const checkout = await shopperCheckout.authorize(input.checkoutId,checkoutToken), binding = await repo.checkoutBinding(input.checkoutId);
+      if (checkout?.id !== input.checkoutId || checkout.store_id !== storeId || binding?.session_id !== session.id || binding?.store_id !== storeId) fail('tracking_checkout_mismatch','Original checkout consent binding required.',403);
+      const event = await repo.checkoutEvent(input.checkoutId,'payment'), proof = await repo.verifiedPayment(input.checkoutId), purchase = verifiedTrackingPurchase(proof);
+      if (!event || !purchase || event.session_id !== session.id || proof.store_id !== storeId || proof.payment_id !== event.payment_id
+        || proof.gross_minor !== event.gross_minor || proof.fee_minor !== event.fee_minor || time(proof.counted_at) !== time(event.occurred_at)
+        || event.source !== 'verified-fee-ledger'
+        || JSON.stringify(purchase.items.map(({variantId,quantity}) => ({variantId,quantity}))) !== JSON.stringify(event.items?.map(({variantId,quantity}) => ({variantId,quantity})))) return { recorded: false,reason: 'payment_unverified',browserCommands: [] };
+      const commands = await browserCommands(repo,{...event,...purchase},session); await published(storeId,session);
+      return { recorded: commands.length > 0, browserCommands: commands, nativeVerified: false };
+    });
   }
   async function handle(req, res, url, context = {}) {
     const publicMatch = PUBLIC_ROUTE.exec(url.pathname); const protectedMatch = PRIVATE_ROUTE.exec(url.pathname);
@@ -315,20 +413,23 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
           res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(script); return true;
         }
         if (req.method !== 'POST' || action === 'script.js') fail('not_found', 'Tracking route not found.', 404);
-        send(res, 200, action === 'consent' ? await consent(req, storeId, proof) : action === 'events' ? await collect(req, storeId) : await revoke(req, storeId)); return true;
+        send(res, 200, action === 'consent' ? await consent(req, storeId, proof) : action === 'events' ? await collect(req, storeId) : action === 'receipt' ? await browserReceipt(req,storeId) : await revoke(req, storeId)); return true;
       }
-      const [, storeId, section] = protectedMatch;
-      if (req.method !== 'GET') fail('not_found', 'Tracking route not found.', 404);
+      const [, storeId, section, destinationId, destinationAction] = protectedMatch;
+      if (section !== 'destinations' && destinationId) fail('not_found','Tracking route not found.',404);
+      if (req.method !== 'GET' && !(section === 'destinations' && req.method === 'POST')) fail('not_found', 'Tracking route not found.', 404);
       if (!context.session?.user || !context.row || context.row.id !== storeId || context.row.owner_id !== context.session.user.id
         || typeof models?.storeRow !== 'function') fail('unauthenticated', 'The existing paid-owned merchant context is required.', 401);
       const row = await models.storeRow(context.session.user.id, storeId);
-      for (const key of url.searchParams.keys()) if (!section || key !== 'period') fail('invalid_input', 'Only the statistics period query is supported.');
+      for (const key of url.searchParams.keys()) if (section !== 'statistics' || key !== 'period') fail('invalid_input', 'Only the statistics period query is supported.');
       if (url.searchParams.getAll('period').length > 1) fail('invalid_input', 'Supply one statistics period.');
-      const result = section ? await statistics(row, url.searchParams.get('period') || '30d') : await status(row);
+      const result = section === 'destinations' ? req.method === 'GET' && !destinationId ? { destinations: await destinationConfiguration(row), nativeVerified: false }
+        : req.method === 'POST' ? await destinationMutation(req,row,destinationId,destinationAction) : (() => { fail('not_found','Destination route not found.',404); })()
+        : section === 'statistics' ? await statistics(row, url.searchParams.get('period') || '30d') : await status(row);
       await models.storeRow(context.session.user.id, storeId); send(res, 200, result); return true;
     } catch (error) { errorResponse(res, error); return true; }
   }
-  return Object.freeze({ configured: !!configured, handle, status, statistics, recordPaymentCompletion, dispatchOutbox,
+  return Object.freeze({ configured: !!configured, handle, status, statistics, destinationConfiguration, recordPaymentCompletion, dispatchOutbox,
     schemaReady: () => repository.schemaReady(), isPublicPath: isCustomerTrackingPublicPath });
 }
 export default createCustomerTracking;

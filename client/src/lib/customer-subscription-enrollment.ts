@@ -4,7 +4,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const TOKEN = /^[A-Za-z0-9_-]{16,512}$/;
 export type EnrollmentRoute = { checkoutId: string; offerId: string };
 export type EnrollmentSession = { signedIn: boolean; csrf: string; setupId?: string };
-export type EnrollmentTerms = { storeId: string; title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string; trialDays: number; discountPercent: number; quantity: number };
+export type EnrollmentDeliveryPolicy = { version: 1; kind: 'requested-dispatch'; anchor: 'renewal-due-at'; leadDays: number; promisedArrival: false };
+export type EnrollmentTerms = { storeId: string; title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string; trialDays: number; discountPercent: number; quantity: number; deliveryPolicy?: EnrollmentDeliveryPolicy };
 export type SetupState = { setupId: string; termsHash: string; status: string; nativeSetupIntentId?: string; clientSecret?: string };
 export type SubscriptionState = { id: string; state: string; nextRenewalAt?: string | null; trialEndsAt?: string | null };
 const invalid = () => new Error('Customer enrollment could not be verified. Contact the merchant; do not submit another payment.');
@@ -82,7 +83,12 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
       const trialDays=v.terms.trialDays??0,discountPercent=v.terms.discountPercent??0,quantity=v.terms.quantity??1;
       if(typeof trialDays!=='number'||!Number.isSafeInteger(trialDays)||trialDays<0||trialDays>90||typeof discountPercent!=='number'||!Number.isFinite(discountPercent)||discountPercent<0||discountPercent>100||!/^\d+(?:\.\d{1,2})?$/.test(String(discountPercent))||typeof quantity!=='number'||!Number.isSafeInteger(quantity)||quantity<1||quantity>20)throw invalid();
       if(trialDays>0&&(v.terms.trialChargeMinor!=='0'||v.terms.trialCreatesOrder!==false||v.terms.firstPayment!=='saved-card-after-trial'))throw invalid();
-      return{storeId:v.terms.storeId,title:v.terms.title,cadence:String(v.terms.cadence),grossMinor:String(v.terms.grossMinor),taxMinor:String(v.terms.taxMinor),shippingMinor:String(v.terms.shippingMinor),termsHash:v.termsHash,trialDays,discountPercent,quantity};
+      const policy=v.terms.deliveryPolicy;
+      if(policy!==undefined&&(!record(policy)||Object.keys(policy).some(k=>!['version','kind','anchor','leadDays','promisedArrival'].includes(k))
+        ||policy.version!==1||policy.kind!=='requested-dispatch'||policy.anchor!=='renewal-due-at'||policy.promisedArrival!==false
+        ||typeof policy.leadDays!=='number'||!Number.isSafeInteger(policy.leadDays)||policy.leadDays<1||policy.leadDays>90))throw invalid();
+      return{storeId:v.terms.storeId,title:v.terms.title,cadence:String(v.terms.cadence),grossMinor:String(v.terms.grossMinor),taxMinor:String(v.terms.taxMinor),shippingMinor:String(v.terms.shippingMinor),termsHash:v.termsHash,trialDays,discountPercent,quantity,
+        ...(policy===undefined?{}:{deliveryPolicy:policy as EnrollmentDeliveryPolicy})};
     },
     async save(input:{requestId:string;termsHash:string;confirmationToken:string;accepted:boolean;allowOffSession:boolean},signal:AbortSignal){if(input.accepted!==true||input.allowOffSession!==true||!UUID.test(input.requestId)||!/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken))throw invalid();return setup(await request(auth+'/setup','POST',signal,input));},
     async setup(id:string,signal:AbortSignal){if(!UUID.test(id))throw invalid();return setup(await request(`/api/customer-auth/setups/${id}`,'GET',signal));},

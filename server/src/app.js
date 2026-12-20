@@ -60,7 +60,11 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       return result;
     } });
   shopperCheckout = suppliedShopperCheckout ?? createShopperCheckout({ pool, models, authority: shopperAuthority,
-    review: shopperReview, provider: shopperProvider, completion: shopperCompletion, orderWriteback: shopperOrders, env });
+    review: shopperReview, provider: shopperProvider, completion: shopperCompletion, orderWriteback: shopperOrders, env,
+    retentionPricing: input => {
+      if (!productRuntimes?.retention?.resolvePricing) fail('customer_retention_unavailable', 'Accepted retention pricing is unavailable.', 503);
+      return productRuntimes.retention.resolvePricing(input);
+    } });
   productRuntimes = createProductRuntimes({ pool, env, models, shopify, merchantOnboarding, provider: shopperProvider,
     shopperCheckout, shopperOrders, entitlements, authority: shopperAuthority, review: shopperReview,
     completion: shopperCompletion, adapters: runtimeAdapters });
@@ -76,7 +80,9 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const server = createServer(async (req, res) => {
     const shopperPage = /^\/(?:checkout\/(?:store|shopper)|customer-offers\/(?:checkouts|cancellation-intents|acceptances))\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
     const enrollmentPage = /^\/customer-subscriptions\/checkouts\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/offers\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
-    securityHeaders(res, env, shopperPage || enrollmentPage);
+    const portalPage = /^\/customer-portal\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
+    const trackingPage = /^\/checkout\/(?:store|shopper)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test((req.url || '').split(/[?#]/)[0]);
+    securityHeaders(res, env, shopperPage || enrollmentPage || portalPage, trackingPage);
     try {
       const url = new URL(req.url, 'http://application.invalid');
       const pathname = url.pathname;

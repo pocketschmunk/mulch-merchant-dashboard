@@ -2,9 +2,10 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { AppError, fail, object, readBody, send, text, uuid } from './security.js';
 import { premium } from './validation.js';
+import { customerDeliveryAddress } from './customer-future-deliveries.js';
 
 export const CUSTOMER_PORTAL_POLICY = 'mulch-customer-portal-2026-12-10';
-const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|sign-in-start|sign-in-session|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}|payment-method|payment-method\/consent))$/i;
+const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|sign-in-start|sign-in-session|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}(?:\/quote)?|payment-method|payment-method\/consent|payment-method\/setup|payment-method\/setups\/[0-9a-f-]{36}\/complete))$/i;
 const MERCHANT = /^\/api\/stores\/([0-9a-f-]{36})\/customer-portal(?:\/(access-links|revoke))?$/i;
 export function isCustomerPortalPublicPath(pathname) { return typeof pathname === 'string' && PUBLIC.test(pathname); }
 export const matchesCustomerPortalPublic = isCustomerPortalPublicPath;
@@ -240,6 +241,8 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     return { id: value.id, subscriptionId, state: value.state, version: value.version, deliveryAt,
       editable: !immutable && value.dateEditable !== false, address: value.address ? address(value.address) : null,
       addressEditable: !immutable && value.addressEditable !== false,
+      ...(value.addressSummary ? { addressSummary: { country: text(value.addressSummary.country, 'Country', 2),
+        state: text(value.addressSummary.state ?? '', 'State', 100, true), postalCode: text(value.addressSummary.postalCode ?? '', 'Postal code', 32, true) } } : {}),
       ...(value.addressEditable === false ? { addressReason: 'Address changes require fresh tax/shipping pricing and consent to changed totals; no address or amount will change here.' } : {}) };
   }
   function address(input) {
@@ -276,10 +279,19 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
       // billed/past. Reconciliation never infers success from live editability.
       if (delivery.version <= action.expected_version) unavailable();
       const command = { requestId: action.request_id, confirmed: true, expectedVersion: action.expected_version, deliveryAt: delivery.deliveryAt };
-      const confirmed = [command, { ...command, address: delivery.address }].some(candidate =>
+      const candidates = [command, { ...command, address: delivery.address }];
+      if (value.acceptance) {
+        const acceptance = value.acceptance;
+        uuid(acceptance.proposalId);
+        if (!/^(0|[1-9][0-9]{0,15})$/.test(acceptance.acceptedTotalMinor ?? '') || !/^[a-f0-9]{64}$/.test(acceptance.acceptedQuoteHash ?? '')
+          || value.acceptedPrices?.grossMinor !== acceptance.acceptedTotalMinor || value.chargePerformed !== false) unavailable();
+        candidates.push({ requestId: action.request_id, confirmed: true, expectedVersion: action.expected_version,
+          proposalId: acceptance.proposalId, acceptedTotalMinor: acceptance.acceptedTotalMinor, acceptedQuoteHash: acceptance.acceptedQuoteHash });
+      }
+      const confirmed = candidates.some(candidate =>
         hash(JSON.stringify(canonical({ subscriptionId: action.subscription_id, type: 'delivery', deliveryId: action.delivery_id, command: candidate }))) === action.request_hash);
       if (!confirmed) unavailable();
-      return { delivery };
+      return { delivery, ...(value.acceptance ? { acceptedPrices: value.acceptedPrices, chargePerformed: false } : {}) };
     }
     const subscription = subscriptionDTO(value.subscription, scope, action.subscription_id);
     if ((action.type === 'cancel' && subscription.cancelAtPeriodEnd !== true)
@@ -288,13 +300,21 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
   }
   async function perform(req, scope, subscriptionId, type, deliveryId) {
     const input = await readBody(req);
-    object(input, type === 'delivery' ? ['requestId', 'confirmed', 'expectedVersion', 'address', 'deliveryAt'] : ['requestId', 'confirmed'],
-      type === 'delivery' ? ['requestId', 'confirmed', 'expectedVersion', 'deliveryAt'] : ['requestId', 'confirmed']);
+    object(input, type === 'delivery' ? ['requestId', 'confirmed', 'expectedVersion', 'address', 'deliveryAt', 'proposalId', 'acceptedTotalMinor', 'acceptedQuoteHash'] : ['requestId', 'confirmed'],
+      type === 'delivery' ? ['requestId', 'confirmed', 'expectedVersion'] : ['requestId', 'confirmed']);
     uuid(input.requestId);
     if (input.confirmed !== true) fail('portal_confirmation_required', 'Explicitly confirm this subscription action.');
     let command = { requestId: input.requestId, confirmed: true };
     if (type === 'delivery') {
       if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1 || input.expectedVersion >= 2147483647) fail('invalid_input', 'A current delivery version is required.');
+      if (input.proposalId !== undefined) {
+        uuid(input.proposalId);
+        if (input.address !== undefined || input.deliveryAt !== undefined || !/^(0|[1-9][0-9]{0,15})$/.test(input.acceptedTotalMinor ?? '')
+          || !/^[a-f0-9]{64}$/.test(input.acceptedQuoteHash ?? '')) fail('portal_delivery_consent_required', 'Accept the exact quoted total and hash without changing the proposal.', 409);
+        command = { ...command, expectedVersion: input.expectedVersion, proposalId: input.proposalId,
+          acceptedTotalMinor: input.acceptedTotalMinor, acceptedQuoteHash: input.acceptedQuoteHash };
+      } else {
+      if (input.acceptedTotalMinor !== undefined || input.acceptedQuoteHash !== undefined) fail('invalid_input', 'A proposal is required for quoted acceptance.');
       if (typeof input.deliveryAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(input.deliveryAt)
         || !Number.isFinite(Date.parse(input.deliveryAt))) fail('invalid_input', 'Delivery must be a valid UTC date and time.');
       const deliveryAt = new Date(input.deliveryAt).toISOString();
@@ -302,6 +322,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         fail('invalid_input', 'Delivery must be an exact valid UTC calendar date and time.');
       command = { ...command, expectedVersion: input.expectedVersion,
         ...(input.address !== undefined ? { address: address(input.address) } : {}), deliveryAt };
+      }
     }
     // Even a valid customer cannot reserve/block another customer's subscription.
     // Ownership only is checked here; changed capabilities must not block safe
@@ -328,7 +349,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         fail('portal_action_unsupported', type === 'pause' ? subscription.pauseReason : 'This action is not supported for this subscription.', 409);
       }
       if (type === 'delivery') {
-        if (Date.parse(command.deliveryAt) <= Date.now()) fail('portal_delivery_immutable', 'Only future unbilled deliveries can be changed.', 409);
+        if (!command.proposalId && Date.parse(command.deliveryAt) <= Date.now()) fail('portal_delivery_immutable', 'Only future unbilled deliveries can be changed.', 409);
         if (typeof adapter.listDeliveries !== 'function') unavailable();
         const deliveries = await callAdapter('listDeliveries', { ...scope, subscriptionId });
         if (!Array.isArray(deliveries)) unavailable();
@@ -337,6 +358,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         const dto = deliveryDTO(delivery, scope, subscriptionId, deliveryId);
         if (!dto.editable) fail('portal_delivery_immutable', 'Only future unbilled deliveries can be changed. Billed orders are immutable.', 409);
         if (dto.version !== command.expectedVersion) fail('portal_delivery_version_conflict', 'This delivery changed. Reload before updating.', 409);
+        if (command.proposalId && !dto.addressEditable) fail('portal_delivery_immutable','Only an editable future address proposal can be accepted.',409);
         if (command.address !== undefined && dto.addressEditable === false
           && JSON.stringify(canonical(command.address)) !== JSON.stringify(canonical(dto.address)))
           fail('portal_delivery_pricing_required', 'Address changes require fresh tax/shipping pricing and consent to changed totals. No address or amount was changed.', 409);
@@ -354,12 +376,18 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     // failures or retried. A read-only reconciliation may confirm the exact action.
     let result;
     try {
-      const method = type === 'cancel' ? 'cancelAtPeriodEnd' : type === 'delivery' ? 'updateFutureDelivery' : type;
+      const method = type === 'cancel' ? 'cancelAtPeriodEnd' : type === 'delivery' ? command.proposalId ? 'acceptAddressChange' : 'updateFutureDelivery' : type;
       const value = await adapter[method]({ ...scope, subscriptionId, actionId: action.id, idempotencyKey: action.id,
         ...(type === 'cancel' ? { cancelAtPeriodEnd: true } : {}),
-        ...(type === 'delivery' ? { deliveryId, expectedVersion: command.expectedVersion, address: command.address, deliveryAt: command.deliveryAt, onlyFuture: true } : {}) });
+        ...(type === 'delivery' ? command.proposalId ? { deliveryId, expectedVersion: command.expectedVersion, proposalId: command.proposalId,
+          accepted: true, acceptedTotalMinor: command.acceptedTotalMinor, acceptedQuoteHash: command.acceptedQuoteHash, onlyFuture: true }
+          : { deliveryId, expectedVersion: command.expectedVersion, address: command.address, deliveryAt: command.deliveryAt, onlyFuture: true } : {}) });
       result = await normalizedResult(value, scope, action);
-    } catch { return actionDTO(await db.finish(action.id, 'unknown', null)); }
+    } catch (error) {
+      const rejected = command.proposalId && error instanceof AppError && ['portal_delivery_quote_expired', 'portal_delivery_consent_required',
+        'portal_delivery_version_conflict', 'portal_delivery_immutable'].includes(error.code);
+      return actionDTO(await db.finish(action.id, rejected ? 'rejected' : 'unknown', null));
+    }
     return actionDTO(await db.finish(action.id, 'succeeded', result));
   }
   async function handle(req, res, url, context = {}) {
@@ -464,7 +492,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         }
         send(res, 200, actionDTO(action)); return true;
       }
-      const methodMatch = /^subscriptions\/([0-9a-f-]{36})\/payment-method(?:\/(consent))?$/i.exec(route);
+      const methodMatch = /^subscriptions\/([0-9a-f-]{36})\/payment-method(?:\/(consent|setup|setups\/([0-9a-f-]{36})\/complete))?$/i.exec(route);
       if (methodMatch) {
         const subscriptionId = uuid(methodMatch[1]);
         const owned = await callAdapter('getSubscription', { ...scope, subscriptionId });
@@ -474,12 +502,18 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
           let status = { state: 'buyer_sign_in_required', consentAvailable: false, setupCreationAvailable: false, replacementImplemented: false, nativeVerified: false };
           if (typeof customerAuth?.paymentMethodStatus === 'function') {
             const value = await customerAuth.paymentMethodStatus(req, { ...scope, subscriptionId });
-            if (['buyer_sign_in_required', 'buyer_oauth_consent_required', 'buyer_oauth_authorized_setup_unavailable'].includes(value?.state))
-              status = { ...status, state: value.state, consentAvailable: value.consentAvailable === true };
+            const executable = typeof customerAuth.createPaymentMethodSetup === 'function' && typeof customerAuth.completePaymentMethodSetup === 'function'
+              && Number.isSafeInteger(value?.version) && value.version >= 0;
+            if (['buyer_sign_in_required', 'buyer_oauth_consent_required', 'buyer_oauth_authorized_setup_unavailable', 'buyer_oauth_setup_ready'].includes(value?.state))
+              status = { ...status, state: value.state, consentAvailable: value.consentAvailable === true,
+                setupCreationAvailable: executable && value.state === 'buyer_oauth_setup_ready' && value.setupCreationAvailable === true,
+                replacementImplemented: executable && value.replacementImplemented === true,
+                nativeVerified: executable && value.version > 0 && value.nativeVerified === true, ...(executable ? { version: value.version } : {}),
+                ...(executable && value.setup ? { setup: value.setup } : {}), ...(executable && value.state === 'buyer_oauth_setup_ready' && value.setupCreationAvailable === true ? { paymentAccountId: value.paymentAccountId, returnUrl: value.returnUrl } : {}) };
           }
           send(res, 200, status); return true;
         }
-        if (methodMatch[2] && req.method === 'POST') {
+        if (methodMatch[2] === 'consent' && req.method === 'POST') {
           const input = await readBody(req); object(input, ['accepted', 'allowOffSession', 'policyVersion'], ['accepted', 'allowOffSession', 'policyVersion']);
           if (input.accepted !== true || input.allowOffSession !== true || input.policyVersion !== CUSTOMER_PORTAL_POLICY)
             fail('portal_consent_required', 'Explicit permission for a new saved method for this subscription’s future charges is required.');
@@ -487,11 +521,42 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
           const value = await customerAuth.beginPaymentMethodConsent(req, res, { ...scope, subscriptionId, ...input });
           send(res, 200, { authorizeUrl: value.authorizeUrl, setupCreationAvailable: false, replacementImplemented: false, nativeVerified: false }); return true;
         }
+        if (methodMatch[2] === 'setup' && req.method === 'POST') {
+          const input = await readBody(req);
+          object(input, ['requestId','confirmationToken','expectedVersion','accepted','allowOffSession','policyVersion'],
+            ['requestId','confirmationToken','expectedVersion','accepted','allowOffSession','policyVersion']);
+          if (typeof customerAuth?.createPaymentMethodSetup !== 'function') unavailable();
+          const result = await customerAuth.createPaymentMethodSetup(req, { ...scope, subscriptionId, ...input });
+          send(res, ['reserved','submitting','unknown','processing','requires_action'].includes(result.state) ? 202 : 200, result); return true;
+        }
+        if (methodMatch[3] && req.method === 'POST') {
+          object(await readBody(req), []);
+          if (typeof customerAuth?.completePaymentMethodSetup !== 'function') unavailable();
+          const result = await customerAuth.completePaymentMethodSetup(req, { ...scope, subscriptionId, setupId: uuid(methodMatch[3]) });
+          send(res, ['reserved','submitting','unknown','processing','requires_action'].includes(result.state) ? 202 : 200, result); return true;
+        }
         fail('not_found', 'Portal route not found.', 404);
       }
-      const subMatch = /^subscriptions\/([0-9a-f-]{36})\/(cancel|pause|resume|deliveries)(?:\/([0-9a-f-]{36}))?$/i.exec(route);
+      const subMatch = /^subscriptions\/([0-9a-f-]{36})\/(cancel|pause|resume|deliveries)(?:\/([0-9a-f-]{36})(\/quote)?)?$/i.exec(route);
       if (subMatch) {
         const subscriptionId = uuid(subMatch[1]);
+        if (subMatch[2] === 'deliveries' && subMatch[3] && subMatch[4] && req.method === 'POST') {
+          const input = await readBody(req);
+          object(input, ['requestId','expectedVersion','address','deliveryAt'], ['requestId','expectedVersion','address','deliveryAt']);
+          uuid(input.requestId);
+          const owned = subscriptionDTO(await callAdapter('getSubscription', { ...scope, subscriptionId }), scope, subscriptionId);
+          if (!owned.capabilities.delivery || typeof adapter.quoteAddressChange !== 'function') fail('portal_action_unsupported', 'Address quotation is unavailable for this subscription.', 409);
+          const value = await callAdapter('quoteAddressChange', { ...scope, subscriptionId, deliveryId: uuid(subMatch[3]),
+            requestId: input.requestId, expectedVersion: input.expectedVersion, address: customerDeliveryAddress(input.address), deliveryAt: input.deliveryAt });
+          assertBinding(value, scope);
+          if (value.deliveryId !== subMatch[3] || value.expectedVersion !== input.expectedVersion || value.chargePerformed !== false
+            || value.nativeVerified !== false || !/^[a-f0-9]{64}$/.test(value.quoteHash ?? '')) unavailable();
+          uuid(value.proposalId);
+          send(res, 200, { proposalId:value.proposalId,deliveryId:value.deliveryId,expectedVersion:value.expectedVersion,
+            quoteHash:value.quoteHash,prices:value.prices,expiresAt:iso(value.expiresAt),deliveryAt:iso(value.deliveryAt),
+            addressSummary:{country:text(value.addressSummary?.country,'Country',2),masked:'Proposed shipping address'},
+            chargePerformed:false,nativeVerified:false }); return true;
+        }
         if (subMatch[2] === 'deliveries' && !subMatch[3] && req.method === 'GET') {
           subscriptionDTO(await callAdapter('getSubscription', { ...scope, subscriptionId }), scope, subscriptionId);
           if (typeof adapter.listDeliveries !== 'function') unavailable();
@@ -499,7 +564,18 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
           if (!Array.isArray(deliveries) || deliveries.length > 1000) unavailable();
           send(res, 200, { deliveries: deliveries.map(value => deliveryDTO(value, scope, subscriptionId)) }); return true;
         }
-        if ((req.method === 'POST' && subMatch[2] !== 'deliveries' && !subMatch[3]) || (req.method === 'PATCH' && subMatch[2] === 'deliveries' && subMatch[3])) {
+        if (subMatch[2] === 'deliveries' && !subMatch[3] && req.method === 'POST') {
+          const input=await readBody(req);object(input,['requestId','confirmed','deliveryAt'],['requestId','confirmed','deliveryAt']);uuid(input.requestId);
+          if(input.confirmed!==true)fail('portal_confirmation_required','Explicitly confirm the next requested dispatch date.');
+          const owned=subscriptionDTO(await callAdapter('getSubscription',{...scope,subscriptionId}),scope,subscriptionId);
+          if(!owned.capabilities.delivery||typeof adapter.scheduleFutureDelivery!=='function')fail('portal_action_unsupported','Future delivery scheduling is unavailable.',409);
+          const value=await callAdapter('scheduleFutureDelivery',{...scope,subscriptionId,...input});assertBinding(value,scope);
+          if(value.seeded!==true||value.subscriptionId!==subscriptionId||value.nativeVerified!==false)unavailable();uuid(value.deliveryId);
+          const deliveries=await callAdapter('listDeliveries',{...scope,subscriptionId});if(!Array.isArray(deliveries))unavailable();
+          const delivery=deliveries.find(item=>item.id===value.deliveryId);if(!delivery)unavailable();
+          send(res,200,{delivery:deliveryDTO(delivery,scope,subscriptionId,value.deliveryId),chargePerformed:false,nativeVerified:false});return true;
+        }
+        if ((req.method === 'POST' && subMatch[2] !== 'deliveries' && !subMatch[3]) || (req.method === 'PATCH' && subMatch[2] === 'deliveries' && subMatch[3] && !subMatch[4])) {
           const result = await perform(req, scope, subscriptionId, subMatch[2] === 'deliveries' ? 'delivery' : subMatch[2], subMatch[3] ? uuid(subMatch[3]) : undefined);
           send(res, ['submitting', 'unknown'].includes(result.state) ? 202 : 200, result); return true;
         }
@@ -507,7 +583,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
       fail('not_found', 'Portal route not found.', 404);
     } catch (error) {
       // Own errors are static and safe. Never leak arbitrary adapter AppErrors.
-      if (error instanceof AppError && /^(portal_|csrf_invalid|invalid_input|not_found|premium_required|unsupported_media_type|body_too_large|invalid_json|unknown_field)/.test(error.code)) {
+      if (error instanceof AppError && /^(portal_|csrf_invalid|invalid_input|not_found|premium_required|unsupported_media_type|body_too_large|invalid_json|unknown_field|customer_subscription_busy$)/.test(error.code)) {
         const safeCodes = new Set(['portal_unauthorized', 'csrf_invalid', 'premium_required', 'invalid_input', 'not_found', 'portal_consent_required', 'portal_confirmation_required', 'portal_action_unsupported', 'portal_delivery_immutable', 'portal_delivery_version_conflict', 'portal_delivery_pricing_required', 'portal_idempotency_conflict', 'portal_action_unresolved', 'portal_rate_limited']);
         send(res, error.status, { error: error.code, message: safeCodes.has(error.code) ? error.message : 'The customer portal request could not be completed.' });
       } else send(res, 503, { error: 'portal_unavailable', message: 'Customer portal is unavailable. No provider success is implied.' });

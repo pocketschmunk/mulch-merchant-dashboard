@@ -129,7 +129,7 @@ export function validateConfig(resourceKind, input, plan) {
     case 'subscription-rule': {
       const legacy = ['name', 'cadence', 'discountPercent', 'trialDays', 'productId'];
       const priceFields = ['priceMinor', 'currency', 'taxMode'];
-      object(input, [...legacy, ...priceFields], legacy);
+      object(input, [...legacy, ...priceFields, 'deliveryLeadDays'], legacy);
       result = { name: text(input.name, 'Subscription name', 100), cadence: oneOf(input.cadence, ['weekly', 'monthly', 'quarterly'], 'Cadence'), discountPercent: percent(input.discountPercent), trialDays: integer(input.trialDays, 'Trial days', 0, 90), productId: product(input.productId) };
       if (priceFields.some(key => Object.hasOwn(input, key))) {
         if (!priceFields.every(key => Object.hasOwn(input, key))) fail('invalid_input', 'Subscription price, currency and tax mode must be supplied together.');
@@ -147,6 +147,7 @@ export function validateConfig(resourceKind, input, plan) {
         if (renewalMinor < 100n) fail('invalid_input', 'The discounted subscription price must be at least 100 cents.');
         result = { ...result, priceMinor: input.priceMinor, currency: oneOf(input.currency, ['usd'], 'Currency'), taxMode: oneOf(input.taxMode, ['inclusive', 'exclusive'], 'Tax mode') };
       }
+      if (Object.hasOwn(input, 'deliveryLeadDays')) result.deliveryLeadDays = integer(input.deliveryLeadDays, 'Requested dispatch lead days', 1, 90);
       break;
     }
     case 'portal':

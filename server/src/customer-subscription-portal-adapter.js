@@ -46,13 +46,15 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     && typeof models?.storeRow === 'function');
 
   async function deliveryReady(client = pool) {
-    if (!configured || futureDeliveryEngine?.configured !== true || typeof deliveryVault?.seal !== 'function'
+    if (!configured || futureDeliveryEngine?.configured !== true || futureDeliveryEngine.executionHooksInstalled !== true
+      || !['seedFutureDelivery','prepareCycle','bindCycleCheckout','finalizeOrder','quoteAddressChange','acceptAddressChange','ready']
+        .every(key => typeof futureDeliveryEngine[key] === 'function') || typeof deliveryVault?.seal !== 'function'
       || typeof deliveryVault?.open !== 'function') return false;
     try {
       const row = (await client.query(`SELECT to_regclass('mulch_customer_portal_deliveries') AS deliveries,
         to_regclass('mulch_customer_portal_delivery_receipts') AS receipts,
         EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=20) AS installed`)).rows[0];
-      return Boolean(row?.deliveries && row.receipts && row.installed === true);
+      return Boolean(row?.deliveries && row.receipts && row.installed === true && await futureDeliveryEngine.ready(client));
     } catch { return false; }
   }
 
@@ -214,18 +216,19 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     const canCancel = !terminal && !canceled && saved.terms.cancelFutureRenewals === true;
     const canPause = !terminal && !canceled && saved.state !== 'paused' && saved.terms.pauseFutureRenewals === true;
     const resume = await resumePlan(saved, client);
+    const delivery = !terminal && !canceled && saved.state !== 'paused' && await deliveryReady(client);
     return { ...binding(context), id: saved.id,
       title: typeof saved.terms.title === 'string' ? saved.terms.title : 'Subscription',
       status: saved.state === 'paused' && saved.current_cycle === 0 && saved.terms.trialDays > 0 ? 'trialing' : STATUS[saved.state], currentPeriodEnd: await periodEnd(saved, client),
       cancelAtPeriodEnd: canceled, paused: saved.state === 'paused',
       capabilities: { cancelAtPeriodEnd: canCancel, pause: canPause, resume: resume.at !== null,
-        delivery: !terminal && !canceled && await deliveryReady(client) },
+        delivery },
       capabilityReasons: {
         ...(!canCancel ? { cancelAtPeriodEnd: terminal ? 'terminal_subscription' : canceled ? 'cancellation_already_requested' : 'terms_do_not_allow_cancellation' } : {}),
         ...(!canPause ? { pause: terminal ? 'terminal_subscription' : canceled ? 'cancellation_already_requested' : saved.state === 'paused' ? 'already_paused' : 'terms_do_not_allow_pause' } : {}),
         ...(resume.reason ? { resume: resume.reason } : {}),
-        delivery: 'future_delivery_engine_or_encrypted_receipts_unavailable_billed_orders_immutable',
-        address: 'fresh_tax_shipping_and_changed_amount_consent_required',
+        ...(!delivery ? { delivery: 'future_delivery_engine_or_encrypted_receipts_unavailable_billed_orders_immutable' } : {}),
+        address: delivery ? 'fresh_native_quote_and_explicit_total_acceptance_required' : 'fresh_tax_shipping_and_changed_amount_consent_required',
       } };
   }
   async function resolveCustomer(input) {
@@ -372,7 +375,8 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     const { context, subscriptions } = await bound(input, pool, false, uuid(input.subscriptionId));
     if (!subscriptions.length) notFound();
     if (!(await deliveryReady())) return [];
-    const rows = (await pool.query(`SELECT d.*,c.state AS cycle_state,c.checkout_id,c.submission_started_at,c.payment_id,c.attempt_id
+    const rows = (await pool.query(`SELECT d.*,c.state AS cycle_state,c.checkout_id,c.submission_started_at,c.payment_id,c.attempt_id,
+      EXISTS(SELECT 1 FROM mulch_customer_delivery_consumptions x WHERE x.delivery_id=d.id) AS consumed
       FROM mulch_customer_portal_deliveries d LEFT JOIN mulch_customer_subscription_cycles c
       ON c.subscription_id=d.subscription_id AND c.cycle_number=d.cycle_number
       WHERE d.subscription_id=$1 AND d.store_id=$2 AND d.owner_id=$3 AND d.customer_subject=$4 AND d.account_id=$5
@@ -390,11 +394,15 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     let payload;
     try { payload = deliveryVault.open(row.address_ciphertext, `mulch-customer-portal-delivery:${row.id}`); } catch { unavailable(); }
     if (!payload || !payload.address || typeof payload.address !== 'object') unavailable();
-    const cycleBound = row.cycle_number <= subscription.current_cycle || Boolean(row.checkout_id || row.submission_started_at
+    const cycleBound = row.consumed === true || row.cycle_number <= subscription.current_cycle || Boolean(row.checkout_id || row.submission_started_at
       || row.payment_id || row.attempt_id || row.cycle_state && row.cycle_state !== 'planned');
+    const editable = !cycleBound && row.state === 'scheduled' && row.billed_at == null && row.order_reference == null
+      && row.cycle_number === subscription.current_cycle + 1 && row.version < 2147483647
+      && ['enrolled','trialing','active'].includes(subscription.state) && !subscription.canceled_at
+      && Date.parse(date(row.delivery_at)) > Date.now();
     return { ...binding(context), id: row.id, subscriptionId: subscription.id, state: row.state, version: row.version,
-      deliveryAt: date(row.delivery_at), address: structuredClone(payload.address), addressEditable: false,
-      dateEditable: row.version < 2147483647 && !TERMINAL.has(subscription.state) && !subscription.canceled_at && subscription.state !== 'canceling',
+      deliveryAt: date(row.delivery_at), addressSummary: { country: payload.address.country, masked: 'Saved shipping address' }, addressEditable: editable,
+      dateEditable: editable,
       billed: row.billed_at != null || cycleBound, paid: row.cycle_state === 'paid',
       orderBound: row.order_reference != null || cycleBound };
   }
@@ -436,6 +444,7 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     return structuredClone(result);
   }
   async function updateFutureDelivery(input) {
+    if (input?.proposalId !== undefined) return acceptAddressChange(input);
     const inputHash = deliveryCommand(input);
     if (!(await deliveryReady())) unsupported('The future-delivery engine and encrypted receipts are unavailable.');
     const client = await pool.connect(); let committed = false;
@@ -448,7 +457,7 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
       const saved = subscriptions[0]; if (!saved) notFound();
       const old = await deliveryReceipt(input, client, inputHash);
       if (!old) {
-        if (TERMINAL.has(saved.state) || saved.canceled_at != null || saved.state === 'canceling') unsupported('Only a current future subscription delivery can be changed.');
+        if (TERMINAL.has(saved.state) || saved.canceled_at != null || ['canceling','paused'].includes(saved.state)) unsupported('Only a current active future subscription delivery can be changed.');
         const rows = (await client.query(`SELECT * FROM mulch_customer_portal_deliveries
           WHERE id=$1 AND subscription_id=$2 AND store_id=$3 AND owner_id=$4 AND customer_subject=$5 AND account_id=$6 FOR UPDATE`,
         [input.deliveryId, input.subscriptionId, input.storeId, input.row.owner_id, input.customerId, input.accountId])).rows;
@@ -461,12 +470,14 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
         const projection = deliveryProjection({ ...row, cycle_state: cycle?.state, checkout_id: cycle?.checkout_id,
           submission_started_at: cycle?.submission_started_at, payment_id: cycle?.payment_id, attempt_id: cycle?.attempt_id }, context, saved);
         const now = Date.parse(date((await client.query('SELECT clock_timestamp() AS observed_at')).rows[0]?.observed_at));
-        if (row.state !== 'scheduled' || projection.billed || projection.orderBound || Date.parse(projection.deliveryAt) <= now
+        const consumed = (await client.query('SELECT id FROM mulch_customer_delivery_consumptions WHERE delivery_id=$1', [row.id])).rows.length > 0;
+        if (consumed || row.cycle_number !== saved.current_cycle + 1 || row.state !== 'scheduled' || projection.billed || projection.orderBound || Date.parse(projection.deliveryAt) <= now
           || Date.parse(input.deliveryAt) <= now) fail('portal_delivery_immutable', 'Only future unbilled, unordered deliveries can be changed.', 409);
         if (row.version !== input.expectedVersion) fail('portal_delivery_version_conflict', 'This delivery changed. Reload before updating.', 409);
         // Date-only updates preserve address, accepted totals and billing cadence.
         // No quote means NO address change, even if it would look tax-neutral.
-        if (input.address !== undefined && digest(input.address) !== digest(projection.address))
+        const originalAddress = deliveryVault.open(row.address_ciphertext, `mulch-customer-portal-delivery:${row.id}`).address;
+        if (input.address !== undefined && digest(input.address) !== digest(originalAddress))
           fail('portal_delivery_pricing_required', 'Address changes require fresh tax/shipping pricing and explicit consent to changed totals. No address or total was changed.', 409);
         const updated = await client.query(`UPDATE mulch_customer_portal_deliveries
           SET delivery_at=$2,version=version+1,updated_at=clock_timestamp()
@@ -486,6 +497,28 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     finally { client.release(); }
     const result = await reconcileAction({ ...input, type: 'delivery' }); if (!result) unavailable(); return result;
   }
+  async function quoteAddressChange(input) {
+    if (!(await deliveryReady())) unsupported('Concrete delivery execution and native pricing are not wired.');
+    const { subscriptions } = await bound(input, pool, false, uuid(input?.subscriptionId));
+    if (!subscriptions.length) notFound();
+    return futureDeliveryEngine.quoteAddressChange(input);
+  }
+  async function acceptAddressChange(input) {
+    if (!(await deliveryReady())) unsupported('Concrete delivery execution and native pricing are not wired.');
+    const { subscriptions } = await bound(input, pool, false, uuid(input?.subscriptionId));
+    if (!subscriptions.length) notFound();
+    return futureDeliveryEngine.acceptAddressChange(input);
+  }
+  async function scheduleFutureDelivery(input) {
+    if (!(await deliveryReady()) || typeof futureDeliveryEngine.seedFutureDelivery !== 'function') unsupported('Concrete future delivery scheduling is unavailable.');
+    const { subscriptions } = await bound(input, pool, false, uuid(input?.subscriptionId));
+    const saved=subscriptions[0];if(!saved)notFound();
+    if (Object.keys(input).some(key=>!['row','storeId','customerId','accountId','subscriptionId','deliveryAt','requestId','confirmed'].includes(key))
+      || input.confirmed!==true) unsupported('An explicit requested dispatch date is required.');
+    uuid(input.requestId);
+    return futureDeliveryEngine.seedFutureDelivery({row:input.row,storeId:input.storeId,customerId:input.customerId,
+      accountId:input.accountId,subscriptionId:input.subscriptionId,cycleNumber:saved.current_cycle+1,deliveryAt:input.deliveryAt});
+  }
   async function reconcileAction(input) {
     // No transaction, advisory lock, writes, retries or inferred status success.
     if (input?.type === 'delivery') {
@@ -504,7 +537,7 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
   }
   return Object.freeze({ configured, nativeVerified: false, resolveCustomer, resolveAuthenticatedCustomer, listSubscriptions, getSubscription,
     cancelAtPeriodEnd: input => change(input, 'cancel'), pause: input => change(input, 'pause'),
-    resume: input => change(input, 'resume'), listDeliveries, updateFutureDelivery, reconcileAction });
+    resume: input => change(input, 'resume'), listDeliveries, updateFutureDelivery, quoteAddressChange, acceptAddressChange, scheduleFutureDelivery, reconcileAction });
 }
 
 export default createCustomerSubscriptionPortalAdapter;

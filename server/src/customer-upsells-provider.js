@@ -6,6 +6,7 @@ import { openOrderSnapshot, verifyCapturedCheckout } from './shopper-order-contr
 import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { fail, object, uuid } from './security.js';
 import { discountedGoodsMinor } from './shopper-offer-pricing.js';
+import { createCustomerRetention } from './customer-retention.js';
 
 // Reviewed 2026-12-20, no new provider transport:
 // https://docs.whop.com/developer/guides/save-payment-methods
@@ -20,7 +21,7 @@ const sha = v => createHash('sha256').update(v).digest('hex');
 const date = v => v instanceof Date ? v.getTime() : Date.parse(v);
 const prefix = (v, p) => typeof v === 'string' && new RegExp(`^${p}_[A-Za-z0-9]{1,100}$`).test(v);
 const denied = () => fail('customer_saved_method_required', 'A current genuine buyer sign-in and previously consented, verified saved card on this exact store are required. No card was saved or charged.', 403);
-const unsupported = () => fail('customer_retention_unsupported', 'Controlled retention requires a server-owned discount quote with matched payment, tax and Shopify totals. Native memberships and terminal cancellations cannot be changed.', 409);
+const unsupported = () => fail('customer_retention_unsupported', 'Controlled retention requires a fresh owned goods/shipping/native-tax quote and an immutable explicit next-cycle agreement. A discount is only proven after matched capture and a recorded Shopify order; native memberships cannot be changed.', 409);
 const unavailable = () => fail('customer_upsells_unavailable', 'Customer offer extensions are not installed or configured. No payment or discount was applied.', 503);
 const permanent = ['store_id', 'owner_id', 'shop_domain', 'shop_id', 'account_id'];
 const binding = row => Object.fromEntries(permanent.map(k => [k, row[k]]));
@@ -75,11 +76,12 @@ export function createCustomerUpsellPaymentAdapter({ provider, env = {}, serverA
   return adapter;
 }
 
-export function createCustomerUpsellsProvider({ pool, env = {}, customers, shopperCheckout, provider, subscriptionProvider, models } = {}) {
+export function createCustomerUpsellsProvider({ pool, env = {}, customers, shopperCheckout, provider, subscriptionProvider, models, authority, review, retentionRuntime } = {}) {
   const settings = Object.freeze({ ...env }), key = settings.PAYLOAD_ENCRYPTION_KEY;
   const configured = !!pool?.query && !!pool?.connect && typeof models?.storeRow === 'function'
     && typeof customers?.authenticate === 'function' && /^[a-fA-F0-9]{64}$/.test(key || '') && !/^0{64}$/.test(key);
   const native = subscriptionProvider ?? createCustomerSubscriptionProvider({ paymentProvider: provider, env: settings });
+  const retention = retentionRuntime ?? createCustomerRetention({ pool, env: settings, models, provider, authority, review, shopperCheckout });
   const savedMethodConfigured = configured && native?.configured === true
     && ['setupIntent', 'member', 'permissions', 'guard'].every(k => typeof native[k] === 'function')
     && typeof shopperCheckout?.payWithSavedMethod === 'function';
@@ -229,89 +231,31 @@ export function createCustomerUpsellsProvider({ pool, env = {}, customers, shopp
       subscriptionId: row.id, customerId: proof.subject, status: 'cancellation_requested', expiresAt: new Date(saved.expires_at).toISOString(),
       termsHash: proof.termsHash, cycleNumber: proof.cycleNumber, nextRenewalAt: proof.nextRenewalAt, localControlled: true };
   }
-  const capabilities = () => ({ explicitRetentionDiscount: typeof shopperCheckout?.quoteControlledRetention === 'function', singleApplication: true, localControlled: true, nativeMemberships: false });
-  async function quoteRetention(proof, { discountPercent }) {
+  const capabilities = () => ({ explicitRetentionDiscount: retention.configured === true, singleApplication: true, localControlled: true, nativeMemberships: false });
+  async function quoteRetention(proof, selection) {
+    if (!capabilities().explicitRetentionDiscount || !(await retention.ready())) unsupported();
+    return retention.quoteControlledRetention(proof, selection);
+  }
+  async function validateRetention(proof, quote) {
     if (!capabilities().explicitRetentionDiscount) unsupported();
-    const quote = await shopperCheckout.quoteControlledRetention(proof.subscriptionId, { intentId: proof.id,
-      cycleNumber: proof.cycleNumber, termsHash: proof.termsHash, discountPercent });
-    if (!quote || quote.nativeTotalsMatched !== true || quote.shopifyTotalsMatched !== true || quote.subscriptionId !== proof.subscriptionId
-      || quote.cycleNumber !== proof.cycleNumber || quote.termsHash !== proof.termsHash || quote.discountPercent !== discountPercent
-      || !['grossMinor', 'priceMinor', 'taxMinor', 'goodsMinor', 'shippingMinor', 'discountMinor'].every(k => /^(0|[1-9][0-9]{0,15})$/.test(quote[k] || ''))
-      || !['inclusive', 'exclusive'].includes(quote.taxMode) || BigInt(quote.grossMinor) <= 0n
-      || BigInt(quote.grossMinor) !== BigInt(quote.priceMinor) + (quote.taxMode === 'exclusive' ? BigInt(quote.taxMinor) : 0n)
-      || BigInt(quote.priceMinor) !== BigInt(quote.goodsMinor) + BigInt(quote.shippingMinor)) unsupported();
-    const terms = `${discountPercent}% off goods on the next controlled renewal only; shipping is not discounted. Next renewal total ${quote.grossMinor} USD cents including tax. Existing recurring authorization remains unchanged; no payment or plan change occurs on acceptance.`;
-    return { id: hash({ proof, quote }), terms, expiresAt: proof.expiresAt, pricing: quote, localControlled: true };
+    return retention.validateAcceptance(proof, quote);
   }
   async function acceptRetention(proof, input) {
-    object(input, ['quoteId','discountPercent','accepted','idempotencyKey','quote'], ['quoteId','discountPercent','accepted','idempotencyKey','quote']);
-    const quote = input.quote;
-    if (input.accepted !== true || typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.startsWith('mulch-retention-')
-      || quote?.id !== input.quoteId || quote.localControlled !== true || date(quote.expiresAt) <= Date.now()
-      || quote.pricing?.subscriptionId !== proof.subscriptionId || quote.pricing?.discountPercent !== input.discountPercent) unsupported();
+    object(input, ['quoteId','discountPercent','accepted','idempotencyKey','quote','termsHash','expectedGrossMinor'],
+      ['quoteId','discountPercent','accepted','idempotencyKey','quote','termsHash','expectedGrossMinor']);
+    if (input.quote?.id !== input.quoteId || input.discountPercent !== input.quote.pricing?.discountPercent
+      || typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.startsWith('mulch-retention-')) unsupported();
     const acceptanceId = input.idempotencyKey.slice('mulch-retention-'.length); uuid(acceptanceId);
-    // Record a prospective adjustment; do NOT update immutable subscription terms,
-    // resurrect terminal cancellation, alter a paid cycle or start a charge.
-    const id = acceptanceId, ciphertext = seal({ proof, quote }, id), commandHash = hash({ proof, quote });
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN'); await client.query("SET LOCAL lock_timeout='5s'");
-      const locked = await first('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS locked', [`mulch-customer-subscription:${proof.subscriptionId}`], client);
-      if (locked?.locked !== true) unsupported();
-      const row = await first('SELECT * FROM mulch_customer_subscriptions WHERE id=$1 FOR UPDATE', [proof.subscriptionId], client);
-      const store = row && await models.storeRow(proof.ownerId, proof.storeId, client, true);
-      if (!row || store?.plan !== 'premium' || store.owner_id !== proof.ownerId || row.store_id !== proof.storeId || row.owner_id !== proof.ownerId
-        || row.account_id !== proof.accountId || row.customer_subject !== proof.customerId || row.terms_hash !== proof.termsHash
-        || row.state !== 'active' || row.canceled_at != null || row.issue != null || row.current_cycle + 1 !== proof.cycleNumber
-        || new Date(row.next_renewal_at).toISOString() !== proof.nextRenewalAt || date(row.next_renewal_at) <= Date.now()) unsupported();
-      const billed = await first('SELECT id FROM mulch_customer_subscription_cycles WHERE subscription_id=$1 AND cycle_number=$2', [proof.subscriptionId,proof.cycleNumber], client);
-      if (billed) unsupported();
-      await client.query(`INSERT INTO mulch_customer_offer_retention_discounts(id,intent_id,store_id,owner_id,subscription_id,cycle_number,
-        discount_percent,command_hash,proof_ciphertext) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`,
-      [id,proof.id,proof.storeId,proof.ownerId,proof.subscriptionId,proof.cycleNumber,input.discountPercent,commandHash,ciphertext]);
-      const saved = await first('SELECT * FROM mulch_customer_offer_retention_discounts WHERE id=$1', [id], client);
-      if (!saved || saved.command_hash !== commandHash || saved.intent_id !== proof.id) unsupported();
-      await client.query('COMMIT');
-    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
-    const saved = await first('SELECT * FROM mulch_customer_offer_retention_discounts WHERE id=$1', [id]);
-    if (!saved || saved.command_hash !== commandHash || saved.intent_id !== proof.id) unsupported();
-    return { status: 'pending' };
+    return retention.acceptAgreement(proof, { acceptanceId, quote: input.quote, accepted: input.accepted,
+      termsHash: input.termsHash, expectedGrossMinor: input.expectedGrossMinor });
   }
   async function readRetention(proof, { idempotencyKey }) {
     if (typeof idempotencyKey !== 'string' || !idempotencyKey.startsWith('mulch-retention-')) unsupported();
     const id = idempotencyKey.slice('mulch-retention-'.length); uuid(id);
-    const saved = await first('SELECT * FROM mulch_customer_offer_retention_discounts WHERE id=$1', [id]);
-    const base = { intentId: proof.id, subscriptionId: proof.subscriptionId, storeId: proof.storeId, accountId: proof.accountId };
-    if (!saved) return { ...base, status: 'unknown' };
-    const receipt = open(saved), pricing = receipt.quote.pricing;
-    if (saved.intent_id !== proof.id || saved.subscription_id !== proof.subscriptionId || saved.store_id !== proof.storeId
-      || hash(receipt) !== saved.command_hash || receipt.proof.customerId !== proof.customerId) return { ...base, discountPercent: saved.discount_percent, status: 'review' };
-    const found = await first(`SELECT c.*,o.state AS order_state,o.recorded_at,o.shopify_order_id
-      FROM mulch_customer_subscription_cycles c JOIN mulch_shopper_orders o ON o.checkout_id=c.checkout_id
-      WHERE c.subscription_id=$1 AND c.cycle_number=$2`, [proof.subscriptionId,saved.cycle_number]);
-    if (!found || found.state !== 'paid' || found.order_state !== 'recorded' || !found.recorded_at) return { ...base, discountPercent: saved.discount_percent, status: 'pending' };
-    const checkout = await first('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [found.checkout_id]);
-    const attempt = await first('SELECT * FROM mulch_fee_attempts WHERE id=$1', [found.attempt_id]);
-    const store = await first('SELECT * FROM mulch_fee_stores WHERE id=$1', [proof.storeId]);
-    try {
-      const capture = verifyCapturedCheckout(checkout, attempt, store), snapshot = openOrderSnapshot(checkout, key);
-      if (capture.accountId !== proof.accountId || capture.shopDomain !== proof.shopDomain || attempt.payment_id !== found.payment_id
-        || attempt.status !== 'succeeded' || String(attempt.actual_fee_minor) !== String(attempt.fee_minor)
-        || ['priceMinor','grossMinor','taxMinor'].some(k => snapshot.cart[k] !== pricing[k])
-        || snapshot.config?.retentionPricing?.acceptanceId !== id || String(snapshot.discountMinor) !== pricing.discountMinor) unsupported();
-    } catch { return { ...base, discountPercent: saved.discount_percent, status: 'review' }; }
-    return { ...base, discountPercent: saved.discount_percent, status: 'succeeded', operationId: saved.id };
+    return retention.readAgreement(proof, id);
   }
-  async function retentionForCycle(subscriptionId, cycleNumber) {
-    uuid(subscriptionId); if (!(await ready())) unavailable();
-    const saved = await first('SELECT * FROM mulch_customer_offer_retention_discounts WHERE subscription_id=$1 AND cycle_number=$2', [subscriptionId,cycleNumber]);
-    if (!saved) return null;
-    const receipt = open(saved);
-    if (hash(receipt) !== saved.command_hash || receipt.proof.subscriptionId !== subscriptionId || receipt.proof.cycleNumber !== cycleNumber) unsupported();
-    return { acceptanceId: saved.id, intentId: saved.intent_id, cycleNumber, discountPercent: saved.discount_percent,
-      termsHash: receipt.proof.termsHash, pricing: receipt.quote.pricing, noRetry: true, noCatchup: true };
-  }
+  const retentionForCycle = (subscriptionId, cycleNumber) => retention.forCycle(subscriptionId, cycleNumber);
   return Object.freeze({ configured, savedMethodConfigured, ready, customerSession, authorizeSavedMethod, paySavedMethod, createCancellationIntent,
-    retentionProvider: Object.freeze({ configured, authorizeIntent, capabilities, quoteRetention, acceptRetention, readRetention, localControlled: true }),
-    retentionForCycle });
+    retentionProvider: Object.freeze({ configured: configured && retention.configured, authorizeIntent, capabilities, quoteRetention, validateRetention, acceptRetention, readRetention, localControlled: true }),
+    retentionForCycle, retention });
 }

@@ -13,6 +13,8 @@ export type CustomerAcceptance = {
   paymentMode?: 'confirmation_token' | 'saved_card' | 'none'; savedMethodAuthorizationVerified?: boolean; requiresGenuineBuyerSignIn?: boolean; localControlled?: boolean;
   checkout?: ShopperRead; billing?: ShopperBilling; checkoutUrl?: string; terms?: string; discountPercent?: number;
   requiresBuyerConfirmationToken?: boolean; message?: string; order?: { state: string };
+  retentionTermsHash?: string;
+  retentionPricing?: { goodsMinor: string; shippingMinor: string; taxMinor: string; grossMinor: string; discountMinor: string; taxMode: 'inclusive' | 'exclusive' };
 };
 export class CustomerOfferError extends Error { constructor(message: string) { super(message); this.name = 'CustomerOfferError'; } }
 const invalid = () => new CustomerOfferError('This offer could not be verified. Do not submit another payment or discount.');
@@ -71,6 +73,17 @@ export function validateCustomerAcceptance(value: unknown, origin: string, expec
   } else if (a.kind === 'retention' && a.state !== 'preparing') {
     if (!plain(value.terms, 2000) || !value.terms || !Number.isInteger(value.discountPercent) || Number(value.discountPercent) < 1 || Number(value.discountPercent) > 90) throw invalid();
     result.terms = value.terms; result.discountPercent = Number(value.discountPercent);
+    if (value.localControlled === true) {
+      const pricing = value.retentionPricing;
+      if (typeof value.retentionTermsHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.retentionTermsHash) || !record(pricing)
+        || !['goodsMinor', 'shippingMinor', 'taxMinor', 'grossMinor', 'discountMinor'].every(k => typeof pricing[k] === 'string'
+          && /^(0|[1-9][0-9]{0,15})$/.test(String(pricing[k])) && BigInt(String(pricing[k])) <= BigInt(Number.MAX_SAFE_INTEGER))
+        || !['inclusive', 'exclusive'].includes(String(pricing.taxMode)) || BigInt(String(pricing.grossMinor)) <= 0n
+        || BigInt(String(pricing.grossMinor)) !== BigInt(String(pricing.goodsMinor)) + BigInt(String(pricing.shippingMinor))
+          + (pricing.taxMode === 'exclusive' ? BigInt(String(pricing.taxMinor)) : 0n)) throw invalid();
+      result.retentionTermsHash = value.retentionTermsHash;
+      result.retentionPricing = pricing as CustomerAcceptance['retentionPricing'];
+    }
   }
   if (plain(value.message, 1000)) result.message = value.message;
   if (record(value.order) && plain(value.order.state, 50)) result.order = { state: value.order.state };
@@ -134,7 +147,8 @@ export function createCustomerOffersApi(fetcher: typeof fetch = fetch, origin = 
       if (signedIn) await session({ kind: 'acceptances', id: value.acceptance.id }, value.token);
       const body = value.acceptance.kind === 'post_purchase' ? {
         accepted: true, consentVersion: CUSTOMER_UPSELLS_CONSENT_VERSION, expectedGrossMinor: String(value.checkout?.checkout.grossMinor), ...(!saved ? { confirmationToken } : {})
-      } : { accepted: true, consentVersion: CUSTOMER_UPSELLS_CONSENT_VERSION };
+      } : { accepted: true, consentVersion: CUSTOMER_UPSELLS_CONSENT_VERSION,
+        ...(value.localControlled ? { expectedGrossMinor: value.retentionPricing?.grossMinor, retentionTermsHash: value.retentionTermsHash } : {}) };
       if (value.acceptance.kind === 'post_purchase' && !saved && !/^ctok_[A-Za-z0-9]{1,512}$/.test(confirmationToken || '') || saved && confirmationToken !== undefined) throw invalid();
       return validateCustomerAcceptance(await request(`/api/customer-upsells/acceptances/${id(value.acceptance.id)}/accept`, value.token, 'X-Mulch-Upsell-Token', body, signedIn), origin, value.acceptance.id, value.token);
     }

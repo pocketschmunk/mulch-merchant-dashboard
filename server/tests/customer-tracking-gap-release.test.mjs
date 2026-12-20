@@ -90,11 +90,11 @@ test('tracking gap: repository SQL freezes terminal receipts and refuses invalid
   await assert.rejects(() => repository.finishJob(randomUUID(), 'pending', 'provider_unknown'), /Invalid tracking receipt/);
   await assert.rejects(() => repository.finishJob(randomUUID(), 'unknown', 'private-token'), /Invalid tracking receipt/);
 });
-test('tracking gap: enqueue reports conflict honestly and target ambiguity is counted before selection limits', async () => {
+test('tracking destinations: enqueue reports conflict honestly and legacy drafts never activate without destination schema', async () => {
   const statements = []; const repository = new CustomerTrackingRepository({ query: async (sql, params) => { statements.push({ sql, params }); return { rows: sql.includes('count(*)::int AS count') ? [{ count: 0 }] : [] }; } });
   assert.equal(await repository.enqueue(event(), target('google')), false);
   assert.match(statements.at(-1).sql, /ON CONFLICT\(event_id,provider\) DO NOTHING RETURNING id/);
-  await repository.targets(STORE); assert.match(statements.at(-1).sql, /count\(\*\) OVER/); assert.doesNotMatch(statements.at(-1).sql, /LIMIT 20/);
+  assert.deepEqual(await repository.targets(STORE), []); assert.match(statements.at(-1).sql, /version=28/); assert.doesNotMatch(statements.at(-1).sql, /mulch_app_resources/);
 });
 test('tracking gap: claim crash recovery never replays unknown Meta or Google and bounds pending retries to deduplication window', async () => {
   const statements = []; const client = { query: async sql => { statements.push(sql); return { rows: [] }; }, release() {} };

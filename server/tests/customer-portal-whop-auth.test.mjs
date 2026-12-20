@@ -464,7 +464,8 @@ test('all writes are dedicated auth/rate rows; no capability, identity attachmen
     assert.doesNotMatch(entry.sql, /mulch_shopper_checkouts|mulch_customer_setup_intents|mulch_customer_subscriptions|mulch_portal_sessions|mulch_fee|mulch_entitlements/);
   }
   assert.deepEqual([...new Set(f.calls.map(c => c.path))].sort(), ['/oauth/token', '/oauth/userinfo']);
-  assert.deepEqual(Object.keys(f.controller).sort(), ['configured', 'ready', 'handleStart', 'maybeHandleCallback', 'portalSession', 'verify', 'verifyCsrf', 'beginPaymentMethodConsent', 'paymentMethodStatus'].sort());
+  assert.deepEqual(Object.keys(f.controller).sort(), ['configured', 'ready', 'handleStart', 'maybeHandleCallback', 'portalSession', 'verify', 'verifyCsrf', 'beginPaymentMethodConsent', 'paymentMethodStatus',
+    'createPaymentMethodSetup','completePaymentMethodSetup','currentMethodForSubscription','pinRenewalMethod'].sort());
   noPrivate(f.logs); assert.equal(f.session().capability_hash, undefined); assert.equal(f.session().checkout_id, undefined);
 });
 

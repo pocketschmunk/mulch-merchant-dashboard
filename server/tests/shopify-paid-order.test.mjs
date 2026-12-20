@@ -174,16 +174,18 @@ test('server capability completes expired captured checkout with no sessions or 
     const f = fixture({ merchantApps }); let escaped;
     const result = await f.run(async native => {
       escaped = native; assert.ok(Object.isFrozen(native));
-      assert.deepEqual(Object.keys(native).sort(), ['createOrder', 'deadline', 'read', 'shop', 'shopId']);
+      assert.deepEqual(Object.keys(native).sort(), ['createOrder', 'deadline', 'read', 'recordExternalRefund', 'shop', 'shopId']);
       assert.doesNotMatch(JSON.stringify(native), /PRIVATE|token|ciphertext|client_id/);
       await native.read(PRODUCTS_QUERY, { after: null });
       const result = await native.createOrder(variables());
+      await rejected(native.recordExternalRefund({}), 'shopify_order_write_used');
       await rejected(native.createOrder(variables()), 'shopify_order_write_used'); return result;
     });
     assert.equal(result.order.id, 'gid://shopify/Order/456'); assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
     assert.deepEqual(f.calls.native, ['identity', 'read', 'create']); assert.equal(f.calls.models, 0);
     assert.equal(f.calls.sql.some(q => /auth_sessions|entitlements|billing_checks|^(INSERT|UPDATE|DELETE)/.test(q)), false);
     await rejected(escaped.read(PRODUCTS_QUERY, {}), 'shopify_sync_deadline'); await rejected(escaped.createOrder(variables()), 'shopify_sync_deadline');
+    await rejected(escaped.recordExternalRefund({}), 'shopify_sync_deadline');
     assert.equal(f.calls.release, f.calls.connect);
   }
 });

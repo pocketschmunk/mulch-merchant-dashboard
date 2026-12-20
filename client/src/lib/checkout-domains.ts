@@ -54,7 +54,36 @@ export type CheckoutDomain = {
 };
 export type CheckoutDomainsStatus = { storeId: string; sourceImplemented: boolean; nativeVerified: boolean; configured: boolean;
   schemaReady: boolean; provisioningSchemaReady: boolean; domain: CheckoutDomain | null; available: boolean; registrationApproved: boolean; message: string;
-  configuration: { readOnly: boolean; requirements: string[]; hostnameRequired: boolean; hostnameRule: string } };
+  configuration: { readOnly: boolean; requirements: string[]; hostnameRequired: boolean; hostnameRule: string };
+  capacity: CheckoutDomainCapacity | null };
+export type CheckoutDomainCapacity = {
+  state: 'ok' | 'warning' | 'full' | 'unavailable'; scope: 'workspace'; used: number | null; includedLimit: 2;
+  remaining: number | null; conservative: true; extraDomainMonthlyUsd: '0.25'; estimatedMonthlyOverageUsd: string | null;
+  checkedAt: string | null; inventoryComplete: boolean; automaticUpgrade: false;
+};
+const capacityState = (value: unknown): value is CheckoutDomainCapacity['state'] => value === 'ok' || value === 'warning' || value === 'full' || value === 'unavailable';
+function parseCapacity(value: unknown): CheckoutDomainCapacity | null {
+  if (value === undefined || value === null) return null;
+  if (!record(value) || !capacityState(value.state) || value.scope !== 'workspace' || value.includedLimit !== 2 || value.conservative !== true
+    || value.extraDomainMonthlyUsd !== '0.25' || value.automaticUpgrade !== false || typeof value.inventoryComplete !== 'boolean'
+    || !validDate(value.checkedAt)) throw invalid();
+  const used: number | null = value.used === null ? null : typeof value.used === 'number' ? value.used : (() => { throw invalid(); })();
+  const remaining: number | null = value.remaining === null ? null : typeof value.remaining === 'number' ? value.remaining : (() => { throw invalid(); })();
+  if (used !== null && (!Number.isSafeInteger(used) || used < 0) || remaining !== null && (!Number.isSafeInteger(remaining) || remaining < 0)) throw invalid();
+  if (typeof value.estimatedMonthlyOverageUsd !== 'string' && value.estimatedMonthlyOverageUsd !== null) throw invalid();
+  if (value.state === 'unavailable') {
+    if (value.inventoryComplete || used !== null || remaining !== null || value.estimatedMonthlyOverageUsd !== null || value.checkedAt !== null) throw invalid();
+  } else {
+    if (!value.inventoryComplete || used === null || used > 2000 || remaining === null || remaining !== Math.max(0, 2 - used)
+      || typeof value.checkedAt !== 'string' || !Number.isFinite(Date.parse(value.checkedAt))) throw invalid();
+    const expectedState = remaining === 0 ? 'full' : remaining === 1 ? 'warning' : 'ok';
+    const estimateMinor = Math.max(0, used - 2) * 25;
+    if (value.state !== expectedState || value.estimatedMonthlyOverageUsd !== `${Math.floor(estimateMinor / 100)}.${String(estimateMinor % 100).padStart(2, '0')}`) throw invalid();
+  }
+  return { state: value.state, scope: 'workspace', used: used as number | null, includedLimit: 2, remaining: remaining as number | null,
+    conservative: true, extraDomainMonthlyUsd: '0.25', estimatedMonthlyOverageUsd: value.estimatedMonthlyOverageUsd as string | null,
+    checkedAt: value.checkedAt as string | null, inventoryComplete: value.inventoryComplete, automaticUpgrade: false };
+}
 export function checkoutDomainIsCurrent(status: CheckoutDomainsStatus | null, now = Date.now()): boolean {
   const domain = status?.domain;
   const checked = Date.parse(domain?.lastCheckedAt || ''), until = Date.parse(domain?.verificationExpiresAt || '');
@@ -99,11 +128,13 @@ export function parseCheckoutDomainsStatus(value: unknown, storeId: string): Che
       || c.requirements.length > 20 || c.requirements.some(code => typeof code !== 'string' || !Object.hasOwn(checkoutDomainConfigurationActions, code))) throw invalid();
     requirements.push(...c.requirements as string[]);
   }
+  const capacity = parseCapacity(value.capacity);
   const result: CheckoutDomainsStatus = { storeId, sourceImplemented: value.sourceImplemented as boolean, nativeVerified: value.nativeVerified as boolean,
     configured: value.configured as boolean, schemaReady: value.schemaReady as boolean, available: value.available as boolean,
     provisioningSchemaReady: value.provisioningSchemaReady === true,
     registrationApproved: value.registrationApproved as boolean, domain,
     configuration: { readOnly: !value.registrationApproved, requirements: [...new Set(requirements)], hostnameRequired: !domain, hostnameRule },
+    capacity,
     message: !value.schemaReady ? 'Checkout domain schema is not installed.' : !value.configured ? 'Checkout domain verification providers are not configured.'
       : !domain ? 'No custom domain has been supplied or claimed.' : 'Verification is bounded and must be refreshed after DNS or certificate changes.' };
   if ((result.available || result.nativeVerified || domain?.verified || domain?.available || domain?.ssl.healthy)

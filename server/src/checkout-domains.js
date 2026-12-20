@@ -159,6 +159,23 @@ function view(saved, configured) {
     ssl: { healthy: verified, validFrom: iso(saved.ssl_not_before), expiresAt: iso(saved.ssl_not_after) },
     checkoutUrl: verified ? `https://${saved.hostname}/checkout` : null };
 }
+function unavailableCapacity() {
+  return { state: 'unavailable', scope: 'workspace', used: null, includedLimit: 2, remaining: null,
+    conservative: true, extraDomainMonthlyUsd: '0.25', estimatedMonthlyOverageUsd: null,
+    checkedAt: null, inventoryComplete: false, automaticUpgrade: false };
+}
+function capacitySnapshot(value) {
+  if (!value || value.scope !== 'workspace' || value.includedLimit !== 2 || value.conservative !== true
+    || !Number.isInteger(value.used) || value.used < 0 || value.inventoryComplete !== true) return unavailableCapacity();
+  const remaining = Math.max(2 - value.used, 0);
+  const overage = Math.max(value.used - 2, 0);
+  const checkedAt = typeof value.checkedAt === 'string' && Number.isFinite(Date.parse(value.checkedAt))
+    ? new Date(value.checkedAt).toISOString() : new Date().toISOString();
+  return { state: remaining >= 2 ? 'ok' : remaining === 1 ? 'warning' : 'full', scope: 'workspace', used: value.used,
+    includedLimit: 2, remaining, conservative: true, extraDomainMonthlyUsd: '0.25',
+    estimatedMonthlyOverageUsd: `${Math.floor(overage * 25 / 100)}.${String(overage * 25 % 100).padStart(2, '0')}`, checkedAt,
+    inventoryComplete: true, automaticUpgrade: false };
+}
 
 /** Integration contract:
  * - Parent retains session, exact APP_ORIGIN/CSRF, paid access and owned row gates
@@ -240,7 +257,14 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
     });
   }
   async function status(session, row) {
-    deadline(await current(session, row), session.user, Date.now() + 300000);
+    const currentRow = await current(session, row);
+    deadline(currentRow, session.user, Date.now() + 300000);
+    const capacityAuthorized = currentRow.owner_admin_access === true && session.user.id === OWNER_ADMIN_USER_ID
+      && session.user.email === OWNER_ADMIN_EMAIL;
+    let capacity = null;
+    if (capacityAuthorized && provider?.configured === true && typeof provider.capacity === 'function') {
+      try { capacity = capacitySnapshot(await provider.capacity()); } catch { capacity = unavailableCapacity(); }
+    }
     const schemaReady = await checkoutDomainsSchemaReady(pool);
     const provisioningSchemaReady = schemaReady && await checkoutDomainProvisioningSchemaReady(pool);
     const registrationApproved = configured && schemaReady && mutationsApproved && provisioningSchemaReady;
@@ -260,7 +284,7 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
       ...((provider?.requirements || []).filter(code => ['render_target_required', 'separate_render_read_key_required',
         'deployment_key_reuse_forbidden', 'exact_service_key_pin_required', 'read_only_key_confirmation_required'].includes(code)))
     ];
-    return { storeId: row.id, sourceImplemented: true, nativeVerified: Boolean(healthy(saved, configured && schemaReady)), configured, schemaReady,
+    return { storeId: row.id, sourceImplemented: true, nativeVerified: Boolean(healthy(saved, configured && schemaReady)), configured, schemaReady, capacity,
       domain: view(saved, configured && schemaReady), available: Boolean(healthy(saved, configured && schemaReady)),
       registrationApproved, provisioningSchemaReady,
       configuration: { readOnly: !registrationApproved, requirements: [...new Set(requirements)],

@@ -428,3 +428,35 @@ test('foreign merchant sessions and paid-expired status cannot read or mutate do
   await assert.rejects(f.domains.status(f.session, f.row), { code: 'subscription_required' });
   assert.equal(f.calls.service, 0); assert.equal(f.calls.native.length, 0);
 });
+test('capacity status is owner-admin-only, privacy-preserving, and fail-closed on read failure', async () => {
+  const merchant = fixture(); let reads = 0;
+  merchant.provider.capacity = async () => { reads++; return { includedLimit: 2, used: 3, scope: 'workspace', conservative: true, inventoryComplete: true }; };
+  const ordinary = await merchant.domains.status(merchant.session, merchant.row);
+  assert.equal(ordinary.capacity, null); assert.equal(reads, 0);
+  const admin = fixture({ admin: true }); admin.provider.capacity = async () => { reads++; throw new Error('PRIVATE_NATIVE_ERROR'); };
+  const unavailable = await admin.domains.status(admin.session, admin.row);
+  assert.deepEqual(unavailable.capacity, { state: 'unavailable', scope: 'workspace', used: null, includedLimit: 2,
+    remaining: null, conservative: true, extraDomainMonthlyUsd: '0.25', estimatedMonthlyOverageUsd: null,
+    checkedAt: null, inventoryComplete: false, automaticUpgrade: false });
+  assert.doesNotMatch(JSON.stringify(unavailable), /PRIVATE_NATIVE_ERROR/);
+});
+
+test('owner capacity reports exact successful counts and decimal estimates without exposing native objects', async () => {
+  for (const used of [0, 1, 2, 3, 7, 100]) {
+    const f = fixture({ admin: true }); const checkedAt = new Date().toISOString();
+    f.provider.capacity = async () => ({ includedLimit: 2, used, scope: 'workspace', conservative: true,
+      inventoryComplete: true, checkedAt, nativeObject: 'PRIVATE_NATIVE_OBJECT' });
+    const result = await f.domains.status(f.session, f.row), c = result.capacity;
+    assert.equal(c.used, used); assert.equal(c.remaining, Math.max(0, 2 - used));
+    assert.equal(c.state, used === 0 ? 'ok' : used === 1 ? 'warning' : 'full');
+    const minor = Math.max(0, used - 2) * 25;
+    assert.equal(c.estimatedMonthlyOverageUsd, `${Math.floor(minor / 100)}.${String(minor % 100).padStart(2, '0')}`);
+    assert.equal(c.checkedAt, checkedAt); assert.equal(c.automaticUpgrade, false);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_NATIVE_OBJECT/);
+  }
+  const f = fixture({ admin: true }); f.provider.capacity = async () => {
+    f.state.row.owner_id = randomUUID();
+    return { includedLimit: 2, used: 1, scope: 'workspace', conservative: true, inventoryComplete: true };
+  };
+  await assert.rejects(f.domains.status(f.session, f.row));
+});

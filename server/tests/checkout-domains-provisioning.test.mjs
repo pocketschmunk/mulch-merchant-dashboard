@@ -59,7 +59,10 @@ test('concrete transport adds one chosen hostname with official 201 array and se
 test('native workspace inventory counts other services, aliases and unverified domains; minimum included allowance blocks overage', async () => {
   for (const [domains, otherDomains] of [[2, 0], [1, 1], [0, 2]]) {
     const f = fixture(); Object.assign(f.state, { domains, otherDomains });
-    assert.deepEqual(await f.provider.capacity(), { includedLimit: 2, used: 2, canAdd: false, scope: 'workspace', conservative: true });
+    const snapshot = await f.provider.capacity();
+    assert.deepEqual({ ...snapshot, checkedAt: undefined }, { includedLimit: 2, used: 2, canAdd: false,
+      scope: 'workspace', conservative: true, inventoryComplete: true, checkedAt: undefined });
+    assert.ok(Number.isFinite(Date.parse(snapshot.checkedAt)));
     await assert.rejects(f.provider.register(HOST), { code: 'checkout_domain_free_capacity_exhausted' });
     assert.equal(f.calls.some(c => c.options.method === 'POST'), false);
   }
@@ -77,6 +80,23 @@ test('incomplete/malformed/out-of-workspace native capacity inventory never auth
     await assert.rejects(f.provider.register(HOST), { code: 'checkout_domain_provider_unavailable' });
     assert.equal(f.calls.some(c => c.options.method === 'POST'), false);
   }
+});
+test('read-only capacity remains available without mutation approvals and follows finite cursor pages', async () => {
+  const f = fixture({ env: { ...ENV, MULCH_CHECKOUT_DOMAINS_PROVIDER_MUTATIONS_APPROVED: undefined,
+    MULCH_CHECKOUT_DOMAINS_COST_APPROVED: undefined, MULCH_CHECKOUT_DOMAINS_RENDER_CAPACITY_EXCLUSIVE_WRITER_CONFIRMED: undefined },
+    alter: url => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/v1/services' && parsed.searchParams.has('cursor')) {
+        return Response.json([{ service: service(SERVICE), cursor: 'service-final' }]);
+      }
+      return undefined;
+    } });
+  assert.equal(f.provider.mutationsApproved, false);
+  assert.equal(typeof f.provider.register, 'undefined');
+  const snapshot = await f.provider.capacity();
+  assert.equal(snapshot.inventoryComplete, true);
+  assert.equal(snapshot.used, 0);
+  assert.equal(f.calls.some(call => call.options.method === 'POST'), false);
 });
 test('create rejects object/paired alias/wrong status and never retries an uncertain add', async () => {
   for (const [body, status] of [[domain(), 201], [[domain(), { ...domain(), name: 'www.domains-transport.com' }], 201],
@@ -125,5 +145,31 @@ test('paid-store pre-mutation reauthorization runs after provider preflight; rej
       throw Object.assign(new Error('Paid store expired'), { code: 'subscription_required' });
     } }), { code: 'subscription_required' });
     assert.equal(checked, 1); assert.equal(f.calls.some(c => c.options.method === 'POST'), false);
+  }
+});
+
+test('read-only inventory actually follows full service and domain cursor pages and rejects repeated cursors', async () => {
+  const firstServices = [{ service: service(SERVICE), cursor: 'target-service' },
+    ...Array.from({ length: 49 }, (_, i) => ({ service: { ...service(`srv-${String(i).padStart(20, '0')}`), type: 'private_service' }, cursor: `private-${i}` }))];
+  const targetDomains = Array.from({ length: 51 }, (_, i) => ({ cursor: `domain-page-${i}`,
+    customDomain: { ...domain(), id: `cdm_paged_${i}`, name: `checkout-${i}.domains-transport.com` } }));
+  const otherDomains = [{ cursor: 'other-final', customDomain: { ...domain(), id: 'cdm_other_final', server: { id: OTHER } } }];
+  for (const repeated of [false, true]) {
+    const f = fixture({ env: { ...ENV, MULCH_CHECKOUT_DOMAINS_PROVIDER_MUTATIONS_APPROVED: undefined },
+      alter: url => {
+        const u = new URL(url), cursor = u.searchParams.get('cursor');
+        if (u.pathname === '/v1/services') return Response.json(cursor ? [{ service: service(OTHER), cursor: 'other-service' }] : firstServices);
+        if (u.pathname === `/v1/services/${SERVICE}/custom-domains`) return Response.json(cursor && !repeated ? targetDomains.slice(50) : targetDomains.slice(0, 50));
+        if (u.pathname === `/v1/services/${OTHER}/custom-domains`) return Response.json(otherDomains);
+        return undefined;
+      } });
+    if (repeated) await assert.rejects(f.provider.capacity(), { code: 'checkout_domain_provider_unavailable' });
+    else {
+      const snapshot = await f.provider.capacity(); assert.equal(snapshot.used, targetDomains.length + otherDomains.length);
+      assert.equal(snapshot.inventoryComplete, true); assert.equal(snapshot.canAdd, false);
+    }
+    assert.ok(f.calls.some(c => new URL(c.url).pathname === '/v1/services' && new URL(c.url).searchParams.get('cursor') === 'private-48'));
+    assert.ok(f.calls.some(c => new URL(c.url).pathname === `/v1/services/${SERVICE}/custom-domains` && new URL(c.url).searchParams.get('cursor') === 'domain-page-49'));
+    assert.equal(f.calls.some(c => c.options.method !== 'GET'), false);
   }
 });

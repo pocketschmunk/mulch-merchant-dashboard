@@ -165,38 +165,62 @@ export function createCheckoutDomainRenderProvider({ env = {}, fetchImpl = globa
     return name;
   }
   async function capacity(options = {}) {
-    if (!mutationsApproved) unavailable();
     // Render documents 2/15/25 included workspace domains (Hobby/Pro/Scale),
     // but the owner API does NOT expose the plan or an atomic no-overage flag.
     // Use the minimum documented allowance (2), never an asserted larger plan.
     // Count all native domains, including apex/www aliases and unverified ones.
     // An operator must control all other workspace writers; DB serialization
     // only coordinates this application's writers, not the Render Dashboard.
-    const services = await request(`/services?ownerId=${CHECKOUT_DOMAIN_RENDER_OWNER}&includePreviews=true&limit=100`,
-      { signal: options.signal, inventory: true });
-    // Bound inventory instead of ever treating an incomplete page as free.
-    if (!Array.isArray(services) || !services.length || services.length >= 100) unavailable();
-    const ids = new Set(); let used = 0;
-    for (const entry of services) {
-      const value = entry?.service;
-      if (typeof entry?.cursor !== 'string' || value?.ownerId !== CHECKOUT_DOMAIN_RENDER_OWNER
-        || typeof value.id !== 'string' || !/^srv-[a-z0-9]{20}$/.test(value.id) || ids.has(value.id)
-        || !['web_service','static_site','private_service','background_worker','cron_job'].includes(value.type)) unavailable();
-      ids.add(value.id);
-      if (!['web_service','static_site'].includes(value.type)) continue;
-      const domains = await request(`/services/${value.id}/custom-domains?limit=100`, { signal: options.signal, inventory: true });
-      if (!Array.isArray(domains) || domains.length >= 100) unavailable();
-      const domainIds = new Set();
-      for (const item of domains) {
-        const d = item?.customDomain;
-        if (typeof item?.cursor !== 'string' || typeof d?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(d.id)
-          || domainIds.has(d.id) || typeof d.name !== 'string' || !['apex','subdomain'].includes(d.domainType)
-          || (d.server !== undefined && d.server?.id !== value.id)) unavailable();
-        domainIds.add(d.id); used++;
+    const pageSize = 50, maxCalls = 60, maxPages = 20, maxServices = 100, maxDomains = 2000;
+    const deadline = linkedSignal(options.signal, 20000), signal = deadline.signal;
+    let calls = 0;
+    const readPage = async path => {
+      if (++calls > maxCalls) unavailable();
+      return request(path, { signal, inventory: true });
+    };
+    const pages = async (path, label, maximum, allowEmpty = false) => {
+      const values = []; const seenCursors = new Set(); let cursor = null;
+      for (let page = 0; page < maxPages; page++) {
+        const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
+        const batch = await readPage(`${path}${path.includes('?') ? suffix : `?limit=${pageSize}${suffix}`}`);
+        if (!Array.isArray(batch) || batch.length > pageSize) unavailable();
+        if (!batch.length) { if (!values.length && !allowEmpty) unavailable(); return values; }
+        for (const item of batch) {
+          if (typeof item?.cursor !== 'string' || !item.cursor || seenCursors.has(item.cursor)) unavailable();
+          seenCursors.add(item.cursor); values.push(item);
+          if (values.length > maximum) unavailable();
+        }
+        if (batch.length < pageSize) return values;
+        cursor = batch.at(-1).cursor;
       }
-    }
-    if (!ids.has(CHECKOUT_DOMAIN_RENDER_SERVICE)) unavailable();
-    return Object.freeze({ includedLimit: 2, used, canAdd: used < 2, scope: 'workspace', conservative: true });
+      unavailable();
+    };
+    try {
+      await service({ signal });
+      const services = await pages(`/services?ownerId=${CHECKOUT_DOMAIN_RENDER_OWNER}&includePreviews=true&limit=${pageSize}`, 'services', maxServices);
+      const ids = new Set(), domainIds = new Set(); let used = 0;
+      for (const entry of services) {
+        const value = entry?.service;
+        if (value?.ownerId !== CHECKOUT_DOMAIN_RENDER_OWNER || typeof value.id !== 'string'
+          || !/^srv-[a-z0-9]{20}$/.test(value.id) || ids.has(value.id)
+          || !['web_service','static_site','private_service','background_worker','cron_job'].includes(value.type)) unavailable();
+        ids.add(value.id);
+        if (!['web_service','static_site'].includes(value.type)) continue;
+        const domains = await pages(`/services/${value.id}/custom-domains?limit=${pageSize}`, 'domains', maxDomains, true);
+        for (const item of domains) {
+          const d = item?.customDomain;
+          if (typeof d?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(d.id)
+            || domainIds.has(d.id) || typeof d.name !== 'string' || !['apex','subdomain'].includes(d.domainType)
+            || (d.server !== undefined && d.server?.id !== value.id)) unavailable();
+          domainIds.add(d.id); used++;
+          if (used > maxDomains) unavailable();
+        }
+      }
+      if (!ids.has(CHECKOUT_DOMAIN_RENDER_SERVICE)) unavailable();
+      await service({ signal });
+      return Object.freeze({ includedLimit: 2, used, canAdd: used < 2, scope: 'workspace', conservative: true,
+        inventoryComplete: true, checkedAt: new Date().toISOString() });
+    } finally { deadline.close(); }
   }
   async function register(hostname, options = {}) {
     if (!mutationsApproved) unavailable();
@@ -231,8 +255,8 @@ export function createCheckoutDomainRenderProvider({ env = {}, fetchImpl = globa
     await service(options);
     return Object.freeze({ triggered: true, domainId: prior.id });
   }
-  return Object.freeze({ configured, requirements, provisioningRequirements, mutationsApproved, service, domain,
-    ...(mutationsApproved ? { register, verify, capacity } : {}) });
+  return Object.freeze({ configured, requirements, provisioningRequirements, mutationsApproved, service, domain, capacity,
+    ...(mutationsApproved ? { register, verify } : {}) });
 }
 
 /** DNS/TLS read-only probes. Exact direct CNAME, retained TXT, no AAAA, and public

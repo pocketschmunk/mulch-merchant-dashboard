@@ -10,7 +10,7 @@ import { CUSTOMER_TRACKING_POLICY } from '../src/lib/customer-tracking';
 import type { CustomerTrackingConsent } from '../src/lib/customer-tracking';
 import { blankShopperTrackingConsent, createShopperTrackingConsent, shopperTrackingStore } from '../src/lib/shopper-tracking-consent';
 import type { ShopperTrackingNotice } from '../src/lib/shopper-tracking-consent';
-import { ShopperTrackingConsent } from '../src/components/ShopperTrackingConsent';
+import { ShopperTrackingConsent, metaOnlyShopperTrackingConsent } from '../src/components/ShopperTrackingConsent';
 import { createShopperApi, submitShopperPayment } from '../src/lib/shopper-checkout';
 import type { ShopperBilling, ShopperCheckout } from '../src/lib/shopper-checkout';
 
@@ -53,15 +53,40 @@ function harness(options: { origin?: string; late?: boolean; lateTags?: boolean;
   return { controller, target, scripts, calls, notices, timers, install };
 }
 
-test('CMP renders all seven purposes unchecked, exact current policy and honest cookie/revocation text', () => {
+test('CMP renders only first-party and Meta purposes unchecked, exact current policy and honest Meta cookie/revocation text', () => {
   const choices = blankShopperTrackingConsent();
   assert.equal(choices.policyVersion, CUSTOMER_TRACKING_POLICY);
   assert.equal(Object.values(choices).filter(value => value === false).length, 7);
   const html = renderToStaticMarkup(<ShopperTrackingConsent state="off" onConsent={() => { throw new Error('SSR must not consent'); }} />);
-  assert.equal((html.match(/type="checkbox"/g) ?? []).length, 7); assert.doesNotMatch(html, /checked=|<script/);
+  assert.equal((html.match(/type="checkbox"/g) ?? []).length, 5); assert.doesNotMatch(html, /checked=|<script|Google|GA4/);
+  assert.match(html, /Allow Mulch first-party checkout analytics/); assert.match(html, /Share consented advertising events with Meta/);
+  assert.match(html, /Allow Meta advertising data use/); assert.match(html, /Allow Meta advertising personalization/);
+  assert.match(html, /Allow Meta Pixel browser tags and cookies/); assert.match(html, /Meta browser tags may use Meta cookies/);
   assert.match(html, /Save selected purposes/); assert.match(html, /Reject \/ revoke optional tracking/); assert.match(html, /mulch-tracking-2026-12-10/);
   const revoked = renderToStaticMarkup(<ShopperTrackingConsent state="revocation-unconfirmed" onConsent={() => {}} />);
-  assert.match(revoked, /server revocation could not be confirmed/); assert.match(revoked, /cookies are not erased/);
+  assert.match(revoked, /server revocation could not be confirmed/); assert.match(revoked, /Meta cookies are not erased/);
+});
+test('Meta-only UI saved choices explicitly deny both legacy Google purposes for every visible purpose combination', () => {
+  const keys = ['analytics', 'metaAds', 'adUserData', 'adPersonalization', 'browserTags'] as const;
+  for (let bits = 0; bits < 32; bits++) {
+    const previous = { ...blankShopperTrackingConsent(), googleAnalytics: true, googleAds: true };
+    keys.forEach((key, index) => { previous[key] = Boolean(bits & (1 << index)); });
+    const saved = metaOnlyShopperTrackingConsent(previous);
+    assert.equal(saved.googleAnalytics, false); assert.equal(saved.googleAds, false); assert.equal(saved.policyVersion, CUSTOMER_TRACKING_POLICY);
+    for (const key of keys) assert.equal(saved[key], previous[key]);
+    assert.equal(previous.googleAnalytics, true); assert.equal(previous.googleAds, true); assert.notEqual(saved, previous);
+  }
+  assert.deepEqual(metaOnlyShopperTrackingConsent(blankShopperTrackingConsent()), blankShopperTrackingConsent());
+});
+test('Meta-only UI consent sent through the existing checkout controller excludes Google even with stale true flags', async () => {
+  const h = harness({ tags: true });
+  h.controller.consent(metaOnlyShopperTrackingConsent(enabled({ googleAnalytics: true, googleAds: true, metaAds: true, adUserData: true, adPersonalization: true, browserTags: true })));
+  await h.controller.settled();
+  const saved = h.calls[0].body;
+  assert.equal(saved.analytics, true); assert.equal(saved.metaAds, true); assert.equal(saved.adUserData, true); assert.equal(saved.adPersonalization, true); assert.equal(saved.browserTags, true);
+  assert.equal(saved.googleAnalytics, false); assert.equal(saved.googleAds, false); assert.equal(h.scripts.length, 1);
+  assert.equal(h.scripts.some(script => script.src.includes('googletagmanager')), false);
+  h.controller.dispose(); await tick();
 });
 test('genuine cart/checkout facts alone do not load a script, send tracking, or create tags', async () => {
   const h = harness({ tags: true });

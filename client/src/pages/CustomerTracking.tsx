@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { describeError, request } from '../lib/api';
 import type { Requester } from '../lib/api';
 import { customerTrackingStatus, customerTrackingStatistics, customerTrackingDeliveryLabel, customerTrackingIssueLabel, saveTrackingDestination, verifyTrackingDestination, disconnectTrackingDestination } from '../lib/customer-tracking';
-import type { CustomerTrackingStatus, CustomerTrackingStatistics, TrackingProvider, TrackingDestination } from '../lib/customer-tracking';
+import type { CustomerTrackingStatus, CustomerTrackingStatistics, TrackingDestination } from '../lib/customer-tracking';
 
 const exactUsd = (minor: string) => {
   if (!/^(0|[1-9][0-9]*)$/.test(minor)) return 'Unavailable';
@@ -10,66 +10,60 @@ const exactUsd = (minor: string) => {
   return `$${(cents / 100n).toLocaleString('en-US')}.${(cents % 100n).toString().padStart(2, '0')}`;
 };
 export function CustomerTrackingDelivery({ status }: { status: CustomerTrackingStatus }) {
-  const name = (provider: 'meta' | 'google') => provider === 'meta' ? 'Meta Conversions API' : 'Google Analytics 4';
-  return <><p>{status.retention}</p><p>Provider delivery has not been externally verified. {status.receiptMeaning}.</p>
-    <h2>Server destinations</h2>{status.destinations.length === 0 ? <p>No unique enabled exact-store destination has been configured.</p> :
-      <ul>{status.destinations.map(target => <li key={target.provider}>{name(target.provider)}: {target.configured
+  const destinations = status.destinations.filter(target => target.provider === 'meta');
+  const delivery = status.delivery.filter(item => item.provider === 'meta');
+  return <><p>{status.retention}</p><p>Meta delivery has not been externally verified. {status.receiptMeaning}.</p>
+    <h2>Meta server destinations</h2>{destinations.length === 0 ? <p>No unique enabled exact-store Meta server destination has been configured.</p> :
+      <ul>{destinations.map(target => <li key={target.provider}>Meta Conversions API: {target.configured
         ? 'Approved server credentials configured; reporting unverified' : `Blocked: ${customerTrackingIssueLabel(target.issue) || 'approved exact-store credentials unavailable'}`}</li>)}</ul>}
-    <p>Google delivery uses GA4 Measurement Protocol, not a Google Ads conversion action. GA4 revenue excludes tax and shipping; tax-inclusive or order-level discounted purchases without verified net item prices are count-only.</p>
-    <p>Unknown outcomes are never replayed. Google requests have one attempt. Only explicit retryable Meta responses permit up to five attempts with the original event ID.</p>
-    <table><caption>Durable delivery outcomes (last 90 days)</caption><thead><tr><th>Provider</th><th>Acceptance</th><th>Diagnostic</th><th>Events</th><th>Maximum attempts</th></tr></thead>
-      <tbody>{status.delivery.length === 0 ? <tr><td colSpan={5}>No external delivery receipts recorded. This is not proof of a native connection.</td></tr> :
-        status.delivery.map((item, index) => <tr key={`${item.provider}:${item.state}:${item.issue ?? ''}:${index}`}><td>{name(item.provider)}</td>
+    <p>Unknown outcomes are never replayed. Only explicit retryable Meta responses permit up to five attempts with the original event ID.</p>
+    <table><caption>Durable Meta delivery outcomes (last 90 days)</caption><thead><tr><th>Provider</th><th>Acceptance</th><th>Diagnostic</th><th>Events</th><th>Maximum attempts</th></tr></thead>
+      <tbody>{delivery.length === 0 ? <tr><td colSpan={5}>No Meta delivery receipts recorded. This is not proof of a native connection.</td></tr> :
+        delivery.map((item, index) => <tr key={`${item.provider}:${item.state}:${item.issue ?? ''}:${index}`}><td>Meta Conversions API</td>
           <td>{customerTrackingDeliveryLabel(item)}</td><td>{customerTrackingIssueLabel(item.issue) || '—'}</td><td>{item.count}</td><td>{item.maximum_attempts ?? '—'}</td></tr>)}</tbody></table>
   </>;
 }
 export function CustomerTrackingDestinations({ storeId, csrf, requester, status, onChanged }: {
   storeId: string; csrf: string; requester: Requester; status: CustomerTrackingStatus; onChanged: () => Promise<void>;
 }) {
-  const [provider,setProvider] = useState<TrackingProvider>('meta');
   const [mode,setMode] = useState<TrackingDestination['mode']>('server');
   const [destinationId,setDestinationId] = useState(''); const [secret,setSecret] = useState('');
-  const [graphVersion,setGraphVersion] = useState('v27.0'); const [region,setRegion] = useState<'global' | 'eu'>('global');
+  const [graphVersion,setGraphVersion] = useState('v27.0');
   const [busy,setBusy] = useState(false), [notice,setNotice] = useState<string | null>(null);
   const lease = useRef(0); useEffect(() => () => { lease.current += 1; },[storeId,csrf,requester]);
   const run = async (work: () => Promise<unknown>) => {
     if (busy || !csrf) return; const stamp = lease.current; setBusy(true); setNotice(null);
-    try { await work(); if (stamp === lease.current) { setSecret(''); setNotice('Configuration operation confirmed. Provider reporting remains unverified.'); await onChanged(); } }
-    catch { if (stamp === lease.current) { setSecret(''); setNotice('The operation was not confirmed. Check current status and re-enter credentials if needed. No provider success is implied.'); } }
+    try { await work(); if (stamp === lease.current) { setSecret(''); setNotice('Configuration operation confirmed. Meta reporting remains unverified.'); await onChanged(); } }
+    catch { if (stamp === lease.current) { setSecret(''); setNotice('The operation was not confirmed. Check current status and re-enter credentials if needed. No Meta success is implied.'); } }
     finally { if (stamp === lease.current) setBusy(false); }
   };
-  const name = (value: TrackingProvider) => ({ meta:'Meta Pixel / Conversions API', google:'Google Analytics 4', google_ads:'Google Ads website conversion action' })[value];
-  const configured = status.configuration ?? [];
-  return <section aria-labelledby="advertising-destinations-heading"><h2 id="advertising-destinations-heading">Advertising destinations</h2>
+  const configured = (status.configuration ?? []).filter(target => target.provider === 'meta');
+  return <section aria-labelledby="advertising-destinations-heading"><h2 id="advertising-destinations-heading">Meta Pixel and Conversions API</h2>
     <p>Credentials are write-only, encrypted, and bound to this paid owned store. Public integration drafts above do not activate delivery.</p>
-    <p>Saving validates format, not provider credentials or reporting. Verify reads a Meta Pixel without sending events; GA4 verification checks a non-reporting payload but cannot validate its API secret. Browser-only IDs have no native verification API here.</p>
-    <p>Meta uses your Pixel ID and Conversions API access token from Events Manager. GA4 uses your web stream G-ID and Measurement Protocol API secret (Admin → Data streams → Measurement Protocol API secrets). Google Ads uses the actual AW-ID/conversion-label from the website conversion event snippet, not a GA4 G-ID.</p>
+    <p>Saving validates format, not Meta credentials or reporting. Verify reads a Meta Pixel without sending events; browser-only Pixel IDs have no native verification API here.</p>
+    <p>Use your Meta Pixel ID and, for server delivery, your Conversions API access token from Events Manager.</p>
     {!status.destinationSchemaReady && <p role="status">Destination migration 028 is not installed. No credentials can be saved.</p>}
     {!status.credentialStorageReady && <p role="status">The existing server payload encryption key is unavailable. No credentials can be saved.</p>}
-    <form onSubmit={event => { event.preventDefault(); void run(() => saveTrackingDestination(storeId,{ requestId:crypto.randomUUID(), provider,destinationId,mode,
-      ...(mode !== 'browser' ? { secret, ...(provider === 'meta' ? { graphVersion } : { region }) } : {}) },csrf,requester)); }}>
-      <fieldset disabled={busy || !csrf || !status.destinationSchemaReady || !status.credentialStorageReady}><legend>Configure or replace a destination</legend>
-        <label>Provider <select value={provider} onChange={event => { const value = event.target.value as TrackingProvider; setProvider(value); setMode(value === 'google_ads' ? 'browser' : 'server'); setSecret(''); setDestinationId(''); }}>
-          <option value="meta">Meta Pixel / CAPI</option><option value="google">Google Analytics 4</option><option value="google_ads">Google Ads conversion action</option></select></label>
+    <form onSubmit={event => { event.preventDefault(); void run(() => saveTrackingDestination(storeId,{ requestId:crypto.randomUUID(), provider:'meta',destinationId,mode,
+      ...(mode !== 'browser' ? { secret,graphVersion } : {}) },csrf,requester)); }}>
+      <fieldset disabled={busy || !csrf || !status.destinationSchemaReady || !status.credentialStorageReady}><legend>Configure or replace a Meta destination</legend>
         <label>Delivery channel <select value={mode} onChange={event => { setMode(event.target.value as TrackingDestination['mode']); setSecret(''); }}>
-          {provider !== 'google_ads' && <option value="server">Server</option>}<option value="browser">Consented browser tag</option>{provider === 'meta' && <option value="both">Pixel + CAPI (deduplicated)</option>}</select></label>
-        <label>{provider === 'meta' ? 'Pixel ID' : provider === 'google' ? 'GA4 Measurement ID (G-…)' : 'Google Ads AW-ID/conversion-label'} <input required maxLength={100} value={destinationId} onChange={event => setDestinationId(event.target.value)} autoComplete="off" /></label>
-        {mode !== 'browser' && <label>{provider === 'meta' ? 'Meta CAPI access token' : 'GA4 Measurement Protocol API secret'} <input type="password" required maxLength={4096} value={secret} onChange={event => setSecret(event.target.value)} autoComplete="new-password" spellCheck={false} /></label>}
-        {mode !== 'browser' && provider === 'meta' && <label>Meta Graph API version <input required value={graphVersion} maxLength={6} onChange={event => setGraphVersion(event.target.value)} /></label>}
-        {mode !== 'browser' && provider === 'google' && <label>GA4 collection region <select value={region} onChange={event => setRegion(event.target.value as 'global' | 'eu')}><option value="global">Global</option><option value="eu">EU</option></select></label>}
-        <p>GA4 uses one channel to prevent duplicate funnel events. Meta Pixel and CAPI share the same event ID. Google Ads conversion tags run only for server-verified original captured payments and explicit Google Ads plus advertising-data consent.</p>
+          <option value="server">Conversions API only (server)</option><option value="browser">Meta Pixel only (consented browser)</option><option value="both">Meta Pixel + CAPI (deduplicated)</option></select></label>
+        <label>Pixel ID <input required maxLength={100} value={destinationId} onChange={event => setDestinationId(event.target.value)} autoComplete="off" /></label>
+        {mode !== 'browser' && <label>Meta CAPI access token <input type="password" required maxLength={4096} value={secret} onChange={event => setSecret(event.target.value)} autoComplete="new-password" spellCheck={false} /></label>}
+        {mode !== 'browser' && <label>Meta Graph API version <input required value={graphVersion} maxLength={6} onChange={event => setGraphVersion(event.target.value)} /></label>}
+        <p>Meta Pixel and Conversions API share the same event ID for deduplication when both channels are enabled.</p>
         <button type="submit">Save encrypted destination</button>
       </fieldset>
     </form>
     {notice && <p role="status">{notice}</p>}
-    {configured.length === 0 ? <p>No merchant destination is configured.</p> : <ul>{configured.map(target => <li key={target.id}>
-      <strong>{name(target.provider)}</strong>: {target.destinationId} · {target.mode} · {target.validationState.replaceAll('_',' ')} · {target.credentialPresent ? 'Credential stored (never returned)' : 'Public browser tag; no server credential'}
+    {configured.length === 0 ? <p>No merchant Meta destination is configured.</p> : <ul>{configured.map(target => <li key={target.id}>
+      <strong>Meta Pixel / Conversions API</strong>: {target.destinationId} · {target.mode} · {target.validationState.replaceAll('_',' ')} · {target.credentialPresent ? 'Credential stored (never returned)' : 'Public browser tag; no server credential'}
       <p>Native event acceptance and reporting: unverified. {target.verificationMeaning.replaceAll('-',' ')}.</p>
       <button type="button" disabled={busy || !csrf} onClick={() => { void run(() => verifyTrackingDestination(storeId,target.id,csrf,requester)); }}>Verify configuration (no reporting event)</button>{' '}
       <button type="button" disabled={busy || !csrf} onClick={() => { void run(() => disconnectTrackingDestination(storeId,target.id,csrf,requester)); }}>Disconnect destination</button>
     </li>)}</ul>}
-    <p>New Google Ads server-side offline conversion integrations require Google's Data Manager API; the legacy UploadClickConversions endpoint is restricted for new callers. This implementation supports real website AW-ID/label actions only, not server-side Ads uploads or invented click IDs.</p>
-    <p>Provider browser tags load only after explicit browser-tag consent and provider purpose consent; they may use provider cookies. No customer email, address, arbitrary page URL, or browser-asserted payment amount is supplied by Mulch. Unknown outcomes are not replayed, including lost browser command receipts.</p>
+    <p>Meta Pixel browser tags load only after explicit Meta advertising and browser-tag consent; they may use Meta cookies. No customer email, address, arbitrary page URL, or browser-asserted payment amount is supplied by Mulch. Unknown outcomes are not replayed, including lost browser command receipts.</p>
   </section>;
 }
 export function CustomerTracking({ storeId, csrf = '', requester = request }: { storeId: string; csrf?: string; requester?: Requester }) {

@@ -33,14 +33,31 @@ test('tracking gap: malformed and cross-store snapshots, native claims and inval
     { destinations: [snapshot().destinations[0], snapshot().destinations[0]] }])
     assert.throws(() => parseCustomerTrackingStatus({ ...snapshot(), ...patch }, STORE), /unavailable/);
 });
-test('tracking gap: dashboard renders read-only blocked destinations and honest acceptance diagnostics, no test-send or activation control', () => {
-  const html = renderToStaticMarkup(<CustomerTrackingDelivery status={parseCustomerTrackingStatus(snapshot(), STORE)} />);
-  assert.match(html, /Meta Conversions API/); assert.match(html, /Google Analytics 4/); assert.match(html, /External delivery is disabled/);
-  assert.match(html, /HTTP request; validation and reporting unverified/); assert.match(html, /Outcome unknown; never replayed/);
-  assert.match(html, /not a Google Ads conversion action/); assert.match(html, /count-only/); assert.match(html, /last 90 days/);
-  assert.doesNotMatch(html, /<button|<input|Send test|Activate ads|native verified/);
+test('tracking gap: dashboard renders only Meta blocked destinations and honest acceptance diagnostics without changing legacy receipts', () => {
+  const status = parseCustomerTrackingStatus(snapshot(), STORE), before = JSON.stringify(status);
+  const html = renderToStaticMarkup(<CustomerTrackingDelivery status={status} />);
+  assert.match(html, /Meta Conversions API/); assert.match(html, /External delivery is disabled/);
+  assert.match(html, /Outcome unknown; never replayed/); assert.match(html, /last 90 days/);
+  assert.match(html, /Meta delivery has not been externally verified/); assert.match(html, /up to five attempts with the original event ID/);
+  assert.doesNotMatch(html, /Google|GA4|HTTP request|count-only|<button|<input|Send test|Activate ads|native verified/);
+  assert.equal((html.match(/<tr>/g) ?? []).length, 2); assert.equal(JSON.stringify(status), before);
+  assert.equal(status.destinations.length, 2); assert.equal(status.delivery.length, 2);
 });
 test('tracking gap: empty receipt diagnostics never imply a verified external connection', () => {
   const html = renderToStaticMarkup(<CustomerTrackingDelivery status={parseCustomerTrackingStatus({ ...snapshot(), destinations: [], delivery: [] }, STORE)} />);
-  assert.match(html, /not proof of a native connection/); assert.match(html, /No unique enabled exact-store destination/);
+  assert.match(html, /not proof of a native connection/); assert.match(html, /No unique enabled exact-store Meta server destination/);
+});
+test('tracking gap: legacy Google-only data renders an empty Meta state, not a connection or Google receipts', () => {
+  const source = snapshot();
+  const status = parseCustomerTrackingStatus({ ...source, destinations: source.destinations.slice(1), delivery: source.delivery.slice(1) }, STORE);
+  const html = renderToStaticMarkup(<CustomerTrackingDelivery status={status} />);
+  assert.match(html, /No unique enabled exact-store Meta server destination/); assert.match(html, /No Meta delivery receipts recorded/);
+  assert.match(html, /not proof of a native connection/); assert.doesNotMatch(html, /Google|GA4|HTTP request|Approved server credentials configured/);
+  assert.equal(status.destinations[0].provider, 'google'); assert.equal(status.delivery[0].provider, 'google');
+});
+test('tracking gap: accepted Meta events are still explicitly attribution-unverified', () => {
+  const source = snapshot();
+  const html = renderToStaticMarkup(<CustomerTrackingDelivery status={parseCustomerTrackingStatus({ ...source,
+    delivery: [{ provider: 'meta', state: 'received', count: 1, maximum_attempts: 1 }] }, STORE)} />);
+  assert.match(html, /Meta accepted the event; attribution unverified/); assert.doesNotMatch(html, /Google|GA4/);
 });

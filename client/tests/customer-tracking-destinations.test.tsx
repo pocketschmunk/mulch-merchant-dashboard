@@ -28,12 +28,28 @@ test('destination parser strips provider secrets/errors and never treats configu
   const ads=parseTrackingDestinations([{...row(),provider:'google_ads',mode:'browser',destinationId:'AW-12345/Actual_Label',credentialPresent:false}]);assert.equal(ads[0].provider,'google_ads');
   assert.throws(()=>parseTrackingDestinations([{...row(),provider:'google_ads',destinationId:'G-TESTING'}]));
 });
-test('tracking settings expose encrypted onboarding, write-only credentials, real Ads action and honest verification/disconnect controls',()=>{
+test('tracking settings expose only Meta channels, write-only credentials and honest verification/disconnect controls',()=>{
   const html=renderToStaticMarkup(<CustomerTrackingDestinations storeId={STORE} csrf="session-csrf" requester={async()=>{throw new Error('no SSR requests');}} status={status()} onChanged={async()=>{}}/>);
-  assert.match(html,/Advertising destinations/);assert.match(html,/type="password"/);assert.match(html,/Save encrypted destination/);assert.match(html,/Verify configuration \(no reporting event\)/);
-  assert.match(html,/Disconnect destination/);assert.match(html,/AW-ID\/conversion-label/);assert.match(html,/Google Ads conversion action/);assert.match(html,/not a GA4 G-ID/);
-  assert.match(html,/Data Manager API/);assert.match(html,/Credential stored \(never returned\)/);assert.match(html,/server-verified original captured payments/);
-  assert.doesNotMatch(html,/must-not-render|fixture-only-secret|<fieldset disabled/);
+  assert.match(html,/Meta Pixel and Conversions API/);assert.match(html,/type="password"/);assert.match(html,/Save encrypted destination/);assert.match(html,/Verify configuration \(no reporting event\)/);
+  assert.match(html,/Disconnect destination/);assert.match(html,/Pixel ID/);assert.match(html,/Meta CAPI access token/);assert.match(html,/Meta Graph API version/);
+  assert.match(html,/Credential stored \(never returned\)/);assert.match(html,/Native event acceptance and reporting: unverified/);
+  assert.match(html,/<option value="server" selected="">Conversions API only \(server\)/);
+  assert.match(html,/<option value="browser">Meta Pixel only \(consented browser\)/);assert.match(html,/<option value="both">Meta Pixel \+ CAPI \(deduplicated\)/);
+  assert.match(html,/same event ID for deduplication/);assert.match(html,/write-only, encrypted, and bound to this paid owned store/);
+  assert.equal((html.match(/<select/g)??[]).length,1);
+  assert.doesNotMatch(html,/Google|GA4|AW-ID|Measurement Protocol|collection region|Data Manager|must-not-render|fixture-only-secret|<fieldset disabled/);
+});
+test('merchant Meta panel hides existing Google destinations without deleting or changing compatibility rows',()=>{
+  const current={...status(),configuration:parseTrackingDestinations([row(),
+    {...row(),id:STORE,provider:'google',destinationId:'G-LEGACY1',mode:'server'},
+    {...row(),id:'123e4567-e89b-42d3-a456-426614174001',provider:'google_ads',destinationId:'AW-12345/Legacy_Label',mode:'browser',credentialPresent:false}])};
+  const before=JSON.stringify(current);
+  const html=renderToStaticMarkup(<CustomerTrackingDestinations storeId={STORE} csrf="session-csrf" requester={async()=>{throw new Error('no SSR requests');}} status={current} onChanged={async()=>{}}/>);
+  assert.match(html,/123456/);assert.doesNotMatch(html,/Google|GA4|G-LEGACY1|AW-12345|Legacy_Label/);
+  assert.equal((html.match(/Disconnect destination/g)??[]).length,1);assert.equal((html.match(/Verify configuration \(no reporting event\)/g)??[]).length,1);
+  assert.equal(JSON.stringify(current),before);assert.equal(current.configuration.length,3);
+  const legacyOnly=renderToStaticMarkup(<CustomerTrackingDestinations storeId={STORE} csrf="session-csrf" requester={async()=>{throw new Error('no SSR requests');}} status={{...current,configuration:current.configuration.slice(1)}} onChanged={async()=>{}}/>);
+  assert.match(legacyOnly,/No merchant Meta destination is configured/);assert.doesNotMatch(legacyOnly,/Disconnect destination|Verify configuration \(no reporting event\)|Google|G-LEGACY1|AW-12345/);
 });
 test('missing migration/key/CSRF disables credential submission rather than generating or storing fake destinations',()=>{
   const html=renderToStaticMarkup(<CustomerTrackingDestinations storeId={STORE} csrf="" requester={async()=>{throw new Error('no SSR requests');}} status={{...status(),destinationSchemaReady:false,credentialStorageReady:false}} onChanged={async()=>{}}/>);

@@ -11,10 +11,12 @@ const saved = Object.freeze({ environment: 'production', configured: true, ready
   requiredActions: [], readyForPayments: false });
 const indexed = checks => Object.fromEntries(checks.map(check => [check.id, check]));
 const liveCapabilities = ['checkoutActivation', 'livePayments', 'storeReview', 'pixelDelivery', 'customerCheckout',
-  'customerPortalRuntime', 'renewalRuntime', 'experimentRuntime', 'refunds', 'customDomainSsl', 'aiMcp'];
+  'customerPortalRuntime', 'renewalRuntime', 'experimentRuntime', 'refunds', 'customDomainSsl'];
 function assertBlockedGates(checks) {
   const byId = indexed(checks);
-  for (const id of ['payments', 'review', 'runtime', 'ai-mcp']) assert.equal(byId[id].status, 'blocked', id);
+  for (const id of ['payments', 'review', 'runtime']) assert.equal(byId[id].status, 'blocked', id);
+  assert.deepEqual(checks.map(check => check.id), ['plan', 'shopify', 'country', 'consent', 'whop-onboarding',
+    'whop-account', 'whop-verification', 'payments', 'review', 'ledger', 'runtime']);
   assert.equal(new Set(checks.map(check => check.id)).size, checks.length);
   for (const check of checks) assert.ok(['missing', 'configured', 'verified', 'blocked'].includes(check.status), check.id);
   const available = capabilities(store.plan, store);
@@ -58,7 +60,7 @@ test('store readiness flags and plan selection never substitute for trusted live
       const available = capabilities(plan, current);
       for (const key of liveCapabilities) assert.equal(available[key].available, false, `${plan}: ${key}`);
       const byId = indexed(setupChecks(current, fees, saved));
-      for (const id of ['payments', 'review', 'runtime', 'ai-mcp']) assert.equal(byId[id].status, 'blocked', id);
+      for (const id of ['payments', 'review', 'runtime']) assert.equal(byId[id].status, 'blocked', id);
     }
   }
 });
@@ -75,7 +77,7 @@ test('only the validated exact approved review state exposes review readiness, n
       for (const key of liveCapabilities.filter(key => key !== 'storeReview')) {
         assert.equal(available[key].available, false, `${plan}: ${key}`);
       }
-      for (const id of ['payments', 'runtime', 'ai-mcp']) assert.equal(byId[id].status, 'blocked', id);
+      for (const id of ['payments', 'runtime']) assert.equal(byId[id].status, 'blocked', id);
       if (approved) {
         assert.match(byId.review.detail, /current saved exact-store product, tax, catalog and shipping review is approved/);
         assert.match(available.storeReview.reason, /Use Payments to inspect the current review/);
@@ -285,8 +287,9 @@ test('owned setup-check reads only saved statuses and never connects, refreshes,
       assert.match(response.headers.get('cache-control'), /no-store/);
     }
     const billing = await request(`/api/stores/${f.storeId}/billing`);
-    assert.equal(billing.data.features.liveOperationsVerified, false);
-    assert.equal(billing.data.features.aiMcpVerified, false);
+    assert.deepEqual(billing.data.features, { oneTimeCheckoutConfiguration: true, analytics: true,
+      shippingConfiguration: true, customerSubscriptions: true, customerPortal: true,
+      recurringAnalytics: true, liveOperationsVerified: false });
     const activation = await request(`/api/stores/${f.storeId}/resources/checkout-design/${randomUUID()}/activate`, { method: 'POST', body: {} });
     assert.equal(activation.status, 409);
     assert.equal(activation.data.error, 'operation_not_ready');
@@ -315,13 +318,10 @@ test('setup-check defaults to real disabled DB-only controller without requiring
 
 test('runtime readiness names implemented source honestly without manufacturing native acceptance',()=>{
   const result=capabilities('premium',store);
-  for(const feature of ['pixelDelivery','customerPortalRuntime','renewalRuntime','experimentRuntime','refunds','customDomainSsl','aiMcp']) {
+  for(const feature of ['pixelDelivery','customerPortalRuntime','renewalRuntime','experimentRuntime','refunds','customDomainSsl']) {
     assert.equal(result[feature].sourceImplemented,true,feature);
     assert.equal(result[feature].nativeVerified,false,feature);
     assert.equal(result[feature].available,false,feature);
     assert.match(result[feature].reason,/implemented/);
   }
-  const ai=indexed(setupChecks(store,fees,saved))['ai-mcp'];
-  assert.match(ai.detail,/Scoped read-only MCP tools/);
-  assert.doesNotMatch(ai.detail,/no AI or MCP|no .*defined/);
 });

@@ -7,6 +7,20 @@ test('static route manifest exactly matches paid and authentication routes', asy
   assert.deepEqual(manifest.routes.map((entry: { path: string }) => entry.path).sort(), ['/', ...authPaths, '/purchase', ...routes.map(route => routeHref(route.path))].sort());
   assert.ok(!manifest.routes.some((entry: { path: string; title: string }) => /subscriptions\/recovery|payment recovery|dunning/i.test(`${entry.path} ${entry.title}`)));
 });
+test('maintained client source and route metadata exclude retired feature advertising', async () => {
+  const retired = /assistant|openai|\bmcp\b|merchant-ai|ai-mcp|MerchantAi|MERCHANT_AI/i;
+  async function inspect(url: URL): Promise<void> {
+    for (const entry of await readdir(url, { withFileTypes: true })) {
+      const path = new URL(entry.name + (entry.isDirectory() ? '/' : ''), url);
+      assert.doesNotMatch(entry.name, retired);
+      if (entry.isDirectory()) await inspect(path);
+      else assert.doesNotMatch(await readFile(path, 'utf8'), retired, path.pathname);
+    }
+  }
+  await inspect(new URL('../src/', import.meta.url));
+  for (const path of ['../public/manus-routes.json', '../README.md', '../TEST-EVIDENCE.md']) assert.doesNotMatch(await readFile(new URL(path, import.meta.url), 'utf8'), retired, path);
+  assert.ok(!(await readdir(new URL('./', import.meta.url))).includes('check-output.txt'));
+});
 test('frontend routing and dashboard source no longer dispatch customer recovery resources or records', async () => {
   for (const path of ['../src/lib/routes.ts', '../src/pages/Dashboard.tsx']) {
     const text = await readFile(new URL(path, import.meta.url), 'utf8');

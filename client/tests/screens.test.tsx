@@ -2,7 +2,7 @@ import * as React from 'react';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { routes, authPaths } from '../src/lib/routes';
+import { routes, authPaths, resolveRoute } from '../src/lib/routes';
 import { DashboardPage, configKindsByRoute, screenTypes } from '../src/pages/Dashboard';
 import { HelpPage, guides } from '../src/pages/Help';
 import { MerchantBillingRecovery } from '../src/components/MerchantBillingRecovery';
@@ -25,6 +25,7 @@ for (const route of routes) test(`paid route is wired and renders: ${route.path 
   assert.ok(screenTypes[route.path]);
   const html = renderToStaticMarkup(<DashboardPage route={route} bootstrap={bootstrap} access={access} stores={[bootstrap.store]} csrf="test" api={api} onChanged={noop} onCreated={noop} onStore={() => {}} refreshAccess={noop} />);
   assert.ok(html.length > 50); assert.doesNotMatch(html, /This destination is not implemented/);
+  assert.doesNotMatch(html, /assistant|openai|\bmcp\b|ai-mcp/i);
 });
 for (const route of routes.filter(item => item.premium)) test(`Standard sees explicit upgrade gate, not editor: ${route.path}`, () => {
   const standard = { ...bootstrap, store: { ...bootstrap.store, plan: 'standard' as const } };
@@ -61,6 +62,22 @@ test('navigation contains every functional destination and readiness badges', ()
   assert.match(html, /Payments not verified/); assert.match(html, /2.8% earned fee/); assert.match(html, /Your money, when you need it/);
   assert.doesNotMatch(html, /Payment recovery|subscriptions\/recovery|dunning/i);
   for (const title of ['Subscriptions: Setup', 'Subscriptions: Portal', 'Subscriptions: Subscribers', 'Settings: Plan &amp; billing']) assert.ok(html.includes(title), title);
+});
+test('retired store-data destination is unavailable and never advertised', () => {
+  assert.deepEqual(Object.keys(screenTypes).sort(), routes.map(route => route.path).sort());
+  assert.equal(configKindsByRoute['settings/ai-mcp'], undefined);
+  assert.equal(screenTypes['settings/ai-mcp'], undefined);
+  for (const path of ['/dashboard/settings/ai-mcp', '/dashboard/settings/ai-mcp/']) assert.equal(resolveRoute(path), null);
+  let calls = 0;
+  const requester: Requester = async () => { calls++; throw new Error('Retired destination must not request data'); };
+  const stale = renderToStaticMarkup(<DashboardPage route={{ path: 'settings/ai-mcp', title: 'Retired destination', group: 'Settings', description: '' }} bootstrap={bootstrap} access={access} stores={[bootstrap.store]} csrf="test" api={requester} onChanged={noop} onCreated={noop} onStore={() => {}} refreshAccess={noop} />);
+  assert.match(stale, /This destination is not implemented/);
+  assert.equal(calls, 0);
+  const shell = renderToStaticMarkup(<Shell route={routes[0]} store={bootstrap.store} stores={[bootstrap.store]} session={session} onStore={() => {}} logout={noop} refreshAccess={noop} dark={false} toggleTheme={() => {}}>Test-only content</Shell>);
+  const purchase = renderToStaticMarkup(<PurchasePage session={session} access={null} error="" busy={false} refresh={noop} logout={noop} />);
+  for (const html of [shell, stale, purchase, renderToStaticMarkup(<HelpPage />)]) assert.doesNotMatch(html, /assistant|openai|\bmcp\b|ai-mcp/i);
+  assert.match(shell, /Refresh paid membership verification/);
+  assert.match(purchase, /PAID MEMBERSHIP REQUIRED/);
 });
 test('removed recovery configuration and stale route cannot render an editor or payment records', () => {
   assert.equal(configKindsByRoute['subscriptions/recovery'], undefined);

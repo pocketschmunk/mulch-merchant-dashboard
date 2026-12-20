@@ -11,15 +11,14 @@ import { createCustomerEngagement, isCustomerEngagementPublicPath } from './cust
 import { createCustomerTracking, isCustomerTrackingPublicPath } from './customer-tracking.js';
 import { createCustomerRefunds } from './customer-refunds.js';
 import { createCheckoutDomains } from './checkout-domains.js';
-import { createMerchantAiMcp, isMerchantAiMcpPublicPath } from './merchant-ai-mcp.js';
 import { openOrderSnapshot } from './shopper-order-contract.js';
 import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { fail, send, uuid } from './security.js';
 
-const PRIVATE_SECTIONS = new Set(['customer-subscriptions','customer-portal','customer-upsells','customer-engagement','customer-tracking','customer-refunds','checkout-domain','ai-mcp']);
+const PRIVATE_SECTIONS = new Set(['customer-subscriptions','customer-portal','customer-upsells','customer-engagement','customer-tracking','customer-refunds','checkout-domain']);
 const PRESENTATION = /^\/api\/customer-presentation\/checkouts\/([^/]+)$/;
 export const isProductRuntimePublicPath = pathname => PRESENTATION.test(pathname)
-  || [isCustomerWhopAuthPublicPath,matchesCustomerSubscriptionsPublic,isCustomerPortalPublicPath,isCustomerUpsellsPublicPath,isCustomerEngagementPublicPath,isCustomerTrackingPublicPath,isMerchantAiMcpPublicPath].some(match => match(pathname))
+  || [isCustomerWhopAuthPublicPath,matchesCustomerSubscriptionsPublic,isCustomerPortalPublicPath,isCustomerUpsellsPublicPath,isCustomerEngagementPublicPath,isCustomerTrackingPublicPath].some(match => match(pathname))
   || pathname === '/api/checkout-domain/store' || /^\/api\/checkout-domain\/checkouts(?:\/[^/]+(?:\/pay)?)?$/.test(pathname);
 
 export function createProductRuntimes(options) {
@@ -109,8 +108,7 @@ export function createProductRuntimes(options) {
   const tracking = supplied.tracking ?? createCustomerTracking({...shared,storefront,provider:supplied.trackingProvider,secrets:supplied.trackingSecrets});
   const refunds = supplied.refunds ?? createCustomerRefunds({...shared,provider:supplied.refundProvider});
   const domains = supplied.domains ?? createCheckoutDomains({...shared,provider:supplied.domainProvider});
-  const ai = supplied.ai ?? createMerchantAiMcp({...shared,provider:supplied.aiProvider});
-  const controllers = {portalWhopAuth,customerWhopAuth,subscriptions,portal,upsells,engagement,tracking,refunds,domains,ai};
+  const controllers = {portalWhopAuth,customerWhopAuth,subscriptions,portal,upsells,engagement,tracking,refunds,domains};
   let worker=null,working=null,refundCursor='00000000-0000-0000-0000-000000000000';
   async function dispatchRefunds() {
     if (refunds.configured !== true || typeof refunds.postEvent !== 'function' || !await refunds.postingSchemaReady()) return 0;

@@ -18,7 +18,7 @@ export const screenTypes: Record<string, string> = {
   '': 'overview', 'analytics/overview': 'overview', 'analytics/orders': 'orders', 'analytics/abandoned': 'abandoned',
   ...Object.fromEntries(Object.keys(configKindsByRoute).map(path => [path, 'configuration'])),
   'subscriptions/subscribers': 'subscribers', 'settings/shopify': 'connections', 'settings/payments': 'connections',
-  'settings/ai-mcp': 'ai-mcp', 'settings/billing': 'billing', 'settings/stores': 'stores', 'settings/setup-check': 'setup-check', tools: 'tools', help: 'help',
+  'settings/billing': 'billing', 'settings/stores': 'stores', 'settings/setup-check': 'setup-check', tools: 'tools', help: 'help',
 };
 function Billing({ storeId, api }: { storeId: string; api: Requester }) {
   const [billing, setBilling] = useState<{ plan: string; planStatus: string; plans: PurchasePlan[]; features: Record<string, unknown> } | null>(null); const [error, setError] = useState('');
@@ -37,7 +37,6 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
     case 'subscriptions/subscribers': return <Records storeId={storeId} api={api} endpoint="subscribers" title="Subscribers" description="Only real customer subscriptions are listed; Mulch SaaS membership is separate." />;
     case 'settings/shopify': case 'settings/payments': return <Connections bootstrap={bootstrap} csrf={csrf} api={api} type={route.path.endsWith('shopify') ? 'shopify' : 'payments'} onChanged={onChanged} />;
     case 'settings/setup-check': return <SetupCheck storeId={storeId} api={api} />;
-    case 'settings/ai-mcp': return <Panel title="AI & MCP readiness"><Empty title="No verified AI or MCP runtime">This observed settings destination does not promise an AI feature, agent connection or API. Capabilities, consent, server authorization and owner activation need a separate implementation definition. No fabricated connection control is shown.</Empty></Panel>;
     case 'settings/billing': return <Billing storeId={storeId} api={api} />;
     case 'settings/stores': return <div className="stack"><Panel title="Your active paid stores" action={<button className="button primary small" onClick={() => setCreating(true)}>Add paid store</button>}>{stores.map(store => <div className="data-row" key={store.id}><div><strong>{store.name}</strong><p className="muted">{store.shopDomain} · {store.country}</p></div><div className="row"><Badge tone="blue">{store.plan}</Badge><button className="button small" onClick={() => onStore(store.id)}>{store.id === storeId ? 'Selected' : 'Select store'}</button></div></div>)}<p className="muted">Only stores with current active bound paid proof are returned. Inactive records remain durable but inaccessible.</p><button className="button small" onClick={refreshAccess}>Refresh purchased memberships</button></Panel>{creating && <StoreCreator access={access} csrf={csrf} api={api} onCreated={onCreated} onCancel={() => setCreating(false)} />}</div>;
     case 'tools': return <ToolsPage />;

@@ -22,8 +22,7 @@ export function capabilities(plan, store) {
     renewalRuntime: { available: false, sourceImplemented: true, nativeVerified: false, reason: 'Controlled saved-method renewal processing and per-cycle fees are implemented. Financial gates and genuine customer consent remain required; test receipts are not native renewal proof.' },
     experimentRuntime: { available: false, sourceImplemented: true, nativeVerified: false, reason: 'Publication, buyer assignment, survey submission and verified payment outcomes are implemented. Live buyer conversion acceptance remains separate from publication.' },
     refunds: { available: false, sourceImplemented: true, nativeVerified: false, reason: 'Owner-issued refund reconciliation is implemented. Inspect the exact original payment and Shopify transaction; no customer self-refund or additional Whop refund is initiated.' },
-    customDomainSsl: { available: false, sourceImplemented: true, nativeVerified: false, reason: 'Custom-domain ownership, DNS and TLS checks are implemented. A supplied hostname, exact-service provider setup and verified DNS/TLS are required before serving checkout on it.' },
-    aiMcp: { available: false, sourceImplemented: true, nativeVerified: false, reason: 'Scoped read-only MCP tools and the AI provider adapter are implemented. Create a store-scoped MCP token in AI & MCP; production model configuration and external-client acceptance are separate checks.' }
+    customDomainSsl: { available: false, sourceImplemented: true, nativeVerified: false, reason: 'Custom-domain ownership, DNS and TLS checks are implemented. A supplied hostname, exact-service provider setup and verified DNS/TLS are required before serving checkout on it.' }
   };
   for (const key of PREMIUM_KINDS) data[key] = plan === 'premium'
     ? { available: true } : { available: false, reason: 'An active paid Premium plan is required for this subscription configuration module.' };
@@ -78,7 +77,6 @@ export function setupChecks(store, fees, merchantStatus = null) {
     { id: 'payments', label: 'Connected merchant payments', status: 'blocked', detail: 'The payment and shared fee-service source are implemented. Live collection remains disabled pending first-merchant production acceptance; onboarding, store readiness flags and API-key/business-ID shortcuts cannot activate it.' },
     { id: 'review', label: 'Store review', status: store.readiness.storeReview === 'approved' ? 'verified' : 'blocked', detail: store.readiness.storeReview === 'approved' ? REVIEW_APPROVED : REVIEW_NOT_READY },
     { id: 'ledger', label: 'Fee reconciliation', status: fees.reviewRequired || fees.unresolvedAttemptId ? 'blocked' : 'configured', detail: fees.reviewRequired || fees.unresolvedAttemptId ? 'An existing fee-ledger command needs reconciliation; do not create a replacement charge.' : 'Fee policy is shared with the tested ledger. No live fee collection is implied.' },
-    { id: 'runtime', label: 'Checkout and fulfillment runtime', status: 'blocked', detail: CHECKOUT_NOT_READY },
-    { id: 'ai-mcp', label: 'AI & MCP', status: 'blocked', detail: 'Scoped read-only MCP tools, store-bound token management and an AI provider adapter are implemented. Open AI & MCP to inspect actual configuration; native client/model acceptance is not implied by source or tests.' }
+    { id: 'runtime', label: 'Checkout and fulfillment runtime', status: 'blocked', detail: CHECKOUT_NOT_READY }
   ];
 }

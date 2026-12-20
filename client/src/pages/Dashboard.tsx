@@ -16,7 +16,6 @@ import { CustomerEngagement } from './CustomerEngagement';
 import { CustomerPortalAccessLinks } from './CustomerPortal';
 import { CustomerTracking } from './CustomerTracking';
 import { CheckoutDomains } from './CheckoutDomains';
-import { MerchantAiMcpPage } from './MerchantAiMcp';
 import { CustomerSubscriptionPublisher, CustomerSubscriptionRecords, CustomerUpsellPublisher, CustomerRefundReconciliation } from './CustomerRuntimeOperations';
 export const configKindsByRoute: Record<string, ResourceKind[]> = {
   'subscriptions/setup': ['subscription-rule'], 'subscriptions/portal': ['portal', 'cancel-flow'],
@@ -28,7 +27,7 @@ export const screenTypes: Record<string, string> = {
   '': 'overview', 'analytics/overview': 'overview', 'analytics/orders': 'orders', 'analytics/abandoned': 'abandoned',
   ...Object.fromEntries(Object.keys(configKindsByRoute).map(path => [path, 'configuration'])),
   'subscriptions/subscribers': 'subscribers', 'settings/shopify': 'shopify', 'settings/payments': 'connections',
-  'settings/ai-mcp': 'ai-mcp', 'settings/billing': 'billing', 'settings/stores': 'stores', 'settings/setup-check': 'setup-check', tools: 'tools', help: 'help',
+  'settings/billing': 'billing', 'settings/stores': 'stores', 'settings/setup-check': 'setup-check', tools: 'tools', help: 'help',
 };
 export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onChanged, onCreated, onCorrected, onStore, refreshAccess }: { route: Route; bootstrap: Bootstrap; access: Access; stores: Store[]; csrf: string; api: Requester; onChanged: () => Promise<void>; onCreated: (store: Store) => Promise<void>; onCorrected?: (store: Store) => Promise<void>; onStore: (id: string) => void; refreshAccess: () => Promise<void> }) {
   const [creating, setCreating] = useState(false); const premium = isPremium(bootstrap.store); const storeId = bootstrap.store.id;
@@ -50,7 +49,6 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
     case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api} />;
     case 'settings/payments': return <div className="stack"><Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" onChanged={onChanged} /><CustomerRefundReconciliation key={`refunds-${storeId}`} storeId={storeId} csrf={csrf} api={api} /></div>;
     case 'settings/setup-check': return <SetupCheck storeId={storeId} api={api} />;
-    case 'settings/ai-mcp': return <MerchantAiMcpPage key={storeId} store={bootstrap.store} api={api} csrf={csrf} />;
     case 'settings/billing': return <MerchantBillingPage key={storeId} store={stores.find(item => item.id === storeId) ?? bootstrap.store} api={api} refreshAccess={refreshAccess} />;
     case 'settings/stores': return <div className="stack"><Panel title="Your active paid stores" action={<button className="button primary small" onClick={() => setCreating(true)}>Add paid store</button>}>{stores.map(store => <div className="data-row" key={store.id}><div><strong>{store.name}</strong><p className="muted">{store.shopDomain} · {store.country}</p></div><div className="row"><Badge tone="blue">{store.plan}</Badge><button className="button small" onClick={() => onStore(store.id)}>{store.id === storeId ? 'Selected' : 'Select store'}</button></div></div>)}<p className="muted">Only stores with current active bound paid proof are returned. Inactive records remain durable but inaccessible.</p><button className="button small" onClick={refreshAccess}>Refresh purchased memberships</button></Panel><StoreOnboarding key={storeId} store={bootstrap.store} csrf={csrf} api={api} onCorrected={onCorrected ?? (() => onChanged())} />{creating && <StoreCreator access={access} csrf={csrf} api={api} onCreated={onCreated} onCancel={() => setCreating(false)} />}</div>;
     case 'tools': return <ToolsPage />;

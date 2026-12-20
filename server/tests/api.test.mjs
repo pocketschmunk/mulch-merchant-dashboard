@@ -37,7 +37,7 @@ test('all dashboard routes deny unauthenticated callers', async () => withServer
   }
 }, { pool: forbiddenPool }));
 test('unpaid users cannot read or create stores, configuration, analytics or billing', async () => withServer(async request => {
-  for (const suffix of ['bootstrap', 'analytics', 'orders', 'fees', 'setup-check', 'billing', 'resources/general', 'ai-mcp']) {
+  for (const suffix of ['bootstrap', 'analytics', 'orders', 'fees', 'setup-check', 'billing', 'resources/general']) {
     const result = await request(`/api/stores/${USER.id}/${suffix}`);
     assert.equal(result.status, 402); assert.equal(result.data.error, 'subscription_required');
   }

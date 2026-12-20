@@ -149,7 +149,6 @@ test('PostgreSQL merchant API: isolated database only', { skip: !connectionStrin
       assert.equal(analytics.revenueMinor, '0'); assert.equal(analytics.orders, 0); assert.equal(analytics.mrrMinor, undefined); assert.deepEqual(analytics.series, []);
       assert.deepEqual((await request(`${base}/orders`)).data.items, []); assert.deepEqual((await request(`${base}/abandoned`)).data.items, []);
       const fees = (await request(`${base}/fees`)).data; assert.equal(fees.lifetimeGrossMinor, '0'); assert.equal(fees.collectedFeeMinor, '0');
-      assert.equal((await request(`${base}/ai-mcp`)).data.verified, false);
       assert.equal((await request(`${base}/billing`)).data.plans[0].amountMinor, 15000);
       assert.equal((await request(`${base}/billing`)).data.plans[1].amountMinor, 25000);
     }, options(owner)));

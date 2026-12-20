@@ -321,7 +321,6 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
           return send(res, 200, { checks: setupChecks(store, fees, merchantStatus) });
         }
         case 'billing': return send(res, 200, models.billing(row));
-        case 'ai-mcp': return send(res, 200, { configured: false, verified: false, message: 'AI & MCP scope is unverified. No AI service, MCP credential or live automation is configured.' });
         default: fail('not_found', 'API route not found.', 404);
       }
     } catch (error) {

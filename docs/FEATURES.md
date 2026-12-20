@@ -2,7 +2,7 @@
 
 Mulch's plan structure is **Standard for one-time checkout operations; Premium for everything in Standard plus recurring-subscription operations**. Mulch keeps its owner-selected $150/$250 monthly prices and 2.8%→1.5%→0.5% lifetime-volume fees. Customer failed-renewal payment recovery and dunning are not offered on either plan and are excluded from the development backlog. The bullet lists below define the intended product entitlements, subject to that exclusion. The source implements paid access, the merchant UI and configuration workflows, but not all provider-backed live engines; see the implementation status below before treating any target feature as operational. The historical competitor review informed the grouping, not a promise of exact parity. [1]
 
-*Reference checked November 24, 2026. Prepared by Manus AI. Owner confirmed both the merchant dashboard and landing page, selected Mulch email/password sign-in, and requires payment before any dashboard access.*
+*Reference checked November 24, 2026. Prepared by Manus. Owner confirmed both the merchant dashboard and landing page, selected Mulch email/password sign-in, and requires payment before any dashboard access.*
 
 ## Standard — $150/month per store
 
@@ -65,7 +65,7 @@ Mulch retains the reviewed functional grouping while applying the owner's produc
 - **Analytics:** Overview, Orders and Abandoned checkouts. Subscription-specific metrics and forecasts are Premium-only.
 - **Subscriptions:** Setup, Portal and Subscribers. Standard may see the navigation as a clearly locked upgrade destination, not a working recurring feature.
 - **Checkout:** Design, Thank-you page, Upsells & discounts, Buy links, Surveys and Tests. Do not add the competitor's native-checkout Traffic split module.
-- **Settings:** General, Store & Shopify, Payments, Shipping, Integrations, AI & MCP, Plan & billing, Stores and Setup check. AI & MCP is an observed settings destination, not a verified promise of any particular AI feature; its implementation/entitlement needs a separate definition.
+- **Settings:** General, Store & Shopify, Payments, Shipping, Integrations, Plan & billing, Stores and Setup check.
 - **Recommended tools:** curated links, without copying competitor referral IDs or endorsements.
 - **Help & guides:** searchable operational documentation and contextual guides.
 

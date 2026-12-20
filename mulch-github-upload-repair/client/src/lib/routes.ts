@@ -19,7 +19,6 @@ export const routes: Route[] = [
   { path: 'settings/payments', title: 'Payments', group: 'Settings', description: 'Merchant-owned payments. Verification before collection.' },
   { path: 'settings/shipping', title: 'Shipping', group: 'Settings', description: 'Country and rate drafts, before activation.' },
   { path: 'settings/integrations', title: 'Integrations', group: 'Settings', description: 'Saved tracking identifiers are not verified delivery.' },
-  { path: 'settings/ai-mcp', title: 'AI & MCP', group: 'Settings', description: 'Capabilities require a separately defined and verified implementation.' },
   { path: 'settings/billing', title: 'Plan & billing', group: 'Settings', description: 'Your store membership and independently earned per-sale fee.' },
   { path: 'settings/stores', title: 'Stores', group: 'Settings', description: 'One paid membership for each owned store.' },
   { path: 'settings/setup-check', title: 'Setup check', group: 'Settings', description: 'Read-only evidence of readiness and outstanding work.' },

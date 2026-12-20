@@ -259,7 +259,7 @@ export class Models {
       oneTimeCheckoutConfiguration: true, analytics: true, shippingConfiguration: true,
       customerSubscriptions: row.plan === 'premium', customerPortal: row.plan === 'premium',
       recurringAnalytics: row.plan === 'premium',
-      liveOperationsVerified: false, aiMcpVerified: false
+      liveOperationsVerified: false
     } };
   }
 }

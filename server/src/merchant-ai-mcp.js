@@ -16,12 +16,13 @@ const PROTECTED = /^\/api\/stores\/([^/]+)\/ai-mcp(?:\/(ask|tools|tokens)(?:\/([
 export function isMerchantAiMcpProtectedPath(pathname) { return PROTECTED.test(pathname); }
 const hash = value => createHash('sha256').update(value).digest('hex');
 const plain = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
-const safeWord = (value, max = 80) => typeof value === 'string' && value.length <= max && /^[a-zA-Z0-9_.:-]+$/.test(value) ? value : null;
-const safeModel = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(value) ? value : null;
+const safeWord = (value, max = 80) => typeof value === 'string' && value.length <= max && /^[a-zA-Z0-9_.:-]+$/.test(value) && !privateText(value) ? value : null;
+const safeModel = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(value) && !/^(?:sk-|mcp_|whop_)/i.test(value) ? value : null;
 // Structured customer data is never sourced. Also reject recognizable contact
 // details/secrets in free-text questions or generated answers; this is not a
 // claim that a regex can classify every form of personal information.
-const privateText = value => /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\+\d[\d ()-]{7,}\d|\b(?:sk-|mcp_)[A-Za-z0-9_-]{16,}/i.test(value);
+const privateText = value => /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\+\d[\d ()-]{7,}\d|\b(?:sk-|mcp_|whop_)[A-Za-z0-9_-]{16,}|\bBearer\s+\S+|\b(?:password|api[_ -]?key|client[_ -]?secret|access[_ -]?token)\s*[:=]\s*\S+|\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b|\b(?:card|bank|routing|account|iban|cvv|cvc)(?:[ _-]?(?:number|no))?\s*[:=#-]?\s*\d[\d -]{2,}/i.test(value)
+  || /(?<![A-Za-z0-9-])(?:\d[ -]?){13,19}(?![A-Za-z0-9-])/.test(value);
 const money = value => typeof value === 'string' && /^-?\d{1,40}$/.test(value) ? value : null;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const stamp = value => { const date = value instanceof Date ? value : typeof value === 'string' ? new Date(value) : null; return date && Number.isFinite(date.getTime()) ? date.toISOString() : null; };
@@ -50,7 +51,9 @@ const SAFE_ERRORS = {
   service_unavailable: [503, 'The requested read-only operation is unavailable. No provider success is implied.']
 };
 function safeError(error) { const code = error instanceof AppError && SAFE_ERRORS[error.code] ? error.code : 'service_unavailable'; const [status, message] = SAFE_ERRORS[code]; return { code, status, message }; }
-function rpcError(res, id, code, message, status = 200) { send(res, status, { jsonrpc: '2.0', id: id ?? null, error: { code, message } }); }
+// Rejected notifications have no request ID and use an HTTP error, never a
+// JSON-RPC response addressed to null. Malformed requests retain id:null.
+function rpcError(res, id, code, message, status = 200) { send(res, id === undefined && status < 400 ? 400 : status, { jsonrpc: '2.0', ...(id === undefined ? {} : { id: id ?? null }), error: { code, message } }); }
 function rpcResult(res, id, result) {
   if (Buffer.byteLength(JSON.stringify(result)) > 48000) return rpcError(res, id, -32603, 'Result exceeds the response limit.');
   send(res, 200, { jsonrpc: '2.0', id, result });
@@ -60,7 +63,7 @@ async function rpcBody(req) {
   if (!/^application\/json(?:\s*;.*)?$/i.test(req.headers['content-type'] || '')) fail('unsupported_media_type', 'Use application/json.', 415);
   let size = 0; const chunks = [];
   for await (const chunk of req) { size += chunk.length; if (size > 16384) fail('body_too_large', 'MCP body too large.', 413); chunks.push(chunk); }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fail('invalid_json', 'Malformed JSON.'); }
+  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); } catch { fail('invalid_json', 'Malformed JSON.'); }
 }
 
 /**
@@ -83,15 +86,28 @@ export function createMerchantAiMcp({ pool, env = {}, models, entitlements, shop
   }
   async function requireSchema() { if (!await ready()) fail('schema_unavailable', 'Optional schema unavailable.', 503); }
   function providerStatus() {
-    try { const status = provider?.status?.(); return { configured: status?.configured === true && typeof provider?.complete === 'function' && Boolean(safeModel(status?.model)), model: safeModel(status?.model), catalogVerified: status?.catalogVerified === true, nativeVerified: false }; }
+    try {
+      const status = provider?.status?.(); const model = safeModel(status?.model);
+      const configured = status?.configured === true && typeof provider?.complete === 'function' && Boolean(model);
+      return { configured, model: configured ? model : null, catalogVerified: configured && status?.catalogVerified === true, nativeVerified: false };
+    }
     catch { return { configured: false, model: null, catalogVerified: false, nativeVerified: false }; }
   }
-  async function owned(ownerId, storeId, expectedDomain, client = pool, lock = false, user = { id: ownerId }) {
+  async function owned(ownerId, storeId, expectedDomain, client = pool, lock = false, user) {
     if (!models?.storeRow || !entitlements?.access) fail('service_unavailable', 'Access interface unavailable.', 503);
+    // Existing owner-admin/complimentary access depends on the durable owner's
+    // email as well as ID. Never accept these identity fields from a bearer
+    // caller; retrieve the genuine verified account internally for rechecks.
+    if (!user) {
+      const identity = await client.query("SELECT id,email FROM mulch_users WHERE id=$1 AND auth_provider='email' AND email_verified_at IS NOT NULL", [ownerId]);
+      user = identity.rows[0];
+      if (!user || user.id !== ownerId || typeof user.email !== 'string') fail('not_found', 'Owner identity unavailable.', 404);
+    }
     const access = await entitlements.access(user);
     if (access?.hasAccess !== true) fail('subscription_required', 'Paid access required.', 402);
     const row = await models.storeRow(ownerId, storeId, client, lock);
-    if (row.owner_id !== ownerId || row.id !== storeId || (expectedDomain && row.shop_domain !== expectedDomain)) fail('not_found', 'Store unavailable.', 404);
+    if (!row || row.owner_id !== ownerId || row.id !== storeId || typeof row.shop_domain !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(row.shop_domain)
+      || expectedDomain !== undefined && row.shop_domain !== expectedDomain) fail('not_found', 'Store unavailable.', 404);
     return row;
   }
   async function meter(storeId, kind, window, maxRequests, units = 0, maxUnits = 0) {
@@ -190,25 +206,32 @@ export function createMerchantAiMcp({ pool, env = {}, models, entitlements, shop
       }
       if (req.method === 'DELETE') {
         await session();
+        await capabilityCurrent(token);
         await pool.query('UPDATE mulch_merchant_mcp_sessions SET ended_at=clock_timestamp() WHERE session_hash=$1 AND token_id=$2', [hash(sessionId), token.id]);
         return noBody(res, 204);
       }
-      if (!(req.headers.accept || '').includes('application/json') || !(req.headers.accept || '').includes('text/event-stream')) return rpcError(res, null, -32600, 'Accept must include application/json and text/event-stream.', 406);
+      const accepted = (req.headers.accept || '').split(',').map(value => value.trim().split(';').map(part => part.trim()));
+      const accepts = type => accepted.some(([media, ...options]) => media.toLowerCase() === type && options.every(option => !/^q\s*=/i.test(option) || /^q\s*=\s*(?:1(?:\.0{1,3})?|0\.[0-9]{1,3})$/i.test(option) && Number(option.split('=')[1]) > 0));
+      if (!accepts('application/json') || !accepts('text/event-stream')) return rpcError(res, null, -32600, 'Accept must include application/json and text/event-stream.', 406);
       let message;
       try { message = await rpcBody(req); } catch (error) { if (error.code === 'invalid_json') return rpcError(res, null, -32700, 'Parse error.', 400); throw error; }
-      if (!plain(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string' || message.method.length > 80
+      if (!plain(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string' || !message.method.length || message.method.length > 80
         || Object.keys(message).some(key => !['jsonrpc', 'method', 'params', 'id'].includes(key))
-        || ('id' in message && !(typeof message.id === 'string' && message.id.length <= 100 || Number.isSafeInteger(message.id)))
+        || ('id' in message && !(typeof message.id === 'string' && message.id.length <= 100 || typeof message.id === 'number' && Number.isFinite(message.id) && Math.abs(message.id) <= Number.MAX_SAFE_INTEGER))
         || (message.params !== undefined && !plain(message.params))) return rpcError(res, null, -32600, 'Invalid Request.', 400);
-      id = message.id ?? null;
-      const notification = !Object.hasOwn(message, 'id'); const params = message.params ?? {};
+      const notification = !Object.hasOwn(message, 'id'); id = notification ? undefined : message.id;
+      const { _meta, ...params } = message.params ?? {};
+      // Standard request metadata (including progressToken) is accepted but
+      // ignored: it is never tool arguments, identity, a URL, or an instruction.
+      if (_meta !== undefined && (!plain(_meta) || _meta.progressToken !== undefined && !(typeof _meta.progressToken === 'string' && _meta.progressToken.length <= 100 || typeof _meta.progressToken === 'number' && Number.isFinite(_meta.progressToken)))) return rpcError(res, id, -32602, 'Invalid request metadata.');
       if (message.method === 'initialize') {
         if (notification || sessionId) return rpcError(res, id, -32600, 'Initialize must be a request without a session.');
         try {
           object(params, ['protocolVersion', 'capabilities', 'clientInfo'], ['protocolVersion', 'capabilities', 'clientInfo']);
           if (typeof params.protocolVersion !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.protocolVersion) || !plain(params.capabilities)) throw new Error();
           object(params.clientInfo, ['name', 'title', 'version'], ['name', 'version']);
-          if (typeof params.clientInfo.name !== 'string' || params.clientInfo.name.length > 100 || typeof params.clientInfo.version !== 'string' || params.clientInfo.version.length > 60) throw new Error();
+          if (typeof params.clientInfo.name !== 'string' || !params.clientInfo.name.trim() || params.clientInfo.name.length > 100 || typeof params.clientInfo.version !== 'string' || !params.clientInfo.version.trim() || params.clientInfo.version.length > 60
+            || params.clientInfo.title !== undefined && (typeof params.clientInfo.title !== 'string' || params.clientInfo.title.length > 100)) throw new Error();
         } catch { return rpcError(res, id, -32602, 'Invalid initialize parameters.'); }
         await meter(row.id, 'initialize-hour', 'hour', 20);
         const version = MERCHANT_MCP_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : MERCHANT_MCP_VERSIONS[0];
@@ -223,15 +246,22 @@ export function createMerchantAiMcp({ pool, env = {}, models, entitlements, shop
       const current = await session();
       if (message.method === 'notifications/initialized') {
         if (!notification || Object.keys(params).length) return rpcError(res, id, -32602, 'Expected an empty initialized notification.', 400);
+        await capabilityCurrent(token);
         await pool.query('UPDATE mulch_merchant_mcp_sessions SET initialized=true WHERE session_hash=$1 AND token_id=$2 AND ended_at IS NULL', [hash(sessionId), token.id]);
         return noBody(res, 202);
       }
       if (notification) {
-        if (message.method === 'notifications/cancelled') return noBody(res, 202); // No long-running tools or autonomous jobs exist.
-        return rpcError(res, null, -32601, 'Unknown notification.', 400);
+        if (message.method === 'notifications/cancelled') {
+          if (Object.keys(params).some(key => !['requestId', 'reason'].includes(key)) || !(typeof params.requestId === 'string' && params.requestId.length <= 100 || typeof params.requestId === 'number' && Number.isFinite(params.requestId))
+            || params.reason !== undefined && (typeof params.reason !== 'string' || params.reason.length > 1000)) return rpcError(res, undefined, -32602, 'Invalid cancellation notification.', 400);
+          await capabilityCurrent(token);
+          return noBody(res, 202); // No long-running tools or autonomous jobs exist.
+        }
+        return rpcError(res, undefined, -32601, 'Unknown notification.', 400);
       }
       if (message.method === 'ping') {
         if (Object.keys(params).length) return rpcError(res, id, -32602, 'Ping accepts no parameters.');
+        await capabilityCurrent(token);
         return rpcResult(res, id, {});
       }
       if (current.initialized !== true) return rpcError(res, id, -32002, 'Send notifications/initialized before using tools.');
@@ -316,7 +346,7 @@ export function createMerchantAiMcp({ pool, env = {}, models, entitlements, shop
     if (req.method === 'POST' && part === 'tokens' && !resourceId) {
       const input = await readBody(req); object(input, ['name', 'scopes', 'expiresInDays', 'consentVersion', 'accepted'], ['name', 'scopes', 'expiresInDays', 'consentVersion', 'accepted']);
       if (input.accepted !== true || input.consentVersion !== MERCHANT_AI_CONSENT_VERSION) fail('consent_required', 'Explicit MCP sharing consent required.');
-      if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 60 || /[\x00-\x1f\x7f<>]/.test(input.name)
+      if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 60 || /[\x00-\x1f\x7f<>]/.test(input.name) || privateText(input.name)
         || !Array.isArray(input.scopes) || input.scopes.length < 1 || input.scopes.length > 5 || new Set(input.scopes).size !== input.scopes.length
         || input.scopes.some(scope => !MERCHANT_AI_SCOPES.includes(scope)) || !Number.isSafeInteger(input.expiresInDays) || input.expiresInDays < 1 || input.expiresInDays > 90) fail('invalid_input', 'Invalid token settings.');
       await meter(row.id, 'read-minute', 'minute', 30);

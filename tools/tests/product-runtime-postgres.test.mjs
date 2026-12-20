@@ -27,6 +27,7 @@ test('all new product schemas install into the real current PostgreSQL schema an
     for (const file of RUNTIME_SCHEMAS) {
       const sql = await readFile(new URL('../../server/migrations/' + file, import.meta.url), 'utf8');
       const tables = [...sql.matchAll(/CREATE TABLE\s+(?:IF NOT EXISTS\s+)?([a-z][a-z0-9_]*)/gi)].map(match => match[1]);
+      if (file === '021_subscription_offer_extensions.sql') tables.push('mulch_customer_subscriptions','mulch_customer_subscription_cycles');
       assert.ok(tables.length > 0, file);
       schemas.push({ file, sql, tables });
     }

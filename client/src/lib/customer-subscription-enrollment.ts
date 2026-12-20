@@ -4,9 +4,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const TOKEN = /^[A-Za-z0-9_-]{16,512}$/;
 export type EnrollmentRoute = { checkoutId: string; offerId: string };
 export type EnrollmentSession = { signedIn: boolean; csrf: string; setupId?: string };
-export type EnrollmentTerms = { storeId: string; title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string };
+export type EnrollmentTerms = { storeId: string; title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string; trialDays: number; discountPercent: number; quantity: number };
 export type SetupState = { setupId: string; termsHash: string; status: string; nativeSetupIntentId?: string; clientSecret?: string };
-export type SubscriptionState = { id: string; state: string; nextRenewalAt?: string | null };
+export type SubscriptionState = { id: string; state: string; nextRenewalAt?: string | null; trialEndsAt?: string | null };
 const invalid = () => new Error('Customer enrollment could not be verified. Contact the merchant; do not submit another payment.');
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const string = (v: unknown, max = 512): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\p{Cc}\p{Cf}]/u.test(v);
@@ -22,7 +22,7 @@ export function enrollmentCapability(route: EnrollmentRoute, fragment: string, s
   if (!token || !TOKEN.test(token)) throw invalid();
   storage.setItem(key, token); return token;
 }
-export function enrollmentRequestId(route: EnrollmentRoute, purpose: 'setup'|'enroll', storage: Pick<Storage,'getItem'|'setItem'>, create = () => crypto.randomUUID()): string {
+export function enrollmentRequestId(route: EnrollmentRoute, purpose: 'setup'|'enroll'|'offer-checkout', storage: Pick<Storage,'getItem'|'setItem'>, create = () => crypto.randomUUID()): string {
   const key = `mulch-customer-enrollment:${route.checkoutId}:${route.offerId}:${purpose}`;
   const old = storage.getItem(key); if (old) { if (!UUID.test(old)) throw invalid(); return old; }
   const id = create(); if (!UUID.test(id)) throw invalid(); storage.setItem(key,id); return id;
@@ -61,14 +61,29 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
     return{setupId:value.setupId,termsHash:value.termsHash,status:String(status),...(status==='succeeded'&&value.nativeSetupIntentId?{nativeSetupIntentId:String(value.nativeSetupIntentId)}:{}),...(value.clientSecret?{clientSecret:String(value.clientSecret)}:{})};
   }
   function subscription(value: Record<string,unknown>): SubscriptionState {
-    if (!string(value.id,36)||!UUID.test(value.id)||!['enrolled','active','paused','canceling','canceled','failed','review'].includes(String(value.state))) throw invalid();
-    return{id:value.id,state:String(value.state),...(typeof value.nextRenewalAt==='string'?{nextRenewalAt:value.nextRenewalAt}:{})};
+    if (!string(value.id,36)||!UUID.test(value.id)||!['enrolled','trialing','active','paused','canceling','canceled','failed','review'].includes(String(value.state))) throw invalid();
+    for (const key of ['nextRenewalAt','trialEndsAt']) if (value[key] != null && (typeof value[key] !== 'string' || !Number.isFinite(Date.parse(String(value[key]))))) throw invalid();
+    return{id:value.id,state:String(value.state),...(typeof value.nextRenewalAt==='string'?{nextRenewalAt:value.nextRenewalAt}:{}),...(typeof value.trialEndsAt==='string'?{trialEndsAt:value.trialEndsAt}:{})};
   }
   return {
     prepare: async(signal:AbortSignal)=>session(await request(auth+'/prepare','POST',signal,{})),
     session: async(signal:AbortSignal)=>session(await request(auth+'/session','GET',signal)),
+    async offerCheckout(requestId:string,signal:AbortSignal) {
+      if(!UUID.test(requestId))throw invalid();
+      const v=await request(`/api/customer-subscriptions/checkouts/${route.checkoutId}/offers/${route.offerId}`,'POST',signal,{requestId,confirmed:true});
+      if(!string(v.id,36)||!UUID.test(v.id)||v.offerId!==route.offerId||!string(v.token,43)||!/^[A-Za-z0-9_-]{43}$/.test(v.token)
+        ||v.chargePerformed!==false||v.enrollmentPath!==`/customer-subscriptions/checkouts/${v.id}/offers/${route.offerId}`)throw invalid();
+      return `${v.enrollmentPath}#token=${v.token}`;
+    },
     async signIn(signal:AbortSignal){const v=await request(auth+'/start','POST',signal,{});return safeCustomerAuthorizeUrl(v.authorizeUrl);},
-    async terms(signal:AbortSignal):Promise<EnrollmentTerms>{const v=await request(`/api/customer-subscriptions/checkouts/${route.checkoutId}/offers/${route.offerId}`,'GET',signal);if(!record(v.terms)||!string(v.terms.storeId,36)||!UUID.test(v.terms.storeId)||!string(v.termsHash,64)||!/^[a-f0-9]{64}$/.test(v.termsHash)||!string(v.terms.title,200)||!['weekly','monthly','quarterly'].includes(String(v.terms.cadence))||!['grossMinor','taxMinor','shippingMinor'].every(k=>/^(0|[1-9][0-9]{0,15})$/.test(String((v.terms as Record<string,unknown>)[k]))))throw invalid();return{storeId:v.terms.storeId,title:v.terms.title,cadence:String(v.terms.cadence),grossMinor:String(v.terms.grossMinor),taxMinor:String(v.terms.taxMinor),shippingMinor:String(v.terms.shippingMinor),termsHash:v.termsHash};},
+    async terms(signal:AbortSignal):Promise<EnrollmentTerms>{
+      const v=await request(`/api/customer-subscriptions/checkouts/${route.checkoutId}/offers/${route.offerId}`,'GET',signal);
+      if(!record(v.terms)||!string(v.terms.storeId,36)||!UUID.test(v.terms.storeId)||!string(v.termsHash,64)||!/^[a-f0-9]{64}$/.test(v.termsHash)||!string(v.terms.title,200)||!['weekly','monthly','quarterly'].includes(String(v.terms.cadence))||!['grossMinor','taxMinor','shippingMinor'].every(k=>typeof (v.terms as Record<string,unknown>)[k]==='string'&&/^(0|[1-9][0-9]{0,15})$/.test(String((v.terms as Record<string,unknown>)[k]))))throw invalid();
+      const trialDays=v.terms.trialDays??0,discountPercent=v.terms.discountPercent??0,quantity=v.terms.quantity??1;
+      if(typeof trialDays!=='number'||!Number.isSafeInteger(trialDays)||trialDays<0||trialDays>90||typeof discountPercent!=='number'||!Number.isFinite(discountPercent)||discountPercent<0||discountPercent>100||!/^\d+(?:\.\d{1,2})?$/.test(String(discountPercent))||typeof quantity!=='number'||!Number.isSafeInteger(quantity)||quantity<1||quantity>20)throw invalid();
+      if(trialDays>0&&(v.terms.trialChargeMinor!=='0'||v.terms.trialCreatesOrder!==false||v.terms.firstPayment!=='saved-card-after-trial'))throw invalid();
+      return{storeId:v.terms.storeId,title:v.terms.title,cadence:String(v.terms.cadence),grossMinor:String(v.terms.grossMinor),taxMinor:String(v.terms.taxMinor),shippingMinor:String(v.terms.shippingMinor),termsHash:v.termsHash,trialDays,discountPercent,quantity};
+    },
     async save(input:{requestId:string;termsHash:string;confirmationToken:string;accepted:boolean;allowOffSession:boolean},signal:AbortSignal){if(input.accepted!==true||input.allowOffSession!==true||!UUID.test(input.requestId)||!/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken))throw invalid();return setup(await request(auth+'/setup','POST',signal,input));},
     async setup(id:string,signal:AbortSignal){if(!UUID.test(id))throw invalid();return setup(await request(`/api/customer-auth/setups/${id}`,'GET',signal));},
     async enroll(requestId:string,termsHash:string,nativeId:string,signal:AbortSignal){if(!UUID.test(requestId)||!/^sint_[A-Za-z0-9]{1,100}$/.test(nativeId))throw invalid();return subscription(await request('/api/customer-subscriptions/enrollments','POST',signal,{requestId,checkoutId:route.checkoutId,offerId:route.offerId,setupIntentId:nativeId,termsHash,accepted:true,allowOffSession:true}));},

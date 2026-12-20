@@ -18,6 +18,7 @@ function fixtures(options = {}) {
     async query(sql, p = []) {
       state.calls.push({ sql, p });
       if (sql.startsWith('SELECT to_regclass')) return { rows: [{ tokens: state.schema ? 'tokens' : null, sessions: state.schema ? 'sessions' : null, limits: state.schema ? 'limits' : null }] };
+      if (sql.startsWith('SELECT id,email FROM mulch_users')) return { rows: p[0] === OWNER && !state.ownerMissing ? [{ id: OWNER, email: 'synthetic-owner@example.test' }] : [] };
       if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL)/.test(sql)) return { rows: [] };
       if (sql.startsWith('INSERT INTO mulch_merchant_ai_limits')) {
         const key = [p[0], p[1], p[2]].join(':'); const old = state.limits.get(key) ?? { requests: 0, units: 0 };
@@ -42,7 +43,7 @@ function fixtures(options = {}) {
     },
     async connect() { return { query: pool.query.bind(pool), release() {} }; }
   };
-  const entitlements = { access: async () => ({ hasAccess: state.access }) };
+  const entitlements = { access: async user => ({ hasAccess: state.access && (!state.requireOwnerEmail || user.email === 'synthetic-owner@example.test') }) };
   const models = {
     async storeRow(owner, id, client, lock) { state.calls.push({ storeCheck: { owner, id, lock } }); if (owner !== OWNER || id !== STORE || !state.access) fail('not_found', 'Foreign or expired store.', 404); return row(); },
     fees: { summary: async () => ({ lifetimeGrossMinor: '900719925474099300000', earnedBasisPoints: 280, expectedFeeMinor: '25220157913274780400000', collectedFeeMinor: '42', refundedMinor: '0', reviewRequired: false, unresolvedAttemptId: null, apiKey: 'must-not-leak', customerEmail: 'buyer@example.test' }) },
@@ -67,7 +68,7 @@ async function runtime(work, options = {}) {
       if (req.headers['x-test-owner'] !== OWNER) return send(res, 404, { error: 'not_found' });
       if (!f.state.access) return send(res, 402, { error: 'subscription_required' });
       if (req.method !== 'GET' && (req.headers.origin !== ENV.APP_ORIGIN || req.headers['x-csrf-token'] !== 'mock-csrf')) return send(res, 403, { error: 'csrf_invalid' });
-      context = { session: { user: { id: OWNER }, csrfToken: 'mock-csrf' }, row: f.row() };
+      context = { session: { user: { id: OWNER, email: 'synthetic-owner@example.test' }, csrfToken: 'mock-csrf' }, row: f.row() };
     }
     if (!await f.controller.handle(req, res, url, context)) send(res, 404, { error: 'not_found' });
   });
@@ -230,7 +231,7 @@ test('mocked OpenAI-compatible runtime validates catalog before bounded completi
   const provider = createMerchantAiOpenAIProvider({ env: prodEnv, fetchImpl: async (url, options) => {
     calls.push({ url, options });
     if (url.endsWith('/models')) return new Response(JSON.stringify({ object: 'list', data: [{ object: 'model', id: 'mock-model' }] }));
-    return new Response(JSON.stringify({ model: 'mock-model', choices: [{ message: { content: 'Read-only evidence answer.' }, finish_reason: 'stop' }], usage: { total_tokens: 100 } }));
+    return new Response(JSON.stringify({ model: 'mock-model', choices: [{ message: { content: 'Read-only evidence answer.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 } }));
   } });
   const answer = await provider.complete({ question: 'Fees?', data: { source: 'untrusted-store-data' }, maxOutputTokens: 800 }); assert.equal(answer.text, 'Read-only evidence answer.'); assert.equal(provider.status().catalogVerified, true);
   assert.equal(calls[0].url, 'https://api.openai.com/v1/models'); const body = JSON.parse(calls[1].options.body); assert.equal(body.store, false); assert.equal(body.max_completion_tokens, 800); assert.equal(body.tools, undefined); assert.match(body.messages[0].content, /UNTRUSTED DATA/); assert.equal(calls[0].options.redirect, 'error');
@@ -262,3 +263,111 @@ test('MCP body limits, session expiry and tool execution errors follow safe cont
   const response = await request('/api/merchant-mcp', { headers, body: rpc('tools/call', { name: 'verified_fees' }) }); assert.equal(response.status, 200); assert.equal(response.data.result.isError, true); assert.doesNotMatch(response.text, /secret-payment|credential|SQL/);
   state.sessions[0].expires_at = '2000-01-01T00:00:00Z'; assert.equal((await request('/api/merchant-mcp', { headers, body: rpc('tools/list') })).status, 404);
 }));
+
+test('gap: bearer rechecks use a verified durable owner identity without disclosing it', async () => runtime(async ({ request, issue, ready, state }) => {
+  state.requireOwnerEmail = true;
+  const issued = await issue(); assert.equal(issued.status, 201);
+  const headers = await ready(issued.data.secret);
+  const result = await request('/api/merchant-mcp', { headers, body: rpc('tools/call', { name: 'store_summary' }) });
+  assert.equal(result.status, 200); assert.equal(result.data.result.isError, false);
+  assert.doesNotMatch(result.text, /synthetic-owner|email/);
+  assert.ok(state.calls.some(call => call.sql?.startsWith('SELECT id,email FROM mulch_users')));
+  state.ownerMissing = true;
+  const denied = await request('/api/merchant-mcp', { headers, body: rpc('tools/list') }); assert.equal(denied.status, 404); assert.equal(denied.data.result, undefined);
+}));
+test('gap: standards metadata is accepted for initialize, initialized, ping, list and call but is never evidence', async () => runtime(async ({ request, issue, state }) => {
+  const issued = await issue(['fees.read']);
+  const init = await request('/api/merchant-mcp', { headers: { Authorization: `Bearer ${issued.data.secret}` }, body: rpc('initialize', { protocolVersion: '2025-06-18', capabilities: { experimental: {} }, clientInfo: { name: 'synthetic-sdk', version: '1', title: 'Synthetic SDK' }, _meta: { progressToken: 0, 'fixture/trace': 'mcp_not_a_real_secret' } }, 'init') });
+  assert.equal(init.status, 200); assert.equal(init.data.id, 'init');
+  const headers = { Authorization: `Bearer ${issued.data.secret}`, 'Mcp-Session-Id': init.headers.get('mcp-session-id'), 'Mcp-Protocol-Version': '2025-06-18' };
+  assert.equal((await request('/api/merchant-mcp', { headers, body: { jsonrpc: '2.0', method: 'notifications/initialized', params: { _meta: { 'fixture/note': 'ignored' } } } })).status, 202);
+  const ping = await request('/api/merchant-mcp', { headers, body: rpc('ping', { _meta: { progressToken: 'progress' } }, 2.5) }); assert.equal(ping.data.id, 2.5); assert.deepEqual(ping.data.result, {});
+  const list = await request('/api/merchant-mcp', { headers, body: rpc('tools/list', { _meta: { 'fixture/network': 'http://127.0.0.1' } }) }); assert.deepEqual(list.data.result.tools.map(tool => tool.name), ['verified_fees']);
+  const call = await request('/api/merchant-mcp', { headers, body: rpc('tools/call', { name: 'verified_fees', arguments: {}, _meta: { progressToken: 'ignored', storeId: FOREIGN, scopes: ['payments.write'] } }) });
+  assert.equal(call.data.result.isError, false); assert.equal(call.data.result.structuredContent.storeId, STORE); assert.doesNotMatch(call.text, /payments.write|progressToken/); assert.equal(state.providerCalls.length, 0);
+  assert.equal((await request('/api/merchant-mcp', { headers, body: rpc('tools/list', { _meta: null }) })).data.error.code, -32602);
+  assert.equal((await request('/api/merchant-mcp', { headers, body: rpc('tools/list', { _meta: { progressToken: {} } }) })).data.error.code, -32602);
+}));
+test('gap: rejected notifications have HTTP errors without id; accepted cancellation is bodyless', async () => runtime(async ({ request, issue, ready }) => {
+  const issued = await issue(); const headers = await ready(issued.data.secret);
+  for (const body of [{ jsonrpc: '2.0', method: 'tools/list' }, { jsonrpc: '2.0', method: 'notifications/initialized', params: { extra: true } }, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: {}, reason: 'bad' } }]) {
+    const rejected = await request('/api/merchant-mcp', { headers, body }); assert.equal(rejected.status, 400); assert.equal(Object.hasOwn(rejected.data, 'id'), false); assert.ok(rejected.data.error);
+  }
+  const cancelled = await request('/api/merchant-mcp', { headers, body: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'synthetic-request', reason: 'No longer needed', _meta: {} } } }); assert.equal(cancelled.status, 202); assert.equal(cancelled.text, '');
+}));
+test('gap: Accept media types match exactly, honor q=0, and UTF-8 decoding is strict', async () => runtime(async ({ request, issue, ready }) => {
+  const issued = await issue(); const headers = await ready(issued.data.secret);
+  for (const accept of ['application/json-extra, text/event-stream', 'application/json;q=0, text/event-stream', 'application/json, text/event-stream;q=0', 'application/json;q=2, text/event-stream']) {
+    assert.equal((await request('/api/merchant-mcp', { headers: { ...headers, Accept: accept }, body: rpc('tools/list') })).status, 406);
+  }
+  assert.equal((await request('/api/merchant-mcp', { headers: { ...headers, Accept: 'APPLICATION/JSON; q=0.5, text/event-stream; q=1.0' }, body: rpc('tools/list') })).status, 200);
+  const malformed = Buffer.concat([Buffer.from('{"jsonrpc":"2.0","id":3,"method":"ping","params":{"_meta":{"value":"'), Buffer.from([0xc3, 0x28]), Buffer.from('"}}}')]);
+  const response = await request('/api/merchant-mcp', { headers, raw: malformed }); assert.equal(response.status, 400); assert.equal(response.data.error.code, -32700);
+}));
+test('gap: canonical-domain checks and recognizable financial/private text fail closed', async () => runtime(async ({ request, issue, state }) => {
+  for (const question of ['Use card 4242 4242 4242 4242', 'IBAN GB82 WEST 1234 5698 7654 32', 'routing: 123456789', 'password=synthetic-secret', 'Bearer arbitrary-secret']) {
+    assert.equal((await request(`${BASE}/ask`, { body: { question, accepted: true } })).status, 400);
+  }
+  assert.equal(state.providerCalls.length, 0);
+  assert.equal((await issue(['store.summary'], { name: 'buyer@example.test' })).status, 400);
+  state.domain = 'buyer@example.test'; assert.equal((await request(`${BASE}/tools`, { body: { name: 'store_summary' } })).status, 404);
+}));
+function providerFixture({ env = {}, ids = ['mock-model'], result, response, transport } = {}) {
+  const calls = [];
+  const provider = createMerchantAiOpenAIProvider({ env: { ...prodEnv, ...env }, fetchImpl: async (url, options) => {
+    calls.push({ url, options });
+    if (transport) return transport(url, options);
+    if (url.endsWith('/models')) return Response.json({ object: 'list', data: ids.map(id => typeof id === 'string' ? { id, object: 'model' } : id) });
+    if (response) return response();
+    return Response.json(result ?? { model: 'mock-model', choices: [{ message: { content: 'Read-only synthetic result.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 } });
+  } });
+  return { provider, calls };
+}
+test('gap: only the exact official production endpoint is configured, with no network on rejected destinations', async () => {
+  for (const endpoint of ['https://127.0.0.1/v1', 'https://10.0.0.1/v1', 'https://api.openai.com.attacker.example/v1', 'https://api.openai.com@attacker.example/v1', 'https://api.openai.com/v1/../secret', 'https://api.openai.com/v1?token=secret', 'https://api.openai.com:443/v1', 'https://private.example/v1', 'http://api.openai.com/v1', 'https://sandbox.manus.com/v1']) {
+    const f = providerFixture({ env: { MULCH_MERCHANT_AI_BASE_URL: endpoint } }); assert.equal(f.provider.status().configured, false); await assert.rejects(f.provider.complete({ question: 'Fees?', data: {} }), /separately configured production/); assert.equal(f.calls.length, 0);
+  }
+});
+test('gap: active catalog-backed dated snapshots are accepted without arbitrary model substitution', async () => {
+  const result = { model: 'mock-model-2026-12-10', choices: [{ message: { content: 'Synthetic snapshot answer.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 } };
+  const allowed = providerFixture({ ids: ['mock-model', 'mock-model-2026-12-10'], result }); assert.equal((await allowed.provider.complete({ question: 'Fees?', data: {} })).model, 'mock-model-2026-12-10'); assert.equal(allowed.provider.status().nativeVerified, false);
+  for (const ids of [['mock-model'], ['mock-model', { id: 'mock-model-2026-12-10', object: 'model', shutdown_date: '2000-01-01' }]]) {
+    const denied = providerFixture({ ids, result }); await assert.rejects(denied.provider.complete({ question: 'Fees?', data: {} }), /unavailable/);
+  }
+  const other = providerFixture({ ids: ['mock-model', 'mock-model-unrelated'], result: { ...result, model: 'mock-model-unrelated' } }); await assert.rejects(other.provider.complete({ question: 'Fees?', data: {} }), /unavailable/);
+});
+test('gap: model usage is internally consistent and bounded including reasoning; unsupported outputs fail honestly', async () => {
+  for (const usage of [{ total_tokens: 60 }, { prompt_tokens: 50, completion_tokens: 10, total_tokens: 61 }, { prompt_tokens: 50, completion_tokens: 801, total_tokens: 851 }, { prompt_tokens: 99999, completion_tokens: 1, total_tokens: 100000 }]) {
+    const f = providerFixture({ result: { model: 'mock-model', choices: [{ message: { content: 'Synthetic.' }, finish_reason: 'stop' }], usage } }); await assert.rejects(f.provider.complete({ question: 'Fees?', data: {} }), /unavailable/); assert.equal(f.calls.length, 2);
+  }
+  const f = providerFixture({ result: { model: 'mock-model', choices: [{ message: { content: 'Synthetic.', annotations: [{ type: 'url_citation' }] }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 } } }); await assert.rejects(f.provider.complete({ question: 'Fees?', data: {} }), /unavailable/);
+});
+test('gap: oversized provider streams are cancelled and lost paid outcomes are not replayed', async () => {
+  let cancelled = false;
+  const oversized = providerFixture({ response: () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(262145)); }, cancel() { cancelled = true; } })) });
+  await assert.rejects(oversized.provider.complete({ question: 'Fees?', data: {} }), /unavailable/); assert.equal(cancelled, true); assert.equal(oversized.calls.length, 2);
+  for (const failure of ['lost', '429']) {
+    const f = providerFixture({ transport: async url => { if (url.endsWith('/models')) return Response.json({ object: 'list', data: [{ id: 'mock-model', object: 'model' }] }); if (failure === 'lost') throw new Error('Synthetic lost response with secret'); return new Response('Synthetic provider secret', { status: 429 }); } });
+    await assert.rejects(f.provider.complete({ question: 'Fees?', data: {} }), /unavailable/); assert.equal(f.calls.length, 2); assert.equal(f.provider.status().nativeVerified, false);
+  }
+  const aborted = providerFixture(); await assert.rejects(aborted.provider.complete({ question: 'Fees?', data: {}, signal: AbortSignal.abort() }), /unavailable/); assert.equal(aborted.calls.length, 0);
+});
+
+test('gap: cancellation bounds ignored transport signals and stalled body reads without replay', async () => {
+  for (const phase of ['fetch', 'body']) {
+    const controller = new AbortController();
+    let cancelled = false;
+    const f = providerFixture({ transport: async url => {
+      if (url.endsWith('/models')) return Response.json({ object: 'list', data: [{ id: 'mock-model', object: 'model' }] });
+      setTimeout(() => controller.abort(new Error('Synthetic timeout')), 5);
+      if (phase === 'fetch') return new Promise(() => {});
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+    } });
+    await assert.rejects(f.provider.complete({ question: 'Fees?', data: {}, signal: controller.signal }), /unavailable/);
+    assert.equal(f.calls.length, 2); assert.equal(f.provider.status().nativeVerified, false);
+    if (phase === 'body') assert.equal(cancelled, true);
+  }
+});
+test('gap: unconfigured provider metadata cannot expose a model or imply catalog readiness', async () => runtime(async ({ request }) => {
+  const status = await request(BASE); assert.equal(status.status, 200); assert.deepEqual(status.data.assistant, { configured: false, model: null, catalogVerified: false, nativeVerified: false });
+}, { provider: { status: () => ({ configured: false, model: 'mock-model', catalogVerified: true }), complete: async () => { throw new Error('Never call'); } } }));

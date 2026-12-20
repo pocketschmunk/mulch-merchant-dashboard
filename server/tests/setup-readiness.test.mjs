@@ -312,3 +312,16 @@ test('setup-check defaults to real disabled DB-only controller without requiring
   assert.equal(f.calls.queries.filter(sql => /SELECT s\.\*/.test(sql)).length, 2);
   assert.deepEqual(f.calls.forbidden, []);
 });
+
+test('runtime readiness names implemented source honestly without manufacturing native acceptance',()=>{
+  const result=capabilities('premium',store);
+  for(const feature of ['pixelDelivery','customerPortalRuntime','renewalRuntime','experimentRuntime','refunds','customDomainSsl','aiMcp']) {
+    assert.equal(result[feature].sourceImplemented,true,feature);
+    assert.equal(result[feature].nativeVerified,false,feature);
+    assert.equal(result[feature].available,false,feature);
+    assert.match(result[feature].reason,/implemented/);
+  }
+  const ai=indexed(setupChecks(store,fees,saved))['ai-mcp'];
+  assert.match(ai.detail,/Scoped read-only MCP tools/);
+  assert.doesNotMatch(ai.detail,/no AI or MCP|no .*defined/);
+});

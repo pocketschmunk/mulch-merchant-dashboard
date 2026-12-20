@@ -39,6 +39,44 @@ function safeAgent(req, consent) {
   return typeof value === 'string' && Buffer.byteLength(value) <= 512 && /^[\x20-\x7e]+$/.test(value) ? value : null;
 }
 
+/** Only immutable checkout/ledger evidence may supply conversion money. Inclusive
+ * tax has no authoritative per-item net allocation: keep that purchase count-only in GA4. */
+export function verifiedTrackingPurchase(proof) {
+  try {
+    if (!proof || proof.status !== 'succeeded' || !/^pay_[A-Za-z0-9]{1,100}$/.test(proof.payment_id || '')
+      || proof.gross_minor !== proof.checkout_gross_minor || proof.tax_minor !== proof.checkout_tax_minor
+      || proof.actual_fee_minor !== proof.fee_minor || proof.refunded_minor !== '0'
+      || minor(proof.gross_minor) <= 0n || minor(proof.tax_minor) > minor(proof.gross_minor)
+      || minor(proof.fee_minor) <= 0n || minor(proof.fee_minor) >= minor(proof.gross_minor)) return null;
+    const summary = proof.summary;
+    if (summary?.currency !== 'usd' || !Array.isArray(summary.items) || summary.items.length < 1 || summary.items.length > 10) return null;
+    const seen = new Set();
+    const items = summary.items.map(item => {
+      if (!/^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/.test(item.variantId || '') || seen.has(item.variantId)
+        || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 20) throw new Error('Invalid item');
+      seen.add(item.variantId); return { variantId: item.variantId, quantity: item.quantity };
+    });
+    const result = { currency: 'USD', gross_minor: proof.gross_minor, items, net_goods_verified: false };
+    const monetary = ['goodsMinor','shippingMinor','priceMinor','grossMinor','taxMinor','taxMode'];
+    // Older receipts may have verified gross money only. Never invent their net item prices.
+    if (!monetary.some(key => Object.hasOwn(summary, key))) return result;
+    if (summary.grossMinor !== proof.gross_minor || summary.taxMinor !== proof.tax_minor || !['exclusive','inclusive'].includes(summary.taxMode)) return null;
+    if ((proof.checkout_price_minor !== undefined && proof.checkout_price_minor !== summary.priceMinor)
+      || (proof.checkout_tax_mode !== undefined && proof.checkout_tax_mode !== summary.taxMode)) return null;
+    const goods = minor(summary.goodsMinor), shipping = minor(summary.shippingMinor), price = minor(summary.priceMinor), tax = minor(summary.taxMinor);
+    const itemTotal = summary.items.reduce((sum, item) => sum + minor(item.unitPriceMinor) * BigInt(item.quantity), 0n);
+    const discounted = Object.hasOwn(summary, 'discountMinor') || Object.hasOwn(summary, 'originalGoodsMinor');
+    const discount = discounted ? minor(summary.discountMinor) : 0n;
+    if ((discounted && minor(summary.originalGoodsMinor) !== itemTotal) || itemTotal !== goods + discount
+      || goods + shipping !== price || price + (summary.taxMode === 'exclusive' ? tax : 0n) !== minor(proof.gross_minor)
+      || (summary.addedBuyerFeeMinor !== undefined && summary.addedBuyerFeeMinor !== '0')) return null;
+    // An order-level discount is not an authoritative discounted unit price.
+    const net = (summary.taxMode === 'exclusive' || tax === 0n) && discount === 0n;
+    return { ...result, goods_minor: summary.goodsMinor, shipping_minor: summary.shippingMinor, tax_minor: summary.taxMinor,
+      net_goods_verified: net, items: items.map((item, index) => ({ ...item, ...(net ? { unitPriceMinor: summary.items[index].unitPriceMinor } : {}) })) };
+  } catch { return null; }
+}
+
 /** Integration contracts:
  * storefront.publishedStore(storeId) -> {storeId, publicationId:UUID, origin:exact HTTPS,
  *   published:true, verified:true, paidAccess:true, expiresAt}. This SERVER-ONLY resolver
@@ -90,7 +128,8 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
     for (const target of await repo.targets(event.store_id)) {
       if (!trackingProviderConsent(target.provider, session)) continue;
       const bound = { ...target, storeId: event.store_id };
-      if (await capi.canSend(bound) && await repo.enqueue(event, target)) queued += 1;
+      let available = false; try { available = await capi.canSend(bound); } catch { /* Secret resolution must not discard first-party evidence. */ }
+      if (available && await repo.enqueue(event, target)) queued += 1;
     }
     return queued;
   }
@@ -155,12 +194,25 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
     let available = !!configured && schemaReady;
     if (available) { try { await published(row.id); } catch { available = false; } }
     const destinations = [];
-    if (available) for (const target of await repository.targets(row.id)) destinations.push({ provider: target.provider,
-      destinationId: target.destinationId, configured: capi?.configured === true && await capi.canSend({ ...target, storeId: row.id }), nativeVerified: false });
+    if (schemaReady) for (const target of await repository.targets(row.id)) {
+      const bound = { ...target, storeId: row.id }; let diagnostic = { ready: false, issue: 'credentials_unavailable' };
+      try {
+        if (typeof capi?.diagnose === 'function') diagnostic = await capi.diagnose(bound);
+        else if (capi?.configured === true && await capi.canSend(bound)) diagnostic = { ready: true, issue: null };
+      } catch { /* Never return secret resolver errors. */ }
+      const issues = ['delivery_disabled','approval_missing','destination_invalid','credentials_unavailable'];
+      destinations.push({ provider: target.provider, destinationId: /^[A-Za-z0-9_-]{1,100}$/.test(target.destinationId || '') ? target.destinationId : '',
+        configured: diagnostic.ready === true, nativeVerified: false,
+        issue: diagnostic.ready === true ? null : issues.includes(diagnostic.issue) ? diagnostic.issue : 'credentials_unavailable',
+        protocol: target.provider === 'meta' ? 'meta-conversions-api' : 'ga4-measurement-protocol',
+        receiptMeaning: target.provider === 'meta' ? 'provider-event-acceptance-not-attribution' : 'http-receipt-not-validation-or-reporting' });
+    }
     return { implemented: true, nativeVerified: false, firstParty: { available, schemaReady,
       ...(!available ? { reason: 'Tracking is disabled, its exact-store authority is absent, or migration 013 is not installed.' } : {}) },
-      policyVersion: CUSTOMER_TRACKING_POLICY, destinations, delivery: available ? await repository.deliveryStatistics(row.id) : [],
+      policyVersion: CUSTOMER_TRACKING_POLICY, destinations, delivery: schemaReady ? await repository.deliveryStatistics(row.id) : [],
       receiptMeaning: 'received is transport/provider acceptance, not attributed analytics reporting',
+      deliveryPolicy: { unknownOutcomeReplay: false, metaMaximumAttempts: 5, googleMaximumAttempts: 1,
+        googleDestination: 'GA4 only; not a Google Ads conversion action', googleRevenue: 'Net goods value only with verified item prices; tax-inclusive or order-discounted receipts without net allocation are count-only' },
       scriptPath: `/api/tracking/stores/${row.id}/script.js`, retention: 'Consent expires after 24 hours; no cookies, contact details or addresses are collected.' };
   }
   async function statistics(row, period = '30d') {
@@ -187,14 +239,9 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
         || time(proof.counted_at) < time(session.consent_at) || time(proof.counted_at) > Date.now() + 60000
         || proof.gross_minor !== proof.checkout_gross_minor || proof.tax_minor !== proof.checkout_tax_minor
         || proof.actual_fee_minor !== proof.fee_minor || proof.refunded_minor !== '0') return { recorded: false, reason: 'payment_unverified' };
-      if (minor(proof.gross_minor) <= 0n || minor(proof.fee_minor) <= 0n || minor(proof.fee_minor) >= minor(proof.gross_minor)) return { recorded: false, reason: 'payment_unverified' };
-      const summary = proof.summary;
-      if (summary?.currency && summary.currency !== 'usd') return { recorded: false, reason: 'payment_unverified' };
-      if (!Array.isArray(summary?.items) || summary.items.length < 1 || summary.items.length > 10) return { recorded: false, reason: 'payment_unverified' };
-      const items = summary.items.map(item => {
-        if (!/^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/.test(item.variantId || '') || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 20) fail('tracking_payment_summary_invalid', 'The original payment summary is unavailable.', 503);
-        return { variantId: item.variantId, quantity: item.quantity };
-      });
+      const purchase = verifiedTrackingPurchase(proof);
+      if (!purchase) return { recorded: false, reason: 'payment_unverified' };
+      const items = purchase.items.map(({ variantId, quantity }) => ({ variantId, quantity }));
       try { await published(session.store_id, session); } catch { return { recorded: false, reason: 'publication_unavailable' }; }
       const result = await record(repo, session, 'payment', `payment:${proof.payment_id}`, { checkout_id: checkoutId,
         payment_id: proof.payment_id, gross_minor: proof.gross_minor, fee_minor: proof.fee_minor, items, occurred_at: new Date(proof.counted_at).toISOString() });
@@ -214,8 +261,18 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
         if (!activeConsent(session) || session.store_id !== job.store_id || !trackingProviderConsent(job.provider, session)) {
           await repo.finishJob(job.id, 'cancelled', 'consent_revoked'); return;
         }
-        const event = await repo.event(job.event_id);
+        let event = await repo.event(job.event_id);
         if (!event || event.session_id !== session.id || event.store_id !== job.store_id) { await repo.finishJob(job.id, 'rejected', 'provider_rejected'); return; }
+        if (event.kind === 'payment') {
+          const proof = await repo.verifiedPayment(event.checkout_id), purchase = verifiedTrackingPurchase(proof);
+          if (!purchase || proof.checkout_id !== event.checkout_id || proof.store_id !== job.store_id || proof.payment_id !== event.payment_id
+            || proof.gross_minor !== event.gross_minor || proof.fee_minor !== event.fee_minor || time(proof.counted_at) !== time(event.occurred_at)
+            || event.source !== 'verified-fee-ledger'
+            || JSON.stringify(purchase.items.map(({ variantId, quantity }) => ({ variantId, quantity }))) !== JSON.stringify(event.items)) {
+            await repo.finishJob(job.id, 'rejected', 'provider_rejected'); return;
+          }
+          event = { ...event, ...purchase };
+        }
         try { await published(job.store_id, session); } catch { await repo.finishJob(job.id, 'cancelled', 'publication_unavailable'); return; }
         const target = { provider: job.provider, destinationId: job.destination_id, storeId: job.store_id };
         const currentTargets = await repo.targets(job.store_id);
@@ -223,10 +280,11 @@ export function createCustomerTracking({ pool, env = {}, models, storefront, sho
           || !(await capi.canSend(target))) { await repo.finishJob(job.id, 'cancelled', 'destination_unavailable'); return; }
         let outcome;
         try { outcome = await capi.send(target, event, session); }
-        catch { outcome = { state: job.provider === 'meta' ? 'retry' : 'unknown', issue: 'provider_unknown' }; }
+        catch { outcome = { state: 'unknown', issue: 'provider_unknown' }; }
         const allowedIssues = ['destination_unavailable','expired','provider_rejected','provider_unknown','provider_retry'];
         const issue = allowedIssues.includes(outcome?.issue) ? outcome.issue : null;
-        if (outcome?.state === 'retry' && job.provider === 'meta') await repo.finishJob(job.id, job.attempts < 5 ? 'pending' : 'exhausted',
+        // Only explicit retryable Meta responses can be retried, with the same event_id.
+        if (outcome?.state === 'retry' && job.provider === 'meta' && issue === 'provider_retry') await repo.finishJob(job.id, job.attempts < 5 ? 'pending' : 'exhausted',
           job.attempts < 5 ? (issue ?? 'provider_retry') : 'retry_exhausted', Math.min(3600, 30 * 2 ** job.attempts));
         else await repo.finishJob(job.id, ['received','rejected','unknown'].includes(outcome?.state) ? outcome.state : 'unknown', issue ?? (outcome?.state === 'received' ? null : 'provider_unknown'));
       });

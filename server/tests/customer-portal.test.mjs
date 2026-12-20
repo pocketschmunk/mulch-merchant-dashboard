@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { Vault } from '../../fee-service/src/vault.js';
 import { createCustomerPortal, CustomerPortalRepository, isCustomerPortalPublicPath, CUSTOMER_PORTAL_POLICY } from '../src/customer-portal.js';
 import { fail, AppError } from '../src/security.js';
 const STORE = randomUUID(); const OTHER = randomUUID(); const OWNER = randomUUID(); const CUSTOMER = randomUUID(); const SUB = randomUUID(); const DELIVERY = randomUUID();
@@ -320,3 +321,83 @@ test('a discovered genuine buyer still must explicitly consent and submit the bo
     assert.equal(listing.status, 200); assert.equal(listing.data.subscriptions[0].id, SUB);
   });
 });
+
+
+test('date-only request confirms exact delivery receipt while address updates are explicitly blocked', async () => withPortal(async f => {
+  const session = await f.login(); f.delivery.addressEditable = false;
+  const body = { ...actionBody(), expectedVersion: 1, deliveryAt: future() }, route = f.pub(`subscriptions/${SUB}/deliveries/${DELIVERY}`);
+  const rejected = await f.request(route, { method: 'PATCH', session, body: { ...body, requestId: randomUUID(), address: { ...ADDRESS, city: 'Other city' } } });
+  assert.equal(rejected.status, 409); assert.equal(rejected.data.error, 'portal_delivery_pricing_required'); assert.equal(f.calls.length, 0);
+  const original = f.adapter.updateFutureDelivery;
+  f.adapter.updateFutureDelivery = scope => original({ ...scope, address: f.delivery.address });
+  const result = await f.request(route, { method: 'PATCH', session, body });
+  assert.equal(result.status, 200); assert.equal(result.data.state, 'succeeded'); assert.equal(result.data.result.delivery.addressEditable, false);
+  assert.deepEqual(result.data.result.delivery.address, ADDRESS);
+  const saved = f.calls.find(([type]) => type === 'delivery')[1]; assert.equal(saved.deliveryAt, body.deliveryAt);
+  f.restart(); assert.equal((await f.request(route, { method: 'PATCH', session, body })).data.state, 'succeeded');
+  assert.equal(f.calls.filter(([type]) => type === 'delivery').length, 1);
+}));
+
+test('historical delivery receipt reconciliation does not require currently editable dates', async () => withPortal(async f => {
+  const session = await f.login(), body = { ...actionBody(), expectedVersion: 1, address: ADDRESS, deliveryAt: future() };
+  const native = f.adapter.updateFutureDelivery;
+  f.adapter.updateFutureDelivery = async scope => { const result = await native(scope); result.delivery.billed = true; result.delivery.state = 'billed';
+    f.observed.set(scope.actionId, result); throw Error('Synthetic lost response'); };
+  const result = await f.request(f.pub(`subscriptions/${SUB}/deliveries/${DELIVERY}`), { method: 'PATCH', session, body });
+  assert.equal(result.data.state, 'unknown');
+  const confirmed = await f.request(f.pub(`actions/${result.data.id}`), { session });
+  assert.equal(confirmed.data.state, 'succeeded'); assert.equal(confirmed.data.result.delivery.editable, false);
+  assert.equal(f.calls.filter(([type]) => type === 'delivery').length, 1);
+}));
+
+test('production repository encrypts delivery action results at rest and opens only with exact action AAD', async () => {
+  const vault = new Vault('72'.repeat(32)), id = randomUUID(), result = { delivery: { id: DELIVERY, address: ADDRESS, deliveryAt: future() } };
+  let stored;
+  const pool = { async query(sql, params) {
+    if (sql.startsWith('UPDATE mulch_portal_actions')) { stored = { id: params[0], state: params[1], result: JSON.parse(params[2]) }; return { rows: [stored] }; }
+    assert.match(sql, /^SELECT \* FROM mulch_portal_actions/); return { rows: [stored] };
+  } };
+  const repository = new CustomerPortalRepository(pool, vault);
+  assert.deepEqual((await repository.finish(id, 'succeeded', result)).result, result);
+  assert.doesNotMatch(JSON.stringify(stored), /Isolated customer|Test address|Test city/);
+  assert.deepEqual((await repository.getAction(STORE, CUSTOMER, id)).result, result);
+  stored.id = randomUUID(); await assert.rejects(repository.getAction(STORE, CUSTOMER, id));
+  await assert.rejects(new CustomerPortalRepository(pool).finish(randomUUID(), 'succeeded', result));
+});
+
+test('buyer permission routes are exact, existing-customer bound, CSRF guarded and never expose setup success', async () => {
+  const calls = [], customerAuth = { async paymentMethodStatus(req, scope) {
+    assert.equal(scope.storeId, STORE); assert.equal(scope.customerId, CUSTOMER); assert.equal(scope.subscriptionId, SUB);
+    return { state: 'buyer_oauth_authorized_setup_unavailable', consentAvailable: true, setupCreationAvailable: true,
+      replacementImplemented: true, nativeVerified: true, accessToken: 'DO_NOT_EXPOSE' };
+  }, async beginPaymentMethodConsent(req, res, scope) { calls.push(scope); assert.equal(scope.accepted, true); assert.equal(scope.allowOffSession, true);
+    assert.equal(scope.policyVersion, CUSTOMER_PORTAL_POLICY); return { authorizeUrl: 'https://api.whop.com/oauth/authorize?synthetic=true', accessToken: 'DO_NOT_EXPOSE' }; } };
+  await withPortal({ customerAuth }, async f => {
+    const route = f.pub(`subscriptions/${SUB}/payment-method`), consent = route + '/consent';
+    assert.equal(isCustomerPortalPublicPath(route), true); assert.equal(isCustomerPortalPublicPath(consent), true);
+    assert.equal(isCustomerPortalPublicPath(consent + '/more'), false);
+    assert.equal((await f.request(route)).status, 401); const session = await f.login();
+    const status = await f.request(route, { session });
+    assert.deepEqual(status.data, { state: 'buyer_oauth_authorized_setup_unavailable', consentAvailable: true,
+      setupCreationAvailable: false, replacementImplemented: false, nativeVerified: false });
+    const body = { accepted: true, allowOffSession: true, policyVersion: CUSTOMER_PORTAL_POLICY };
+    assert.equal((await f.request(consent, { method: 'POST', session, csrf: false, body })).status, 403);
+    assert.equal((await f.request(consent, { method: 'POST', session, body: { ...body, allowOffSession: false } })).status, 400);
+    assert.equal((await f.request(consent, { method: 'POST', session, body: { ...body, subscriptionId: SUB } })).status, 400);
+    assert.equal(calls.length, 0);
+    const started = await f.request(consent, { method: 'POST', session, body });
+    assert.equal(started.status, 200); assert.equal(started.data.replacementImplemented, false); assert.equal(started.data.setupCreationAvailable, false);
+    assert.equal(calls.length, 1); assert.doesNotMatch(JSON.stringify(started.data), /DO_NOT_EXPOSE/);
+    assert.equal((await f.request(f.pub(`subscriptions/${randomUUID()}/payment-method`), { session })).status, 404);
+  });
+});
+
+
+test('delivery commands reject invalid calendar rollover and version overflow before reserving an action', async () => withPortal(async f => {
+  const session = await f.login(), route = f.pub(`subscriptions/${SUB}/deliveries/${DELIVERY}`);
+  for (const change of [{ deliveryAt: '2099-02-31T00:00:00.000Z' }, { expectedVersion: 2147483647 }]) {
+    const result = await f.request(route, { method: 'PATCH', session, body: { ...actionBody(), expectedVersion: 1, deliveryAt: future(), ...change } });
+    assert.equal(result.status, 400); assert.equal(result.data.error, 'invalid_input');
+  }
+  assert.equal(f.db.actions.size, 0); assert.equal(f.calls.length, 0);
+}));

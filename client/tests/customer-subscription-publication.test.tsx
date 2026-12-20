@@ -86,18 +86,25 @@ test('actual API result, not the clicked action, describes publication; later ed
   assert.doesNotMatch(render({ result: { ...response, offerId: 'unowned' } }), /API reports version/);
 });
 
-test('discounts, trials and missing prices cannot publish and are never silently rewritten; invalid active offers remain revocable', async () => {
+test('validated discounts and trials may publish, while invalid terms remain unchanged and revocable', async () => {
   assert.equal(customerSubscriptionPublicationIssue(offer), null);
-  for (const config of [{ ...offer.config, discountPercent: 10 }, { ...offer.config, trialDays: 14 },
+  for (const config of [{ ...offer.config, discountPercent: 10 }, { ...offer.config, trialDays: 14 }, { ...offer.config, discountPercent: 12.34, trialDays: 90 }]) {
+    const supported = { ...offer, config };
+    assert.equal(customerSubscriptionPublicationIssue(supported), null);
+    assert.doesNotMatch(render({ resources: [supported], confirmed: true }), /disabled=""[^>]*>Publish subscription offer/);
+    assert.deepEqual(supported.config, config);
+  }
+  for (const config of [{ ...offer.config, discountPercent: 101 }, { ...offer.config, trialDays: 91 },
     { ...offer.config, priceMinor: '' }, { ...offer.config, priceMinor: '0' }, { ...offer.config, discountPercent: '0' }]) {
     const invalid = { ...offer, config };
-    assert.match(customerSubscriptionPublicationIssue(invalid)!, /priced catalog offer with 0 discount and 0 trial days/);
+    assert.match(customerSubscriptionPublicationIssue(invalid)!, /validated USD catalog prices/);
     assert.match(render({ resources: [invalid], confirmed: true }), /disabled=""[^>]*>Publish subscription offer/);
     const captured = scopeFor(neverApi);
     await assert.rejects(requestCustomerSubscriptionPublication({ scope: captured, current: () => captured, offer: invalid, confirmed: true, action: 'publish' }), /no terms are changed here/);
     assert.deepEqual(invalid.config, config);
   }
-  const invalidActive = { ...offer, status: 'active' as const, config: { ...offer.config, trialDays: 14 } };
+  assert.match(customerSubscriptionPublicationIssue({ ...offer, config: { ...offer.config, discountPercent: 100 } })!, /at least \$1\.00/);
+  const invalidActive = { ...offer, status: 'active' as const, config: { ...offer.config, trialDays: 91 } };
   assert.doesNotMatch(render({ resources: [invalidActive], confirmed: true }), /disabled=""[^>]*>Unpublish subscription offer/);
 });
 

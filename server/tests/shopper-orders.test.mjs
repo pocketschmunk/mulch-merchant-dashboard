@@ -318,3 +318,28 @@ test('disposable Unix-socket PostgreSQL: journal, concurrency, uncertainty recov
     rmSync(root,{recursive:true,force:true});
   }
 });
+
+test('frozen published discount maps to a real Shopify fixed item discount with exact captured totals',()=>{
+  const f=fixture('exclusive'), pricing={offerId:randomUUID(),offerVersion:1,kind:'subscription-rule',basisPoints:1000,
+    productId:'gid://shopify/Product/1',originalGoodsMinor:'3001',discountMinor:'300',goodsMinor:'2701'};
+  // This discount fixture uses variants from one published product, not a forged cross-product offer.
+  f.snapshot.catalog.variants[1].productId=pricing.productId;
+  f.snapshot.config.offerPricing=pricing;
+  f.snapshot.cart.priceMinor='3200';f.snapshot.cart.grossMinor='3456';f.snapshot.cart.taxMinor='256';
+  Object.assign(f.row,{price_minor:'3200',gross_minor:'3456',tax_minor:'256',
+    cart_hash:snapshotMac(env.PAYLOAD_ENCRYPTION_KEY,'catalog',f.snapshot.catalog),
+    config_hash:snapshotMac(env.PAYLOAD_ENCRYPTION_KEY,'config',f.snapshot.config),
+    snapshot_ciphertext:new Vault(env.PAYLOAD_ENCRYPTION_KEY).seal(f.snapshot,`mulch-shopper-snapshot:${f.row.id}`)});
+  Object.assign(f.attempt,{gross_minor:'3456',tax_minor:'256'});
+  const payload=payloadFor(f);
+  assert.equal(payload.order.discountCode.itemFixedDiscountCode.amountSet.shopMoney.amount,'3.00');
+  assert.equal(payload.order.transactions[0].amountSet.shopMoney.amount,'34.56');
+  assert.equal(payload.order.lineItems[0].priceSet.shopMoney.amount,'10.01');
+  const order=nativeOrder(payload);order.totalDiscountsSet=money('3.00');
+  assert.equal(verifyNativeOrder(order,payload).shopifyOrderId,order.id);
+  order.totalDiscountsSet=money('2.99');assert.throws(()=>verifyNativeOrder(order,payload));
+  f.snapshot.config.offerPricing.discountMinor='301';
+  f.row.config_hash=snapshotMac(env.PAYLOAD_ENCRYPTION_KEY,'config',f.snapshot.config);
+  f.row.snapshot_ciphertext=new Vault(env.PAYLOAD_ENCRYPTION_KEY).seal(f.snapshot,`mulch-shopper-snapshot:${f.row.id}`);
+  assert.throws(()=>openOrderSnapshot(f.row,env.PAYLOAD_ENCRYPTION_KEY));
+});

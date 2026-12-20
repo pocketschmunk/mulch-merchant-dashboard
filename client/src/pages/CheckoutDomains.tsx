@@ -1,7 +1,7 @@
 import * as React from 'react';
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
-import { loadCheckoutDomains, mutateCheckoutDomains, checkoutDomainIsCurrent } from '../lib/checkout-domains';
+import { loadCheckoutDomains, mutateCheckoutDomains, checkoutDomainIsCurrent, checkoutDomainConfigurationActions } from '../lib/checkout-domains';
 import type { CheckoutDomainsStatus } from '../lib/checkout-domains';
 import { Badge, Field, Loading, Notice, Panel } from '../components/UI';
 
@@ -21,14 +21,20 @@ export function CheckoutDomainsPanel({ status, busy = false, error = '', csrfAva
     {error && <Notice error>{error} Any previous verification shown may be stale. No live domain is confirmed by this failed request.</Notice>}
     {!status ? !error && <Loading text="Reading checkout domain status…" /> : <>
       <Notice error={!current}>{current ? 'DNS ownership, exact Render routing and TLS certificate health are currently verified.' : status.message}</Notice>
+      {status.configuration.requirements.length > 0 && <div aria-label="Domain configuration requirements">
+        <h3>Operator configuration required</h3>
+        <ul>{status.configuration.requirements.map(code => <li key={code}>{checkoutDomainConfigurationActions[code]}</li>)}</ul>
+        <p className="fine-print">Configuration alone never verifies a hostname. This page does not install credentials, change DNS or perform provider mutations.</p>
+      </div>}
       {!status.registrationApproved && <p className="fine-print">Automatic Render registration is not approved. A domain already registered on the authorized service can still be checked. No domain purchase, plan upgrade or DNS change is performed here.</p>}
+      {!domain && <p>{status.configuration.hostnameRule} For example, enter <code>checkout.your-store-domain.com</code> only after replacing it with your store’s actual domain. This example is not a verified hostname.</p>}
       {!domain ? <form onSubmit={event => { event.preventDefault(); if (canMutate && confirmed && onClaim) onClaim(hostname.trim().toLowerCase()); }}>
-        <Field label="Dedicated checkout hostname"><input value={hostname} onChange={event => setHostname(event.target.value)} maxLength={253} required autoComplete="off" spellCheck={false} disabled={!canMutate} /></Field>
+        <Field label="Dedicated checkout hostname"><input value={hostname} onChange={event => setHostname(event.target.value)} placeholder="checkout.your-store-domain.com" maxLength={253} required autoComplete="off" spellCheck={false} disabled={!canMutate} /></Field>
         <label className="check"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} disabled={!canMutate} />I control this checkout subdomain and understand it will remain reserved to this store.</label>
         <button className="button" type="submit" disabled={!canMutate || !confirmed || !hostname || !onClaim}>Claim domain</button>
       </form> : <>
         <div className="data-row"><strong>{domain.hostname}</strong><Badge tone={current ? 'good' : 'warn'}>{current ? 'Verified' : domain.state === 'disabled' ? 'Disabled' : 'Not verified'}</Badge></div>
-        {domain.issue && <p className="fine-print">Verification issue: {domain.issue.replaceAll('_', ' ')}.</p>}
+        {domain.issue && <Notice error>{domain.action}</Notice>}
         <h3>DNS instructions</h3><p>{domain.instructions.message}</p>
         <div className="table-wrap"><table><thead><tr><th>Type</th><th>DNS name</th><th>Value</th></tr></thead><tbody>
           <tr><td>TXT ownership</td><td><code>{domain.instructions.ownership.name}</code></td><td><code>{domain.instructions.ownership.value}</code></td></tr>

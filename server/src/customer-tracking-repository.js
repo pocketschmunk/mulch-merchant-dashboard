@@ -76,8 +76,11 @@ export class CustomerTrackingRepository {
     return row ?? null;
   }
   async targets(storeId) {
-    const rows = (await this.db.query(`SELECT config FROM mulch_app_resources WHERE store_id=$1 AND kind='integration'
-      AND config->>'enabled'='true' AND config->>'provider' IN ('meta','google') ORDER BY id LIMIT 20`, [storeId])).rows;
+    const rows = (await this.db.query(`WITH destinations AS (
+      SELECT config,count(*) OVER (PARTITION BY config->>'provider') AS drafts
+      FROM mulch_app_resources WHERE store_id=$1 AND kind='integration'
+      AND config->>'enabled'='true' AND config->>'provider' IN ('meta','google'))
+      SELECT config FROM destinations WHERE drafts=1 ORDER BY config->>'provider'`, [storeId])).rows;
     // Ambiguous duplicate drafts never select an arbitrary credential/destination.
     return ['meta','google'].flatMap(provider => {
       const found = rows.filter(row => row.config?.provider === provider);
@@ -88,15 +91,16 @@ export class CustomerTrackingRepository {
     await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`mulch-tracking-outbox:${event.store_id}`]);
     const count = (await this.db.query("SELECT count(*)::int AS count FROM mulch_tracking_outbox WHERE store_id=$1 AND state IN ('pending','sending')", [event.store_id])).rows[0]?.count;
     if (count >= 10000) return false; // Keep first-party evidence; never create an unbounded provider backlog.
-    await this.db.query(`INSERT INTO mulch_tracking_outbox(id,event_id,store_id,session_id,provider,destination_id)
-      VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(event_id,provider) DO NOTHING`,
+    const inserted = await this.db.query(`INSERT INTO mulch_tracking_outbox(id,event_id,store_id,session_id,provider,destination_id)
+      VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(event_id,provider) DO NOTHING RETURNING id`,
     [randomUUID(), event.id, event.store_id, event.session_id, target.provider, target.destinationId]);
-    return true;
+    return inserted.rows.length === 1;
   }
   async verifiedPayment(checkoutId) {
     // Read only the immutable original Mulch checkout and shared exact-money ledger.
     // Imported Shopify orders cannot enter this source or become a second purchase.
     return (await this.db.query(`SELECT c.id AS checkout_id,c.store_id,c.owner_id,c.account_id,c.summary,
+      c.price_minor::text AS checkout_price_minor,c.tax_mode AS checkout_tax_mode,
       c.gross_minor::text AS checkout_gross_minor,c.tax_minor::text AS checkout_tax_minor,
       a.id AS attempt_id,a.payment_id,a.gross_minor::text,a.tax_minor::text,a.fee_minor::text,
       a.actual_fee_minor::text,a.refunded_minor::text,a.counted_at,a.status
@@ -125,18 +129,30 @@ export class CustomerTrackingRepository {
     return { ...result, series };
   }
   async deliveryStatistics(storeId) {
-    return (await this.db.query(`SELECT provider,state,count(*)::int AS count FROM mulch_tracking_outbox
-      WHERE store_id=$1 AND created_at>=clock_timestamp()-interval '90 days' GROUP BY provider,state ORDER BY provider,state`, [storeId])).rows;
+    return (await this.db.query(`SELECT provider,state,last_issue AS issue,count(*)::int AS count,
+      max(attempts)::int AS maximum_attempts,max(updated_at) AS last_updated_at FROM mulch_tracking_outbox
+      WHERE store_id=$1 AND created_at>=clock_timestamp()-interval '90 days'
+      GROUP BY provider,state,last_issue ORDER BY provider,state,last_issue LIMIT 128`, [storeId])).rows;
   }
   async claim() {
     return this.transaction(async repository => {
-      // After a crash, Google must not be blindly replayed. Meta has stable event_id deduplication.
+      // A crash can lose a successful response. Both providers are terminal unknown, never replayed.
       await repository.db.query(`WITH expired AS (SELECT id FROM mulch_tracking_outbox
         WHERE state='sending' AND started_at<clock_timestamp()-interval '2 minutes'
         ORDER BY started_at LIMIT 10 FOR UPDATE SKIP LOCKED)
-        UPDATE mulch_tracking_outbox o SET state=CASE WHEN provider='meta' AND attempts<5 THEN 'pending' ELSE 'unknown' END,
+        UPDATE mulch_tracking_outbox o SET state='unknown',
         last_issue='provider_unknown',updated_at=clock_timestamp() FROM expired WHERE o.id=expired.id`);
+      // No previously-attempted Google conversion or Meta retry outside its deduplication window.
+      await repository.db.query(`WITH invalid AS (SELECT id FROM mulch_tracking_outbox WHERE state='pending'
+        AND (last_issue='provider_unknown' OR (provider='google' AND attempts>0)
+          OR (provider='meta' AND attempts>0 AND created_at<clock_timestamp()-interval '47 hours'))
+        ORDER BY created_at LIMIT 10 FOR UPDATE SKIP LOCKED)
+        UPDATE mulch_tracking_outbox o SET state='unknown',last_issue='provider_unknown',updated_at=clock_timestamp()
+        FROM invalid WHERE o.id=invalid.id`);
       const job = (await repository.db.query(`SELECT * FROM mulch_tracking_outbox WHERE state='pending' AND attempts<5
+        AND (last_issue IS NULL OR last_issue='provider_retry')
+        AND (provider='meta' OR attempts=0)
+        AND (attempts=0 OR created_at>=clock_timestamp()-interval '47 hours')
         AND next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,created_at LIMIT 1 FOR UPDATE SKIP LOCKED`)).rows[0];
       if (!job) return null;
       return (await repository.db.query(`UPDATE mulch_tracking_outbox SET state='sending',attempts=attempts+1,
@@ -146,7 +162,13 @@ export class CustomerTrackingRepository {
   async job(id) { return (await this.db.query('SELECT * FROM mulch_tracking_outbox WHERE id=$1 FOR UPDATE', [id])).rows[0] ?? null; }
   async event(id) { return (await this.db.query('SELECT * FROM mulch_tracking_events WHERE id=$1', [id])).rows[0] ?? null; }
   async finishJob(id, state, issue = null, delaySeconds = 0) {
-    await this.db.query(`UPDATE mulch_tracking_outbox SET state=$2,last_issue=$3,
-      next_attempt_at=clock_timestamp()+($4::int*interval '1 second'),updated_at=clock_timestamp() WHERE id=$1`, [id, state, issue, delaySeconds]);
+    const states = ['pending','received','rejected','unknown','cancelled','exhausted'];
+    const issues = ['consent_revoked','publication_unavailable','destination_unavailable','expired','provider_rejected','provider_unknown','provider_retry','retry_exhausted'];
+    if (!states.includes(state) || (issue !== null && !issues.includes(issue)) || !Number.isInteger(delaySeconds)
+      || delaySeconds < 0 || delaySeconds > 3600 || (state === 'pending' && issue !== 'provider_retry')) throw new TypeError('Invalid tracking receipt');
+    const result = await this.db.query(`UPDATE mulch_tracking_outbox SET state=$2,last_issue=$3,
+      next_attempt_at=clock_timestamp()+($4::int*interval '1 second'),updated_at=clock_timestamp()
+      WHERE id=$1 AND state='sending' AND ($2<>'pending' OR (provider='meta' AND attempts<5)) RETURNING id`, [id, state, issue, delaySeconds]);
+    return result.rows.length === 1;
   }
 }

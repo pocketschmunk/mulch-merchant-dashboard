@@ -49,3 +49,38 @@ test('failed network calls are not retried and do not expose provider errors', a
   const api = createCustomerOffersApi((async () => { calls++; return new Response('secret provider error', { status: 503 }); }) as typeof fetch, origin);
   await assert.rejects(api.accept(value, 'ctok_FreshCard'), /Do not submit another payment/); assert.equal(calls, 1);
 });
+
+function savedPrepared() {
+  const value: Record<string, unknown> = prepared(); delete value.billing;
+  return { ...value, paymentMode: 'saved_card', trueOneClick: true, savedMethodAuthorizationVerified: true,
+    requiresGenuineBuyerSignIn: true, requiresBuyerConfirmationToken: false };
+}
+test('saved-card is accepted only with distinct verified authorization and genuine identity flags, never with billing or ctok claims', () => {
+  const raw = savedPrepared(), value = validateCustomerAcceptance(raw, origin);
+  assert.equal(value.trueOneClick, true); assert.equal(value.paymentMode, 'saved_card'); assert.equal(value.billing, undefined);
+  assert.equal(customerAcceptanceCanSubmit(value), true);
+  for (const mutate of [(v: Record<string, unknown>) => { v.savedMethodAuthorizationVerified = false; },
+    (v: Record<string, unknown>) => { v.requiresGenuineBuyerSignIn = false; }, (v: Record<string, unknown>) => { v.requiresBuyerConfirmationToken = true; },
+    (v: Record<string, unknown>) => { v.billing = prepared().billing; }, (v: Record<string, unknown>) => { v.paymentMode = 'confirmation_token'; }]) {
+    const bad = structuredClone(raw); mutate(bad); assert.throws(() => validateCustomerAcceptance(bad, origin));
+  }
+});
+test('saved-card accept fetches genuine customer CSRF and submits no card token or method identifiers', async () => {
+  const raw = savedPrepared(), value = validateCustomerAcceptance(raw, origin), csrf = 'S'.repeat(43); const calls: string[] = [];
+  const api = createCustomerOffersApi((async (path, init) => {
+    calls.push(String(path)); assert.equal(init?.credentials, 'same-origin');
+    if (String(path).endsWith('/customer-session')) {
+      assert.equal(init?.method, 'GET'); return new Response(JSON.stringify({ authenticated: true, csrfToken: csrf, expiresAt: new Date(Date.now()+600000).toISOString() }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    assert.equal((init?.headers as Record<string, string>)['X-Mulch-Customer-CSRF'], csrf);
+    assert.deepEqual(JSON.parse(String(init?.body)), { accepted: true, consentVersion: CUSTOMER_UPSELLS_CONSENT_VERSION, expectedGrossMinor: '650' });
+    return new Response(JSON.stringify(raw), { headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch, origin);
+  assert.equal((await api.accept(value)).paymentMode, 'saved_card'); assert.equal(calls.length, 2);
+  assert.match(calls[0], /\/customer-session$/); assert.match(calls[1], /\/accept$/);
+});
+test('failed genuine saved-card session never sends acceptance or falls back to card entry', async () => {
+  const value = validateCustomerAcceptance(savedPrepared(), origin); let calls = 0;
+  const api = createCustomerOffersApi((async () => { calls++; return new Response('synthetic denied', { status: 403 }); }) as typeof fetch, origin);
+  await assert.rejects(api.accept(value)); assert.equal(calls, 1);
+});

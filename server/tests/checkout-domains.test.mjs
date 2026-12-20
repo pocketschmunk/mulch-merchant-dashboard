@@ -246,7 +246,8 @@ test('in-flight disable and paid expiry cannot be overwritten by late successful
   assert.equal(disabled.state.saved.state, 'disabled'); assert.equal(disabled.state.saved.verified_until, null);
   const expired = fixture(); await expired.claim();
   expired.state.certificateHook = async () => { expired.state.row.paid_until = new Date(0); return { ...TLS }; };
-  const result = await expired.verify(); assert.equal(result.available, false); assert.notEqual(expired.state.saved.state, 'verified');
+  await assert.rejects(expired.verify(), { code: 'subscription_required' });
+  assert.notEqual(expired.state.saved.state, 'verified'); assert.equal(expired.state.saved.verified_until, null);
 });
 test('a valid capability obtained outside this domain does not grant domain checkout consent', async () => {
   const f = fixture(); await f.liveFixture();
@@ -301,7 +302,7 @@ test('DNS probe rejects missing challenge, wrong CNAME, AAAA, private-target DNS
   const state = { txt: [['split-', 'challenge']], cname: [TARGET], v6: [], ips: ['216.24.57.1'] };
   const calls = [];
   const resolver = { async resolveTxt(host) { calls.push(host); return state.txt; }, async resolve6() { return state.v6; },
-    async resolveCname() { return state.cname; }, async resolve4() { return state.ips; } };
+    async resolveCname() { return state.cname; }, async resolve4() { return state.ips; }, async resolveCaa() { return []; } };
   const probe = createCheckoutDomainProbe({ resolver, connect() { throw new Error('No TLS expected'); } });
   const check = () => probe.dns({ hostname: HOST, challenge: 'split-challenge', target: TARGET });
   assert.equal((await check()).target, true); assert.equal(calls[0], `_mulch-checkout.${HOST}`);
@@ -322,25 +323,26 @@ test('TLS probe pins canonical public IP and exact SNI, never fetches supplied h
   assert.equal(captured.host, '216.24.57.1'); assert.equal(captured.servername, HOST); assert.equal(captured.port, 443); assert.equal(captured.rejectUnauthorized, true);
   await assert.rejects(probe.certificate({ hostname: HOST, addresses: ['127.0.0.1'] }), { code: 'checkout_domain_provider_unavailable' });
 });
-test('Render adapter uses official array creation shape and fixed service/owner, no mutation without approval and no redirect following', async () => {
+test('default Render adapter uses official read shapes and fixed service/owner, no mutation even with approval and no redirect following', async () => {
   const requests = [];
   const domain = { id: 'cdm_mock', name: HOST, domainType: 'subdomain', redirectForName: '', verificationStatus: 'verified', server: { id: SERVICE } };
   const fetchImpl = async (url, options) => {
     requests.push({ url, options });
     assert.equal(options.redirect, 'error');
+    assert.equal(options.method, 'GET');
     if (url.endsWith(`/services/${SERVICE}`)) return Response.json({ id: SERVICE, ownerId: OWNER, type: 'web_service', suspended: 'not_suspended', serviceDetails: { url: `https://${TARGET}` } });
-    if (url.endsWith('/verify')) return new Response(null, { status: 202 });
-    if (options.method === 'POST') return Response.json([domain], { status: 201 });
     return Response.json(domain);
   };
-  const env = { ...ENV, MULCH_CHECKOUT_DOMAINS_RENDER_API_KEY: 'isolated-no-real-key' };
+  const env = { ...ENV, MULCH_CHECKOUT_DOMAINS_RENDER_API_KEY: 'isolated-no-real-key',
+    MULCH_CHECKOUT_DOMAINS_RENDER_KEY_SERVICE_ID: SERVICE, MULCH_CHECKOUT_DOMAINS_RENDER_READ_ONLY_CONFIRMED: 'yes' };
   const readOnly = createCheckoutDomainRenderProvider({ env, fetchImpl }); await readOnly.domain(HOST);
-  await assert.rejects(readOnly.register(HOST), { code: 'checkout_domain_provider_unavailable' });
+  assert.equal(readOnly.register, undefined); assert.equal(readOnly.verify, undefined); assert.equal(readOnly.mutationsApproved, false);
   assert.ok(requests.every(({ options }) => options.method === 'GET'));
   const approved = createCheckoutDomainRenderProvider({ env: { ...env, MULCH_CHECKOUT_DOMAINS_PROVIDER_MUTATIONS_APPROVED: 'yes', MULCH_CHECKOUT_DOMAINS_COST_APPROVED: 'yes' }, fetchImpl });
-  assert.equal((await approved.register(HOST)).id, domain.id); await approved.verify(HOST);
+  assert.equal((await approved.domain(HOST)).id, domain.id); assert.equal(approved.mutationsApproved, false);
+  assert.equal(approved.register, undefined); assert.equal(approved.verify, undefined);
   assert.ok(requests.every(({ url }) => url.startsWith(`https://api.render.com/v1/services/${SERVICE}`)));
-  const add = requests.find(({ options }) => options.method === 'POST' && options.body); assert.deepEqual(JSON.parse(add.options.body), { name: HOST });
+  assert.ok(requests.every(({ options }) => options.body === undefined));
 });
 test('migration is additive/idempotent, reserves immutable store/domain/owner/service and does not grant privileges or migrate at startup', async () => {
   const sql = await readFile(new URL('../migrations/015_checkout_domains.sql', import.meta.url), 'utf8');
@@ -349,4 +351,80 @@ test('migration is additive/idempotent, reserves immutable store/domain/owner/se
   assert.match(sql, /TG_OP='DELETE'/); assert.match(sql, /Original checkout domain and exact-store bindings are immutable/);
   assert.match(sql, /ON CONFLICT\(version\) DO NOTHING/); assert.match(sql, /IF NOT EXISTS \(SELECT 1 FROM pg_trigger/);
   assert.equal(/\bGRANT\b|\bDROP\s+(?:TABLE|TRIGGER)|\bDELETE\s+FROM/i.test(sql), false);
+});
+
+test('domain readiness rechecks DNS after TLS and blocks ownership/address rebinding without reconnecting', async () => {
+  for (const changedDns of [
+    { ownership: false, target: true, addresses: ['216.24.57.1'] },
+    { ownership: true, target: false, addresses: ['216.24.57.1'] },
+    { ownership: true, target: true, addresses: ['216.24.57.2'] },
+    { ownership: true, target: true, addresses: ['127.0.0.1'] },
+    { ownership: true, target: true, addresses: [] }
+  ]) {
+    const f = fixture(); await f.claim();
+    f.state.certificateHook = async () => { f.state.dns = changedDns; return { ...TLS }; };
+    const result = await f.verify();
+    assert.equal(result.available, false); assert.equal(result.nativeVerified, false);
+    assert.equal(result.domain.issue, changedDns.ownership ? 'dns_target_mismatch' : 'ownership_required');
+    assert.equal(f.calls.certificate, 1); assert.equal(f.calls.register, 0); assert.equal(f.calls.verify, 0);
+    assert.equal(f.state.saved.verified_until, null); assert.equal(f.state.saved.ssl_fingerprint, null);
+    await assert.rejects(f.domains.resolveHost(HOST), { code: 'not_found' });
+  }
+});
+test('domain readiness rechecks provider identity/status after TLS and never accepts a replaced domain', async () => {
+  for (const mutate of [
+    f => { f.state.renderDomain.id = 'cdm_replaced'; },
+    f => { f.state.renderDomain.verificationStatus = 'unverified'; },
+    f => { f.state.renderDomain.server.id = 'srv_unrelated'; },
+    f => { f.state.renderService.ownerId = 'tea_unrelated'; }
+  ]) {
+    const f = fixture(); await f.claim();
+    f.state.certificateHook = async () => { mutate(f); return { ...TLS }; };
+    const result = await f.verify();
+    assert.equal(result.available, false); assert.equal(result.nativeVerified, false);
+    assert.equal(f.state.saved.verified_until, null); assert.equal(f.calls.register, 0);
+  }
+});
+test('TLS transport failures produce actionable sanitized blocked status without a routing lease', async () => {
+  const f = fixture(); await f.claim();
+  f.state.certificateHook = async () => { throw new Error('PRIVATE_CERTIFICATE_PROVIDER_OBJECT'); };
+  const result = await f.verify();
+  assert.equal(result.domain.issue, 'tls_unhealthy'); assert.match(result.domain.action, /certificate/);
+  assert.equal(result.nativeVerified, false); assert.equal(result.available, false);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CERTIFICATE/);
+});
+test('routing target does not become an alternate merchant/customer host; only its exact health check is allowed', async () => {
+  const f = fixture(); await f.liveFixture();
+  for (const pathname of ['/api/session', '/api/auth/login', '/api/customer-portal/session', `/api/stores/${f.row.id}/checkout-domain`, '/checkout', '/healthz?storeId=foreign']) {
+    await assert.rejects(f.domains.guardHost({ method: 'GET', headers: { host: TARGET } }, new URL(pathname, `https://${TARGET}`)), { code: 'not_found' });
+  }
+  assert.deepEqual(await f.domains.guardHost({ method: 'GET', headers: { host: TARGET } }, new URL(`https://${TARGET}/healthz`)), { custom: false });
+  await assert.rejects(f.domains.guardHost({ method: 'POST', headers: { host: TARGET } }, new URL(`https://${TARGET}/healthz`)), { code: 'not_found' });
+  await loopback(f, async request => {
+    const response = await request(`/api/stores/${f.row.id}/checkout-domain`, { host: TARGET, headers: { 'X-Test-Merchant': 'yes' } });
+    assert.equal(response.status, 404);
+  });
+});
+test('status configuration is actionable and filters untrusted provider diagnostics; no constructor I/O or native verification', async () => {
+  const f = fixture(); f.provider.requirements = ['PRIVATE_PROVIDER_KEY', 'separate_render_read_key_required']; f.provider.configured = false;
+  // Constructor captures provider readiness; use a new runtime with the disabled adapter.
+  const runtime = createCheckoutDomains({ env: { ...ENV, MULCH_CHECKOUT_DOMAINS_ENABLED: 'no' }, pool: f.pool, models: f.models, provider: f.provider, probe: f.probe });
+  const result = await runtime.status(f.session, f.row);
+  assert.equal(result.configured, false); assert.equal(result.nativeVerified, false); assert.equal(result.domain, null);
+  assert.equal(result.configuration.readOnly, true); assert.equal(result.configuration.hostnameRequired, true);
+  assert.ok(result.configuration.requirements.includes('runtime_disabled'));
+  assert.ok(result.configuration.requirements.includes('separate_render_read_key_required'));
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROVIDER_KEY/);
+  assert.match(result.configuration.hostnameRule, /customer account hostname/);
+  assert.equal(f.calls.native.length, 0); assert.equal(f.calls.service, 0);
+});
+
+test('foreign merchant sessions and paid-expired status cannot read or mutate domain readiness', async () => {
+  const f = fixture(), foreign = { user: { id: randomUUID(), email: 'foreign@domains-fixture.com' } };
+  await assert.rejects(f.domains.status(foreign, f.row), { code: 'unauthenticated' });
+  await assert.rejects(f.domains.claim(foreign, f.row, { hostname: HOST, confirmed: true }), { code: 'unauthenticated' });
+  assert.equal(f.state.saved, null); assert.equal(f.calls.service, 0); assert.equal(f.calls.native.length, 0);
+  f.state.row.verification_expires_at = new Date(0);
+  await assert.rejects(f.domains.status(f.session, f.row), { code: 'subscription_required' });
+  assert.equal(f.calls.service, 0); assert.equal(f.calls.native.length, 0);
 });

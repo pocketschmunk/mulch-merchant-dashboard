@@ -50,12 +50,12 @@ test('USD price text parses exact canonical cents and rejects floats, notation a
 
 test('preview matches server half-up charge rounding and keeps first charge equal to renewal for fixed-day periods', async () => {
   const { subscriberPreview } = await import('../../server/src/subscriber-setup.js');
-  for (const [priceMinor, discountPercent] of [['199', 50], ['201', 50], ['100', 0.5], ['203', 0.25], ['100000000', 33.33]] as const) {
+  for (const [priceMinor, discountPercent] of [['200', 50], ['201', 50], ['200', 0.5], ['203', 0.25], ['100000000', 33.33]] as const) {
     const candidate = { ...config, priceMinor, discountPercent };
     assert.deepEqual(previewSubscription(candidate), subscriberPreview(candidate));
   }
   const halfway = previewSubscription({ ...config, priceMinor: '201', discountPercent: 50 });
-  assert.equal(halfway.renewalPriceMinor, '101'); // 100.5 cents charge rounds up to 101 cents.
+  assert.equal(halfway.renewalPriceMinor, '100'); // 100.5-cent discount rounds up to 101; the charged remainder is 100.
   assert.equal(halfway.firstChargeMinor, halfway.renewalPriceMinor);
   const precise = previewSubscription({ ...config, priceMinor: '100000000', discountPercent: 33.33 });
   assert.equal(precise.renewalPriceMinor, '66670000');
@@ -86,7 +86,7 @@ test('validation requires an imported ACTIVE product and strict supported config
   assert.match(validateSubscriptionDraft({ ...draft, title: '<invalid>' }, products).error!, /plain-text/);
   const legacy = draftFromSubscriptionOffer({ item: { ...item, config: { ...config, trialDays: 14 } }, preview: null, issues: ['Legacy trial is unsupported.'] });
   assert.equal(legacy.trialDays, 14);
-  assert.match(validateSubscriptionDraft(legacy, products).error!, /Explicitly remove/);
+  assert.equal(validateSubscriptionDraft(legacy, products).error, null);
   const edited = validateSubscriptionDraft({ ...legacy, trialDays: 0 }, products);
   assert.equal(edited.error, null);
   assert.equal(edited.config!.trialDays, 0);
@@ -116,10 +116,10 @@ test('SSR exposes legacy issues, explicit trial removal, unavailable products an
   const html = render({ setup: { ...setup, offers: [legacyOffer], shopify: { ...setup.shopify, truncated: true } }, draft: draftFromSubscriptionOffer(legacyOffer), selected: { id: item.id, version: item.version } });
   assert.match(html, /Unsupported 14-day trial/);
   assert.match(html, /Legacy price needs review/);
-  assert.match(html, /has not been silently removed/);
-  assert.match(html, /Explicitly remove the legacy trial and use 0 trial days/);
-  assert.match(html, /type="checkbox"/);
-  assert.match(html, /disabled=""[^>]*>Save offer/);
+  assert.match(html, /Free trial days/);
+  assert.match(html, /Whole days from 0 to 90/);
+  assert.match(html, /inputMode="numeric"/);
+  assert.match(html, /Save offer/);
   assert.match(html, /product list is incomplete/);
   const conflicted = render({ conflict: true });
   assert.match(conflicted, /Reload saved setup/);

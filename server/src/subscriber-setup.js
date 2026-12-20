@@ -6,21 +6,20 @@ const PERIODS = Object.freeze({ weekly: 7, monthly: 30, quarterly: 90 });
 const PRODUCT_GID = /^gid:\/\/shopify\/Product\/[1-9][0-9]{0,19}$/;
 const SHOP_GID = /^gid:\/\/shopify\/Shop\/[1-9][0-9]{0,19}$/;
 const WHOP_STATES = new Set(['unconfigured', 'unconnected', 'provisioning', 'verification_pending', 'verified', 'stale', 'blocked']);
-const MESSAGE = 'Subscriber setup saves draft offers only. Live enrollment, Whop provisioning, renewal fee verification, customer payments and order sync remain disabled.';
+const MESSAGE = 'Subscriber setup saves drafts only; it does not enroll or charge customers. Publish an exact version through Customer operations. The controlled saved-card runtime supports no-charge trials and reviewed offer pricing; live financial gates remain independently disabled until approved. No automatic Whop membership is created.';
 const PRICE_FIELDS = ['priceMinor', 'currency', 'taxMode'];
 
-/** Pure USD preview. Legacy unpriced/trial drafts remain readable, not enrollable. */
+/** Pure USD preview, not a tax quote, publication or live collection approval. */
 export function subscriberPreview(config) {
   const normalized = validateConfig('subscription-rule', config, 'premium');
   if (!PRICE_FIELDS.every(key => Object.hasOwn(normalized, key))) fail('invalid_input', 'Add an explicit USD price and tax mode before previewing this legacy offer.');
-  if (normalized.trialDays !== 0) fail('invalid_input', 'Subscriber setup does not support trials; trialDays must be zero.');
   const [whole, fraction = ''] = String(normalized.discountPercent).split('.');
   const basisPoints = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
-  const renewalMinor = ((BigInt(normalized.priceMinor) * (10000n - basisPoints) + 5000n) / 10000n).toString();
+  const renewalMinor = (BigInt(normalized.priceMinor) - (BigInt(normalized.priceMinor) * basisPoints + 5000n) / 10000n).toString();
   return {
     currency: 'usd', basePriceMinor: normalized.priceMinor, renewalPriceMinor: renewalMinor,
     firstChargeMinor: renewalMinor, billingPeriodDays: PERIODS[normalized.cadence], taxMode: normalized.taxMode,
-    additionalInitialChargeMinor: '0', trialDays: 0, cancelAtPeriodEnd: true,
+    additionalInitialChargeMinor: '0', trialDays: normalized.trialDays, cancelAtPeriodEnd: true,
     selfServiceRefunds: false, whopPlanId: null, canEnroll: false
   };
 }
@@ -41,7 +40,6 @@ function productChoices(snapshot) {
 function offerStatus(item, products) {
   const issues = [];
   if (!PRICE_FIELDS.every(key => Object.hasOwn(item.config || {}, key))) issues.push('Add an explicit USD price and tax mode to this legacy offer.');
-  if (item.config?.trialDays !== 0) issues.push('Trials are unsupported in subscriber setup; set trialDays to zero.');
   if (!products.some(product => product.id === item.config?.productId)) issues.push('Select an ACTIVE product from this store’s current Shopify read-only snapshot.');
   let preview = null;
   try {
@@ -116,7 +114,7 @@ export function createSubscriberSetup({ models, shopify, merchantOnboarding } = 
     const title = text(input.title, 'Title', 100);
     if (resourceId) { uuid(resourceId); integer(input.version, 'Version', 1, 2147483646); }
     const config = validateConfig('subscription-rule', input.config, current.plan);
-    subscriberPreview(config); // New setup saves require a complete price group and no trial.
+    subscriberPreview(config); // Complete price group; trials defer the first real charge.
     const saved = await snapshot(row);
     if (!saved.shopify.connected || !saved.products.some(product => product.id === config.productId)) {
       fail('subscriber_product_unavailable', 'Select an ACTIVE product from this store’s current Shopify read-only snapshot.', 409);
@@ -160,6 +158,7 @@ export function compileSubscriberVariant({ resource, store, binding } = {}) {
     fail('subscriber_binding_invalid', 'An internally verified exact store, owner, Shopify shop and child-account product binding is required.', 409);
   }
   const preview = subscriberPreview(resource.config);
+  if (preview.trialDays > 0) fail('subscriber_native_trial_unsupported', 'Trials use the controlled per-cycle runtime, not this inert static native variant recipe.', 409);
   // The native API accepts major-unit numbers. The bounded integer-cent price
   // is converted only at this inert serialization boundary, never for rounding.
   const body = { account_id: binding.accountId, product_id: binding.productId, billing_type: 'renewal',

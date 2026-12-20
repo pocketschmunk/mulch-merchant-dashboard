@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { describeError, request } from '../lib/api';
 import type { Requester } from '../lib/api';
-import { customerTrackingStatus, customerTrackingStatistics } from '../lib/customer-tracking';
+import { customerTrackingStatus, customerTrackingStatistics, customerTrackingDeliveryLabel, customerTrackingIssueLabel } from '../lib/customer-tracking';
 import type { CustomerTrackingStatus, CustomerTrackingStatistics } from '../lib/customer-tracking';
 
 const exactUsd = (minor: string) => {
@@ -9,6 +9,20 @@ const exactUsd = (minor: string) => {
   const cents = BigInt(minor);
   return `$${(cents / 100n).toLocaleString('en-US')}.${(cents % 100n).toString().padStart(2, '0')}`;
 };
+export function CustomerTrackingDelivery({ status }: { status: CustomerTrackingStatus }) {
+  const name = (provider: 'meta' | 'google') => provider === 'meta' ? 'Meta Conversions API' : 'Google Analytics 4';
+  return <><p>{status.retention}</p><p>Provider delivery has not been externally verified. {status.receiptMeaning}.</p>
+    <h2>Server destinations</h2>{status.destinations.length === 0 ? <p>No unique enabled exact-store destination has been configured.</p> :
+      <ul>{status.destinations.map(target => <li key={target.provider}>{name(target.provider)}: {target.configured
+        ? 'Approved server credentials configured; reporting unverified' : `Blocked: ${customerTrackingIssueLabel(target.issue) || 'approved exact-store credentials unavailable'}`}</li>)}</ul>}
+    <p>Google delivery uses GA4 Measurement Protocol, not a Google Ads conversion action. GA4 revenue excludes tax and shipping; tax-inclusive or order-level discounted purchases without verified net item prices are count-only.</p>
+    <p>Unknown outcomes are never replayed. Google requests have one attempt. Only explicit retryable Meta responses permit up to five attempts with the original event ID.</p>
+    <table><caption>Durable delivery outcomes (last 90 days)</caption><thead><tr><th>Provider</th><th>Acceptance</th><th>Diagnostic</th><th>Events</th><th>Maximum attempts</th></tr></thead>
+      <tbody>{status.delivery.length === 0 ? <tr><td colSpan={5}>No external delivery receipts recorded. This is not proof of a native connection.</td></tr> :
+        status.delivery.map((item, index) => <tr key={`${item.provider}:${item.state}:${item.issue ?? ''}:${index}`}><td>{name(item.provider)}</td>
+          <td>{customerTrackingDeliveryLabel(item)}</td><td>{customerTrackingIssueLabel(item.issue) || '—'}</td><td>{item.count}</td><td>{item.maximum_attempts ?? '—'}</td></tr>)}</tbody></table>
+  </>;
+}
 export function CustomerTracking({ storeId, requester = request }: { storeId: string; requester?: Requester }) {
   const [status, setStatus] = useState<CustomerTrackingStatus | null>(null);
   const [statistics, setStatistics] = useState<CustomerTrackingStatistics | null>(null);
@@ -39,11 +53,7 @@ export function CustomerTracking({ storeId, requester = request }: { storeId: st
     {loading && <p role="status">Loading current tracking data…</p>}
     {error && <p role="alert">{error}</p>}
     {status && !status.firstParty.available && <p role="status">{status.firstParty.reason ?? 'Tracking is unavailable.'}</p>}
-    {status && <><p>{status.retention}</p><p>Provider delivery has not been externally verified. {status.receiptMeaning}.</p>
-      <h2>Server destinations</h2>{status.destinations.length === 0 ? <p>No enabled exact-store destination has been configured.</p> :
-        <ul>{status.destinations.map(target => <li key={target.provider}>{target.provider}: {target.configured ? 'Approved server credentials configured; reporting unverified' : 'Blocked: approved exact-store credentials unavailable'}</li>)}</ul>}
-      {status.delivery.length > 0 && <table><caption>Durable delivery outcomes</caption><thead><tr><th>Provider</th><th>State</th><th>Events</th></tr></thead>
-        <tbody>{status.delivery.map(item => <tr key={`${item.provider}:${item.state}`}><td>{item.provider}</td><td>{item.state}</td><td>{item.count}</td></tr>)}</tbody></table>}</>}
+    {status && <CustomerTrackingDelivery status={status} />}
     {statistics && <><h2>Consented activity</h2><dl>
       <dt>Sessions</dt><dd>{statistics.analytics.sessions}</dd><dt>Carts</dt><dd>{statistics.analytics.carts}</dd>
       <dt>Checkouts</dt><dd>{statistics.analytics.checkouts}</dd><dt>Payment attempts</dt><dd>{statistics.analytics.payment_attempts}</dd>

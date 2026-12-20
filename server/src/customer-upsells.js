@@ -5,6 +5,7 @@ import { object, uuid, integer, text, fail, readBody, send, AppError } from './s
 import { createShopperAuthority } from './shopper-authority.js';
 import { verifyCapturedCheckout, openOrderSnapshot } from './shopper-order-contract.js';
 import { shopperSummary, shopperResult } from './shopper-routes.js';
+import { createCustomerUpsellsProvider, customerOfferDiscount } from './customer-upsells-provider.js';
 
 // Contract sources (read-only research):
 // https://docs.whop.com/api-reference/payments/create-payment
@@ -12,7 +13,7 @@ import { shopperSummary, shopperResult } from './shopper-routes.js';
 // https://shopify.dev/docs/api/admin-graphql/latest/objects/ProductVariant
 // A confirmation token is single-use; an original payment is NOT permission to reuse a card.
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
-const PUBLIC = new RegExp(`^/api/customer-upsells/(?:checkouts/${UUID}/offers(?:/${UUID}/prepare)?|cancellation-intents/${UUID}/offers(?:/${UUID}/prepare)?|acceptances/${UUID}(?:/accept)?)$`, 'i');
+const PUBLIC = new RegExp(`^/api/customer-upsells/(?:checkouts/${UUID}/(?:customer-session|offers(?:/${UUID}/prepare)?)|subscriptions/${UUID}/cancellation-intents|cancellation-intents/${UUID}/(?:customer-session|offers(?:/${UUID}/prepare)?)|acceptances/${UUID}(?:/(?:accept|customer-session))?)$`, 'i');
 const PRIVATE = new RegExp(`^/api/stores/(${UUID})/customer-upsells(?:/offers/(${UUID})/(publish|unpublish))?$`, 'i');
 export const isCustomerUpsellsPublicPath = pathname => typeof pathname === 'string' && PUBLIC.test(pathname);
 export const CUSTOMER_UPSELLS_CONSENT_VERSION = 'mulch-extra-purchase-v1';
@@ -62,6 +63,9 @@ export function createCustomerUpsellsRepository(pool) {
         return !!row?.publications && !!row?.acceptances && !!row?.limits && !!row?.migrations
           && !!await first('SELECT version FROM mulch_schema_migrations WHERE version=11');
       } catch { return false; }
+    },
+    async extensionsReady() {
+      try { return !!await first('SELECT version FROM mulch_schema_migrations WHERE version=22'); } catch { return false; }
     },
     async rateLimit(bucket, limit, seconds) {
       const window = Math.floor(Date.now() / (seconds * 1000));
@@ -143,8 +147,8 @@ export function createCustomerUpsellsRepository(pool) {
  * subscription cancellation intent; merchant sessions cannot substitute for it.
  */
 export function createCustomerUpsells({ pool, env = {}, models, shopify, merchantOnboarding, entitlements,
-  shopperCheckout, shopperOrders, shopperAuthority, retentionProvider, upsellsRepository, provider } = {}) {
-  void provider; // Original card/provider credentials are deliberately NOT reused.
+  shopperCheckout, shopperOrders, shopperAuthority, retentionProvider: suppliedRetention, upsellsRepository, provider,
+  customers, subscriptionProvider, upsellsProvider } = {}) {
   const settings = Object.freeze({ ...env });
   const repo = upsellsRepository ?? createCustomerUpsellsRepository(pool);
   const authority = shopperAuthority ?? (pool?.query && models?.storeRow && entitlements?.access
@@ -152,6 +156,11 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
   const key = settings.PAYLOAD_ENCRYPTION_KEY;
   const configured = settings.MULCH_CUSTOMER_UPSELLS_ENABLED === 'yes' && /^[a-fA-F0-9]{64}$/.test(key || '')
     && !/^0{64}$/.test(key) && !!authority?.withStore && !!models?.storeRow;
+  const extensions = upsellsProvider ?? createCustomerUpsellsProvider({ pool, env: settings, models, customers, shopperCheckout, provider, subscriptionProvider });
+  const retentionProvider = suppliedRetention ?? extensions.retentionProvider;
+  const savedConfigured = () => configured && extensions?.savedMethodConfigured === true
+    && ['authorizeSavedMethod', 'paySavedMethod'].every(name => typeof extensions[name] === 'function');
+  const discountConfigured = () => checkoutConfigured() && typeof shopperCheckout.createWithOffer === 'function';
   const checkoutConfigured = () => configured && shopperCheckout?.configured === true
     && ['create', 'authorize', 'pay', 'get', 'rateLimit', 'schemaReady'].every(name => typeof shopperCheckout[name] === 'function');
   const retentionConfigured = () => configured && retentionProvider?.configured === true
@@ -176,8 +185,13 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     const checkoutReady = schemaReady && checkoutConfigured() && await shopperCheckout.schemaReady();
     await models?.storeRow?.(row.owner_id, row.id);
     return { implemented: true, schemaReady: !!schemaReady, externallyVerified: false,
-      postPurchase: { available: false, configured: !!checkoutReady, requiresBuyerConfirmationToken: true, trueOneClick: false },
-      retention: { available: false, configured: !!(schemaReady && row.plan === 'premium' && retentionConfigured()), requiresCancellationIntent: true },
+      postPurchase: { available: false, configured: !!checkoutReady, requiresBuyerConfirmationToken: true, trueOneClick: false,
+        savedCardConfigured: !!(checkoutReady && savedConfigured() && await repo.extensionsReady?.()),
+        discountsConfigured: !!(checkoutReady && discountConfigured() && await repo.extensionsReady?.()),
+        savedCardRequiresPreviouslyGrantedAuthorization: true, savedCardRequiresGenuineBuyerSignInAndCsrf: true },
+      retention: { available: false, configured: !!(schemaReady && row.plan === 'premium' && retentionConfigured()), requiresCancellationIntent: true,
+        localControlled: retentionProvider?.localControlled === true, nativeMembershipsSupported: false,
+        discountsConfigured: typeof shopperCheckout?.quoteControlledRetention === 'function' },
       message: 'Each offer requires current exact-store catalog, payment/customer capability and explicit acceptance. Configuration is not native verification.' };
   }
   async function resource(row, offerId, expectedVersion, client) {
@@ -185,7 +199,9 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     if (!item || item.store_id !== row.id || !Number.isSafeInteger(item.version)
       || (expectedVersion !== undefined && item.version !== expectedVersion)) hidden();
     if (item.kind === 'offer' && item.config?.type === 'upsell') {
-      if (item.config.discountPercent !== 0) fail('customer_offer_discount_unsupported', 'The reviewed shared shopper checkout does not support discounted upsell pricing. Publish a zero-discount offer; no advertised discount will be silently ignored.', 409);
+      integer(item.config.discountPercent, 'Discount', 0, 90);
+      if (item.config.discountPercent !== 0 && (!discountConfigured() || !(await repo.extensionsReady?.())))
+        fail('customer_offer_discount_unsupported', 'Discounted offers require the installed extension and shared exact discount/payment/tax/Shopify order contract. Zero-discount additional purchases remain separate; no discount will be silently ignored.', 409);
       if (!/^gid:\/\/shopify\/Product\/[1-9][0-9]{0,19}$/.test(item.config.productId || '')) changed();
       return { item, kind: 'post_purchase' };
     }
@@ -231,7 +247,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
       const current = await resource(context.row, offerId, input.version, client);
       const terms = current.kind === 'post_purchase' ? await catalog(context, {
         productId: current.item.config.productId, variantId: input.variantId, quantity: input.quantity,
-        discountPercent: 0, title: text(current.item.title, 'Title', 100), description: text(current.item.config.description, 'Description', 2000, true)
+        discountPercent: current.item.config.discountPercent, title: text(current.item.title, 'Title', 100), description: text(current.item.config.description, 'Description', 2000, true)
       }) : { title: text(current.item.title, 'Title', 100), discountPercent: current.item.config.retentionDiscountPercent };
       await models.storeRow(session.user.id, row.id);
       const record = { id: randomUUID(), ...binding(context), kind: current.kind, offer_id: offerId, offer_version: input.version,
@@ -265,11 +281,11 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     if (Date.now() - time(attempt.counted_at) > 24 * 60 * 60000) hidden();
     return { row, proof, snapshot, deadline: Math.min(time(row.capability_expires_at), time(attempt.counted_at) + 24 * 60 * 60000) };
   }
-  async function intent(id, bearer) {
+  async function intent(id, bearer, req) {
     await ready('retention');
     if (typeof bearer !== 'string' || !/^[A-Za-z0-9_-]{32,512}$/.test(bearer)) hidden();
     let proof;
-    try { proof = await retentionProvider.authorizeIntent(id, bearer); } catch { hidden(); }
+    try { proof = await retentionProvider.authorizeIntent(id, bearer, req); } catch { hidden(); }
     if (proof?.id !== id || proof.status !== 'cancellation_requested' || !Number.isFinite(time(proof.expiresAt))
       || time(proof.expiresAt) <= Date.now() || !proof.customerId || !proof.subscriptionId) hidden();
     uuid(proof.storeId); uuid(proof.ownerId);
@@ -280,9 +296,9 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     return proof;
   }
   const intentBinding = proof => ({ store_id: proof.storeId, owner_id: proof.ownerId, shop_domain: proof.shopDomain, shop_id: proof.shopId, account_id: proof.accountId });
-  async function source(kind, id, bearer, work) {
+  async function source(kind, id, bearer, work, req) {
     const originalPurchase = kind === 'post_purchase' ? await original(id, bearer) : null;
-    const cancellation = kind === 'retention' ? await intent(id, bearer) : null;
+    const cancellation = kind === 'retention' ? await intent(id, bearer, req) : null;
     const storeId = originalPurchase?.row.store_id ?? cancellation.storeId;
     return authority.withStore(storeId, async context => {
       if (kind === 'retention' && context.row.plan !== 'premium') fail('premium_required', 'Customer subscription retention requires Premium.', 403);
@@ -290,7 +306,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
       return work(context, originalPurchase, cancellation);
     });
   }
-  async function offers(kind, id, bearer) {
+  async function offers(kind, id, bearer, req) {
     return source(kind, id, bearer, async context => {
       const rows = await repo.publications(context.row.id); const items = [];
       for (const p of rows.filter(p => p.kind === kind)) {
@@ -298,45 +314,59 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
         try {
           await publication(context, p.offer_id, kind);
           items.push({ offerId: p.offer_id, title: p.terms.title, description: p.terms.description ?? '', terms: p.terms,
-            requiresExplicitAcceptance: true, requiresBuyerConfirmationToken: kind === 'post_purchase', trueOneClick: false });
+            requiresExplicitAcceptance: true, requiresBuyerConfirmationToken: kind === 'post_purchase', trueOneClick: false,
+            savedCardMayBeRequested: kind === 'post_purchase' && savedConfigured() && !!await repo.extensionsReady?.() });
         } catch (error) { if (!(error instanceof AppError) || ![404, 409].includes(error.status)) throw error; }
       }
       await context.assertCurrent(); return { items, externallyVerified: false };
-    });
+    }, req);
   }
-  async function prepare(kind, sourceId, offerId, bearer, input) {
-    object(input, []);
+  async function prepare(kind, sourceId, offerId, bearer, input, req) {
+    object(input, kind === 'post_purchase' ? ['paymentMode'] : []);
+    const paymentMode = kind === 'post_purchase' ? input.paymentMode ?? 'confirmation_token' : 'none';
+    if (!['confirmation_token', 'saved_card', 'none'].includes(paymentMode) || kind === 'post_purchase' && paymentMode === 'none')
+      fail('invalid_input', 'Select a supported explicit purchase payment mode.');
+    if (paymentMode === 'saved_card' && (!savedConfigured() || !(await repo.extensionsReady?.())))
+      fail('customer_saved_method_unavailable', 'Saved-card purchases require installed extensions, genuine prior buyer authorization and shared saved-method charging. No new-token fallback is performed.', 503);
     // The core checkout acquires its own Shopify ownership lock. Finish our
     // read-only validation scope before calling it; do not nest the same lock.
     const validated = await source(kind, sourceId, bearer, async (context, purchase, cancellation) => {
       const p = await publication(context, offerId, kind);
       await context.assertCurrent();
       return { p, purchase, cancellation, bound: binding(context) };
-    });
+    }, req);
     const { p, purchase, cancellation, bound } = validated;
+    const savedMethod = paymentMode === 'saved_card' ? await extensions.authorizeSavedMethod(req, purchase) : null;
     return repo.withLock(`source:${kind}:${sourceId}:${offerId}`, async client => {
         let record = await repo.find(kind, sourceId, offerId, client);
         if (!record) {
           record = { id: randomUUID(), ...bound, kind, source_id: sourceId, offer_id: offerId, publication_id: p.id,
             offer_version: p.offer_version, capability_hash: '', capability_expires_at: new Date(Math.min(Date.now() + 15 * 60000,
-              purchase?.deadline ?? time(cancellation.expiresAt))).toISOString(), state: 'preparing', result: {} };
+              purchase?.deadline ?? time(cancellation.expiresAt), savedMethod ? time(savedMethod.expiresAt) : Infinity)).toISOString(), state: 'preparing', result: {} };
+          if (await repo.extensionsReady?.()) record.payment_mode = paymentMode;
           record.capability_hash = sha(token(record.id)); await repo.insert(record, client);
         }
         sameBinding(record, bound);
+        if (kind === 'post_purchase' && (record.payment_mode ?? 'confirmation_token') !== paymentMode) changed();
         if (record.publication_id !== p.id || time(record.capability_expires_at) <= Date.now()) hidden();
         if (record.state === 'preparing') {
           let prepared, childId = null;
           if (kind === 'post_purchase') {
-            const created = await shopperCheckout.create(bound.store_id, { requestId: record.id,
+            const clean = { requestId: record.id,
               items: [{ variantId: p.terms.variantId, quantity: p.terms.quantity }], billing: purchase.snapshot.input.billing,
-              shippingAddress: purchase.snapshot.input.shippingAddress });
+              shippingAddress: purchase.snapshot.input.shippingAddress };
+            const created = p.terms.discountPercent === 0 ? await shopperCheckout.create(bound.store_id, clean)
+              : await shopperCheckout.createWithOffer(bound.store_id, clean, { offerId: p.offer_id, offerVersion: p.offer_version });
             const child = await shopperCheckout.authorize(created.id, created.token);
             sameBinding({ ...child, shop_domain: bound.shop_domain }, record);
+            const pricing = customerOfferDiscount(p.terms.unitPriceMinor, p.terms.quantity, p.terms.discountPercent);
             if (child.product_id !== purchase.row.product_id || child.parent_account_id !== purchase.row.parent_account_id
               || created.id !== child.id || created.id === sourceId || child.request_id !== record.id
-              || minor(created.summary?.goodsMinor) !== (BigInt(p.terms.unitPriceMinor) * BigInt(p.terms.quantity)).toString()) changed();
+              || minor(created.summary?.goodsMinor) !== pricing.goodsMinor
+              || p.terms.discountPercent > 0 && minor(created.summary?.discountMinor) !== pricing.discountMinor) changed();
             prepared = { childToken: created.token, checkoutUrl: created.checkoutUrl, billing: purchase.snapshot.input.billing,
-              summary: created.summary, expiresAt: created.expiresAt, terms: p.terms };
+              summary: created.summary, expiresAt: created.expiresAt, terms: p.terms, paymentMode,
+              ...(savedMethod ? { savedMethod } : {}) };
             childId = created.id;
           } else {
             const quote = await retentionProvider.quoteRetention(cancellation, { discountPercent: p.terms.discountPercent });
@@ -371,29 +401,49 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
   }
   async function present(row, payment) {
     const prepared = row.prepared_ciphertext ? open(row) : null;
+    const savedCard = row.kind === 'post_purchase' && prepared?.paymentMode === 'saved_card' && !!prepared.savedMethod;
     const result = { acceptance: { id: row.id, kind: row.kind, state: row.state, offerId: row.offer_id,
       expiresAt: iso(row.capability_expires_at), consentVersion: CUSTOMER_UPSELLS_CONSENT_VERSION }, token: token(row.id),
-      requiresExplicitAcceptance: true, trueOneClick: false, externallyVerified: false };
+      requiresExplicitAcceptance: true, trueOneClick: savedCard, paymentMode: row.kind === 'post_purchase' ? savedCard ? 'saved_card' : 'confirmation_token' : 'none',
+      requiresGenuineBuyerSignIn: savedCard || retentionProvider?.localControlled === true && row.kind === 'retention', externallyVerified: false };
     if (row.kind === 'post_purchase' && prepared) {
       const c = await child(row, prepared);
       const fallbackStatus = !row.submission_started_at ? 'prepared' : row.state === 'succeeded' ? 'succeeded'
         : ['review', 'failed'].includes(row.state) ? row.state : 'unknown';
       result.checkout = payment ? shopperResult(payment, c) : { checkout: shopperSummary({ id: c.id, summary: prepared.summary, expiresAt: prepared.expiresAt }, c), status: fallbackStatus };
+      // Older shared projections expose zero discount. The trusted creator's
+      // frozen summary was checked against the shared integer discount above;
+      // show that exact amount, never recalculate money from browser input.
+      result.checkout.checkout.discountMinor = Number(minor(prepared.summary.discountMinor ?? '0'));
       // Never disclose the child capability/URL before consent: it would let the
       // caller invoke the core shopper pay route without this acceptance marker.
-      result.billing = prepared.billing;
+      if (!savedCard) result.billing = prepared.billing;
       result.checkoutUrl = `${settings.APP_ORIGIN}/customer-offers/acceptances/${row.id}#token=${token(row.id)}`;
-      result.requiresBuyerConfirmationToken = true;
-      result.message = 'This is an additional purchase. Explicit consent and a NEW single-use confirmation token are required; this is not a saved-card one-click charge.';
+      result.requiresBuyerConfirmationToken = !savedCard;
+      result.savedMethodAuthorizationVerified = savedCard;
+      result.message = savedCard ? 'This additional purchase uses your previously authorized saved card only after current genuine buyer sign-in and explicit acceptance of this exact total. No automatic charge or retry is performed. Your bank may still require verification.'
+        : 'This is an additional purchase. Explicit consent and a NEW single-use confirmation token are required; this is not a saved-card one-click charge.';
       if (typeof shopperOrders?.status === 'function') result.order = await shopperOrders.status(c.id);
     } else if (prepared) {
       result.terms = prepared.quote.terms; result.discountPercent = prepared.terms.discountPercent;
-      result.message = 'Only explicit acceptance applies this discount to the bound subscription cancellation intent. No charge, refund or automatic discount is performed.';
+      result.localControlled = prepared.quote.localControlled === true;
+      result.message = result.localControlled ? 'Explicit acceptance records a next-renewal-only controlled retention adjustment. Pending does not mean discounted or paid; success requires matched captured payment and immutable Shopify order receipts. No charge or plan change is performed now.'
+        : 'Only explicit acceptance applies this discount to the bound subscription cancellation intent. No charge, refund or automatic discount is performed.';
     }
     return result;
   }
-  async function read(id, bearer) {
+  async function verifySavedBuyer(row, prepared, req) {
+    if (!savedConfigured() || !prepared?.savedMethod) hidden();
+    const originalRow = await repoOriginal(row.source_id), attempt = await repo.originalAttempt(originalRow), store = await repo.feeStore(row.store_id);
+    let proof, snapshot;
+    try { proof = verifyCapturedCheckout(originalRow, attempt, store); snapshot = openOrderSnapshot(originalRow, key); } catch { changed(); }
+    sameBinding({ ...originalRow, shop_domain: proof.shopDomain }, row);
+    if (attempt.status !== 'succeeded' || minor(attempt.actual_fee_minor) !== minor(attempt.fee_minor)) changed();
+    return extensions.authorizeSavedMethod(req, { row: originalRow, proof, snapshot }, prepared.savedMethod);
+  }
+  async function read(id, bearer, req) {
     const row = await authorizeAcceptance(id, bearer);
+    if (row.payment_mode === 'saved_card') await verifySavedBuyer(row, open(row), req);
     if (!row.submission_started_at || ['succeeded', 'failed', 'review'].includes(row.state)) return present(row,
       row.kind === 'post_purchase' && row.submission_started_at ? await shopperCheckout.get(row.child_checkout_id, open(row).childToken) : undefined);
     return repo.withLock(`acceptance:${id}`, async client => {
@@ -425,24 +475,27 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
       || result.status === 'succeeded' && (typeof result.operationId !== 'string' || !result.operationId || result.operationId.length > 200)) return 'review';
     return result.status;
   }
-  async function accept(id, bearer, input) {
+  async function accept(id, bearer, input, req) {
     let row = await authorizeAcceptance(id, bearer);
-    object(input, row.kind === 'post_purchase' ? ['accepted', 'consentVersion', 'expectedGrossMinor', 'confirmationToken'] : ['accepted', 'consentVersion'],
-      row.kind === 'post_purchase' ? ['accepted', 'consentVersion', 'expectedGrossMinor', 'confirmationToken'] : ['accepted', 'consentVersion']);
+    const savedCard = row.kind === 'post_purchase' && row.payment_mode === 'saved_card';
+    const fields = row.kind === 'post_purchase' ? ['accepted', 'consentVersion', 'expectedGrossMinor', ...(savedCard ? [] : ['confirmationToken'])] : ['accepted', 'consentVersion'];
+    object(input, fields, fields);
     if (input.accepted !== true || input.consentVersion !== CUSTOMER_UPSELLS_CONSENT_VERSION) fail('customer_consent_required', 'Explicit acceptance of this additional purchase or retention offer is required.', 400);
     const prepared = open(row);
     let tokenHash = null;
     if (row.kind === 'post_purchase') {
-      if (typeof input.confirmationToken !== 'string' || !/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken)) {
+      if (!savedCard && (typeof input.confirmationToken !== 'string' || !/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken))) {
         fail('customer_confirmation_token_required', 'A NEW single-use buyer confirmation token is required. The original payment method cannot be assumed reusable.', 400);
       }
       if (typeof input.expectedGrossMinor !== 'string' || input.expectedGrossMinor !== minor(prepared.summary.grossMinor)) changed();
-      tokenHash = sha(input.confirmationToken);
+      tokenHash = savedCard ? null : sha(input.confirmationToken);
+      if (savedCard) await verifySavedBuyer(row, prepared, req);
     }
-    const consentHash = fingerprint({ ...input, confirmationToken: tokenHash, acceptanceId: id, publicationId: row.publication_id });
+    const consentHash = fingerprint({ ...input, confirmationToken: tokenHash, acceptanceId: id, publicationId: row.publication_id,
+      paymentMode: prepared.paymentMode ?? 'confirmation_token', ...(savedCard ? { savedAuthorizationHash: fingerprint(prepared.savedMethod) } : {}) });
     if (row.submission_started_at) {
       if (!sameHash(row.consent_hash, consentHash)) changed();
-      return read(id, bearer); // A retry is READ-ONLY, even if the original POST timed out before the adapter call.
+      return read(id, bearer, req); // A retry is READ-ONLY, even if the original POST timed out before the adapter call.
     }
     await repo.withLock(`acceptance:${id}`, async client => {
       row = await repo.get(id, client);
@@ -471,11 +524,13 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
         // taxes, exact money, shared fee, paid owner, review and permanent child binding.
         // No native lock is nested; inventory is a recent read, NOT a reservation.
         try {
-          const payment = await shopperCheckout.pay(chargeChild.id, prepared.childToken, { confirmationToken: input.confirmationToken });
+          const payment = savedCard ? await extensions.paySavedMethod(chargeChild.id, prepared.childToken, prepared.savedMethod,
+            () => verifySavedBuyer(row, prepared, req))
+            : await shopperCheckout.pay(chargeChild.id, prepared.childToken, { confirmationToken: input.confirmationToken });
           await repo.result(id, normalizePaymentState(payment), { paymentStatus: payment.status }, client);
         } catch { await repo.result(id, 'unknown', { issue: 'payment_outcome_unknown' }, client); }
       } else {
-        const fresh = await intent(row.source_id, prepared.customerToken);
+        const fresh = await intent(row.source_id, prepared.customerToken, req);
         // Reuse only the encrypted original customer capability for verification, never a merchant session.
         if (fresh?.id !== prepared.intent.id || fresh.customerId !== prepared.intent.customerId || fresh.subscriptionId !== prepared.intent.subscriptionId
           || fresh.status !== 'cancellation_requested' || time(fresh.expiresAt) <= Date.now()) hidden();
@@ -491,13 +546,13 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
           const marked = await repo.start(id, consentHash, null, client); if (!marked) changed();
           try {
             await retentionProvider.acceptRetention(fresh, { quoteId: prepared.quote.id, discountPercent: prepared.terms.discountPercent,
-              accepted: true, idempotencyKey: `mulch-retention-${id}` });
+              accepted: true, idempotencyKey: `mulch-retention-${id}`, ...(retentionProvider.localControlled === true ? { quote: prepared.quote } : {}) });
             await repo.result(id, 'pending', { issue: 'provider_verification_pending' }, client);
           } catch { await repo.result(id, 'unknown', { issue: 'retention_outcome_unknown' }, client); }
         });
       }
     });
-    return read(id, bearer);
+    return read(id, bearer, req);
   }
   async function repoOriginal(id) {
     // Default repository reads the immutable original row. Injected repositories must expose originalCheckout.
@@ -518,16 +573,37 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
         if (typeof repo.rateLimit !== 'function') unavailable();
         await repo.rateLimit(`customer-upsells:peer:${req.socket?.remoteAddress || 'unknown'}`, req.method === 'POST' ? 30 : 120, 60);
         await repo.rateLimit(`customer-upsells:${id}`, 60, 60);
+        if (req.method === 'GET' && action === 'customer-session') {
+          if (typeof extensions?.customerSession !== 'function') hidden();
+          let row, expectedSubject;
+          if (resourceName === 'acceptances') {
+            row = await authorizeAcceptance(id, req.headers['x-mulch-upsell-token']);
+            const prepared = open(row);
+            if (row.payment_mode === 'saved_card') expectedSubject = (await verifySavedBuyer(row, prepared, req)).subject;
+            else if (row.kind === 'retention' && retentionProvider.localControlled === true) expectedSubject = prepared.intent.customerId;
+            else hidden();
+          } else if (resourceName === 'checkouts') {
+            const purchase = await original(id, req.headers['x-mulch-checkout-token']);
+            const proof = await extensions.authorizeSavedMethod(req, purchase); row = purchase.row; expectedSubject = proof.subject;
+          } else {
+            const proof = await intent(id, req.headers['x-mulch-customer-token'], req);
+            row = intentBinding(proof); expectedSubject = proof.customerId;
+          }
+          send(res, 200, await extensions.customerSession(req, row, expectedSubject)); return true;
+        }
         if (resourceName === 'acceptances') {
           const bearer = req.headers['x-mulch-upsell-token'];
-          if (req.method === 'GET' && parts.length === 5) send(res, 200, await read(id, bearer));
-          else if (req.method === 'POST' && action === 'accept') send(res, 200, await accept(id, bearer, await readBody(req)));
+          if (req.method === 'GET' && parts.length === 5) send(res, 200, await read(id, bearer, req));
+          else if (req.method === 'POST' && action === 'accept') send(res, 200, await accept(id, bearer, await readBody(req), req));
           else fail('not_found', 'Customer offer route not found.', 404);
+        } else if (resourceName === 'subscriptions') {
+          if (req.method !== 'POST' || action !== 'cancellation-intents' || typeof extensions?.createCancellationIntent !== 'function') hidden();
+          send(res, 201, await extensions.createCancellationIntent(req, id, await readBody(req)));
         } else {
           const kind = resourceName === 'checkouts' ? 'post_purchase' : 'retention';
           const bearer = req.headers[kind === 'post_purchase' ? 'x-mulch-checkout-token' : 'x-mulch-customer-token'];
-          if (req.method === 'GET' && parts.length === 6) send(res, 200, await offers(kind, id, bearer));
-          else if (req.method === 'POST' && action === 'prepare') send(res, 201, await prepare(kind, id, parts[6], bearer, await readBody(req)));
+          if (req.method === 'GET' && parts.length === 6) send(res, 200, await offers(kind, id, bearer, req));
+          else if (req.method === 'POST' && action === 'prepare') send(res, 201, await prepare(kind, id, parts[6], bearer, await readBody(req), req));
           else fail('not_found', 'Customer offer route not found.', 404);
         }
       } else {
@@ -555,6 +631,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
       fail('customer_upsells_unavailable', 'Customer offer verification is unavailable. Do not submit another payment or discount.', 503);
     }
   }
-  return Object.freeze({ configured, handle, status, publish, offers, prepare, accept, read, isPublicPath: isCustomerUpsellsPublicPath });
+  return Object.freeze({ configured, handle, status, publish, offers, prepare, accept, read,
+    retentionForCycle: extensions.retentionForCycle, isPublicPath: isCustomerUpsellsPublicPath });
 }
 export default createCustomerUpsells;

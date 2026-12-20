@@ -24,6 +24,9 @@ function fixture(overrides = {}) {
   const tables = { [FLOWS]: new Map(), [SESSIONS]: new Map() }, logs = [], calls = [], rates = new Map(), jar = new Map();
   const f = { env, store, account, tables, logs, calls, rates, jar, schema: true, subject: 'user_ReturningBuyer', scope: 'openid',
     access: 'SYNTHETIC_NATIVE_ACCESS', refresh: 'SYNTHETIC_UNUSED_REFRESH', tokenExpires: 7200 };
+  f.subscription = { id: randomUUID(), store_id: store.id, owner_id: store.owner_id, account_id: account.account_id,
+    customer_subject: f.subject, parent_account_id: PARENT, shop_id: account.shop_id, shop_domain: store.shop_domain,
+    provider: 'whop', environment: 'production', accepted_at: now(), state: 'active', canceled_at: null };
   async function query(sql, params = []) {
     logs.push({ sql, params: clone(params) });
     const result = rows => ({ rows: clone(rows), rowCount: rows.length });
@@ -34,6 +37,9 @@ function fixture(overrides = {}) {
       if (f.onAccountRead) await f.onAccountRead();
       return result(params[0] === store.id && !f.noAccount ? [account] : []);
     }
+    if (sql.startsWith('SELECT * FROM mulch_customer_subscriptions')) return result(!f.noSubscription
+      && params[0] === f.subscription.id && params[1] === f.subscription.store_id && params[2] === f.subscription.owner_id
+      && params[3] === f.subscription.account_id && params[4] === f.subscription.customer_subject ? [f.subscription] : []);
     if (sql.startsWith('INSERT INTO mulch_portal_rate_limits')) {
       assert.match(params[0], /^[a-f0-9]{64}$/); assert.ok(sql.includes('clock_timestamp()'));
       const key = `${params[0]}:${Math.floor(Date.now() / 60000)}`, hits = Math.min((rates.get(key) || 0) + 1, params[1]);
@@ -458,6 +464,88 @@ test('all writes are dedicated auth/rate rows; no capability, identity attachmen
     assert.doesNotMatch(entry.sql, /mulch_shopper_checkouts|mulch_customer_setup_intents|mulch_customer_subscriptions|mulch_portal_sessions|mulch_fee|mulch_entitlements/);
   }
   assert.deepEqual([...new Set(f.calls.map(c => c.path))].sort(), ['/oauth/token', '/oauth/userinfo']);
-  assert.deepEqual(Object.keys(f.controller).sort(), ['configured', 'ready', 'handleStart', 'maybeHandleCallback', 'portalSession', 'verify', 'verifyCsrf'].sort());
+  assert.deepEqual(Object.keys(f.controller).sort(), ['configured', 'ready', 'handleStart', 'maybeHandleCallback', 'portalSession', 'verify', 'verifyCsrf', 'beginPaymentMethodConsent', 'paymentMethodStatus'].sort());
   noPrivate(f.logs); assert.equal(f.session().capability_hash, undefined); assert.equal(f.session().checkout_id, undefined);
+});
+
+function methodScope(f) { return { storeId: f.store.id, customerId: f.subscription.customer_subject, accountId: f.account.account_id,
+  subscriptionId: f.subscription.id, accepted: true, allowOffSession: true, policyVersion: CUSTOMER_PORTAL_POLICY }; }
+async function beginMethod(f, scope = methodScope(f), headers = {}) {
+  const response = { headers: {}, setHeader(name, value) { this.headers[name.toLowerCase()] = value; } };
+  const value = await f.controller.beginPaymentMethodConsent(f.proofReq(headers), response, scope);
+  const [name, cookieValue] = response.headers['set-cookie'].split(';')[0].split('='); f.jar.set(name, cookieValue);
+  f.state = new URL(value.authorizeUrl).searchParams.get('state'); return { value, response };
+}
+
+test('existing-subscription payment status requires genuine sign-in and never treats enrollment as replacement', async () => {
+  const f = fixture();
+  assert.deepEqual(await f.controller.paymentMethodStatus(f.request(), methodScope(f)), { state: 'buyer_sign_in_required', consentAvailable: false,
+    setupCreationAvailable: false, replacementImplemented: false, nativeVerified: false });
+  await f.signIn();
+  const value = await f.controller.paymentMethodStatus(f.request(), methodScope(f));
+  assert.equal(value.state, 'buyer_oauth_consent_required'); assert.equal(value.consentAvailable, true);
+  assert.equal(value.replacementImplemented, false); assert.equal(value.setupCreationAvailable, false); noPrivate(value);
+  assert.equal((await f.controller.paymentMethodStatus(f.request(), { ...methodScope(f), customerId: 'user_OtherBuyer' })).consentAvailable, false);
+  f.subscription.state = 'canceled'; assert.equal((await f.controller.paymentMethodStatus(f.request(), methodScope(f))).consentAvailable, false);
+});
+
+test('buyer permission has explicit existing-customer consent plus both genuine sign-in and its CSRF', async () => {
+  const f = fixture(); await f.signIn();
+  for (const change of [{ accepted: false }, { allowOffSession: false }, { policyVersion: 'old' }])
+    await assert.rejects(beginMethod(f, { ...methodScope(f), ...change }), e => e.code === 'portal_consent_required');
+  for (const headers of [{ 'x-mulch-customer-csrf': undefined }, { 'x-mulch-customer-csrf': secret() }, { cookie: '' }, { origin: 'https://foreign.test' }])
+    await assert.rejects(beginMethod(f, methodScope(f), headers));
+  for (const change of [{ customerId: 'user_Foreign' }, { accountId: PARENT }, { subscriptionId: randomUUID() }])
+    await assert.rejects(beginMethod(f, { ...methodScope(f), ...change }));
+  assert.equal(f.tables[FLOWS].size, 1, 'Only original openid flow exists; invalid consent cannot reserve escalation');
+});
+
+test('buyer permission emits the documented minimal PKCE scope and encrypts exact intended subscription/subject', async () => {
+  const f = fixture(); await f.signIn(); const { value, response } = await beginMethod(f), url = new URL(value.authorizeUrl);
+  assert.equal(url.searchParams.get('scope'), 'openid member:payment_methods:use');
+  assert.equal(url.searchParams.get('redirect_uri'), ORIGIN + '/api/customer-auth/callback');
+  assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(url.searchParams.get('company_id'), null); assert.equal(url.searchParams.get('login_hint'), null);
+  assert.match(response.headers['set-cookie'], /HttpOnly; Secure; SameSite=Lax$/);
+  assert.doesNotMatch(value.authorizeUrl, new RegExp(`${f.subscription.id}|${f.subject}`));
+  const data = new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY).open(f.flow().private_ciphertext, `mulch-customer-portal-flow:${f.flow().id}`);
+  assert.deepEqual(data.replacement, { subscriptionId: f.subscription.id, subject: f.subject, accountId: f.account.account_id,
+    ownerId: f.store.owner_id, allowOffSession: true, policyVersion: CUSTOMER_PORTAL_POLICY });
+  noPrivate(f.flow()); assert.equal(f.flow().consumed_at, null);
+});
+
+test('only an explicit same-buyer grant advances to authorized but setup unavailable, never card replacement', async () => {
+  const f = fixture(); await f.signIn(); await beginMethod(f); f.scope = 'openid member:payment_methods:use';
+  const callback = await f.call(f.callbackPath()); assert.equal(callback.status, 303);
+  const status = await f.controller.paymentMethodStatus(f.request(), methodScope(f));
+  assert.deepEqual(status, { state: 'buyer_oauth_authorized_setup_unavailable', consentAvailable: true,
+    setupCreationAvailable: false, replacementImplemented: false, nativeVerified: false });
+  assert.equal((await f.controller.paymentMethodStatus(f.request(), { ...methodScope(f), subscriptionId: randomUUID() })).consentAvailable, false);
+  assert.deepEqual([...new Set(f.calls.map(call => call.path))].sort(), ['/oauth/token', '/oauth/userinfo']);
+  const data = new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY).open(f.session().private_ciphertext, `mulch-customer-portal-session:${f.session().id}`);
+  assert.deepEqual(data.scopes, ['openid', 'member:payment_methods:use']); noPrivate(status);
+  f.recreate(); assert.deepEqual(await f.controller.paymentMethodStatus(f.request(), methodScope(f)), status);
+  const next = await f.controller.portalSession(f.request(), { storeId: f.store.id }); assert.equal(next.authenticated, true);
+});
+
+test('narrowed or omitted new grant and a different Whop subject are terminal without setup or replay', async () => {
+  for (const scope of [undefined, 'openid', 'openid member:payment_methods:manage', null]) {
+    const f = fixture(); await f.signIn(); await beginMethod(f); f.scope = scope;
+    const oldSessions = f.tables[SESSIONS].size, before = count(f, '/oauth/token');
+    assert.equal((await f.call(f.callbackPath())).status, 401); assert.equal(f.tables[SESSIONS].size, oldSessions);
+    f.recreate(); assert.equal((await f.call(f.callbackPath())).status, 401); assert.equal(count(f, '/oauth/token'), before + 1);
+    assert.ok(f.flow().consumed_at); assert.equal((await f.controller.paymentMethodStatus(f.request(), methodScope(f))).state, 'buyer_oauth_consent_required');
+  }
+  const f = fixture(); await f.signIn(); await beginMethod(f); f.scope = 'openid member:payment_methods:use'; f.subject = 'user_DifferentOAuthBuyer';
+  assert.equal((await f.call(f.callbackPath())).status, 401); assert.ok(f.flow().consumed_at); assert.equal(f.tables[SESSIONS].size, 1);
+});
+
+test('buyer consent callback remains isolated from unrelated checkout state and rechecks subscription ownership', async () => {
+  const f = fixture(); await f.signIn(); await beginMethod(f); f.scope = 'openid member:payment_methods:use';
+  const before = count(f, '/oauth/token');
+  assert.equal((await f.call(`/api/customer-auth/callback?state=${secret()}&code=checkout`)).handled, false);
+  assert.equal(count(f, '/oauth/token'), before);
+  f.subscription.customer_subject = 'user_ChangedOwner';
+  assert.equal((await f.call(f.callbackPath())).status, 401); assert.equal(count(f, '/oauth/token'), before);
+  assert.ok(f.flow().consumed_at, 'Claimed flow cannot later replay after subscription changed');
 });

@@ -104,15 +104,15 @@ function fixture() {
       assert.ok(client?.snapshot && client.lockKey, 'Every write needs the transaction and shared worker lock');
       assert.match(q, /store_id=\$\d AND customer_subject=\$\d AND owner_id=\$\d AND account_id=\$\d/);
       assert.match(q, /AND canceled_at IS NULL/);
-      assert.doesNotMatch(q.split(' WHERE ')[0], /current_cycle|issue=|terms|snapshot|payment|amount|price|tax/);
+      assert.doesNotMatch(q.split(' WHERE ')[0].replace("CASE WHEN current_cycle=0 AND trial_ends_at IS NOT NULL THEN 'trialing' ELSE 'active' END", "'active'"), /current_cycle|issue=|terms|snapshot|payment|amount|price|tax/);
       const s = subscriptions.get(params[0]);
       if (!ignoreUpdate && s) {
-        const cancel = q.includes('state=$2'), resume = q.includes("SET state='active'");
+        const cancel = q.includes('state=$2'), resume = q.includes('SET state=CASE');
         const scope = cancel || resume ? params.slice(2) : params.slice(1);
         if (s.store_id === scope[0] && s.customer_subject === scope[1] && s.owner_id === scope[2] && s.account_id === scope[3]
-          && (cancel ? ['enrolled', 'active', 'paused'] : resume ? ['paused'] : ['enrolled', 'active']).includes(s.state) && !s.canceled_at
+          && (cancel ? ['enrolled', 'trialing', 'active', 'paused'] : resume ? ['paused'] : ['enrolled', 'trialing', 'active']).includes(s.state) && !s.canceled_at
           && (!resume || (s.next_renewal_at == null && Date.parse(params[1]) > Date.parse(observedAt ?? new Date().toISOString())))) {
-          s.state = cancel ? params[1] : resume ? 'active' : 'paused';
+          s.state = cancel ? params[1] : resume ? s.current_cycle === 0 && s.trial_ends_at != null ? 'trialing' : 'active' : 'paused';
           s.next_renewal_at = resume ? params[1] : null; s.updated_at = new Date().toISOString();
           if (cancel) s.canceled_at ??= new Date().toISOString(); rows = [s];
         }
@@ -214,10 +214,10 @@ test('list/get normalize local UUID records without native secrets and keep unsu
   assert.equal(s.id, f.subscription.id); assert.equal(s.status, 'active'); assert.equal(s.verified, true);
   assert.equal(s.currentPeriodEnd, f.subscription.next_renewal_at); assert.equal(s.cancelAtPeriodEnd, false); assert.equal(s.paused, false);
   assert.deepEqual(s.capabilities, { cancelAtPeriodEnd: true, pause: true, resume: false, delivery: false });
-  assert.equal(s.capabilityReasons.resume, 'subscription_not_paused'); assert.match(s.capabilityReasons.delivery, /not_implemented.*billed_orders_immutable/);
+  assert.equal(s.capabilityReasons.resume, 'subscription_not_paused'); assert.match(s.capabilityReasons.delivery, /engine.*unavailable.*billed_orders_immutable/);
   assert.doesNotMatch(JSON.stringify(s), /ISOLATED_IMMUTABLE_SNAPSHOT|payt_IsolatedCard|sint_IsolatedSetup|mber_IsolatedBuyer|prod_IsolatedPhysicalProduct/);
   assert.deepEqual(await f.adapter.getSubscription(f.scope), s); assert.deepEqual(await f.adapter.listDeliveries(f.scope), []);
-  assert.equal(typeof f.adapter.resume, 'function'); assert.equal(typeof f.adapter.updateFutureDelivery, 'undefined');
+  assert.equal(typeof f.adapter.resume, 'function'); assert.equal(typeof f.adapter.updateFutureDelivery, 'function');
 });
 test('all durable lifecycle states map to portal statuses without inventing a native membership', async () => {
   const mappings = { enrolled: 'scheduled', active: 'active', paused: 'active', canceling: 'unresolved', canceled: 'canceled', failed: 'past_due', review: 'unresolved' };
@@ -462,8 +462,9 @@ test('portal resolves a lost-commit action across restart using its exact commit
 test('source contains no schema writes, provider calls or alternate authorization/gate implementation', async () => {
   const source = await readFile(new URL('../src/customer-subscription-portal-adapter.js', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /\b(?:fetch|createPayment|createCustomerSubscriptions|customerSubscriptionsSchemaReady|setInterval|CREATE TABLE|ALTER TABLE|GRANT|DELETE FROM)\s*\(/);
-  assert.equal((source.match(/INSERT INTO /g) || []).length, 1);
+  assert.equal((source.match(/INSERT INTO /g) || []).length, 2);
   assert.match(source, /INSERT INTO mulch_customer_subscription_portal_changes/);
+  assert.match(source, /INSERT INTO mulch_customer_portal_delivery_receipts/);
   assert.doesNotMatch(source, /WHOP_API_KEY|PAYLOAD_ENCRYPTION_KEY|LIVE_PAYMENT_ACTIVATION_APPROVED/);
 });
 
@@ -776,4 +777,38 @@ test('same action UUID cannot mutate another valid owned subscription under a di
   assert.equal(await f.adapter.reconcileAction({ ...secondInput, type: 'pause' }), null);
   assert.deepEqual(f.subscriptions.get(second.id), before); assert.equal(writes(f).length, 1); assert.equal(f.receipts.size, 1);
   assert.ok(f.log.some(e => e.sql?.includes('pg_try_advisory_xact_lock') && e.params[0] === `mulch-customer-subscription:${second.id}`));
+});
+
+function trialFixture() {
+  const f = fixture(), s = f.subscription;
+  s.terms.trialDays = 7; s.terms_hash = digest(s.terms); s.state = 'trialing';
+  s.trial_ends_at = new Date(Date.parse(s.accepted_at) + 7 * 86400000).toISOString(); s.next_renewal_at = s.trial_ends_at;
+  f.cycles.splice(0, f.cycles.length, { id: randomUUID(), subscription_id: s.id, cycle_number: 0, due_at: s.accepted_at,
+    state: 'trial', checkout_id: null, payment_id: null, attempt_id: null, submission_started_at: null });
+  return f;
+}
+test('trial portal reads, cancellation and pause never create a paid cycle or alter trial terms', async () => {
+  for (const action of ['cancel', 'pause']) {
+    const f = trialFixture(), before = immutable(f.subscription), cycles = clone(f.cycles);
+    assert.equal((await f.adapter.getSubscription(f.scope)).status, 'trialing');
+    const result = await f.adapter[action === 'cancel' ? 'cancelAtPeriodEnd' : 'pause'](f.action(action));
+    assert.equal(result.subscription[action === 'cancel' ? 'cancelAtPeriodEnd' : 'paused'], true);
+    assert.deepEqual(immutable(f.subscriptions.get(f.subscription.id)), before); assert.deepEqual(f.cycles, cycles);
+  }
+});
+test('trial resume restores only the original unexpired trial end and immutable no-payment receipt', async () => {
+  const f = trialFixture(), original = f.subscription.trial_ends_at, cycles = clone(f.cycles);
+  await f.adapter.pause(f.action('pause')); assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, true);
+  const result = await f.adapter.resume(f.action('resume'));
+  assert.equal(result.subscription.status, 'trialing'); assert.equal(result.subscription.paused, false);
+  assert.equal(f.subscriptions.get(f.subscription.id).next_renewal_at, original); assert.deepEqual(f.cycles, cycles);
+});
+test('expired or money-bound trial receipts cannot restart a trial or generate catch-up charges', async () => {
+  for (const change of ['expired','paid']) {
+    const f = trialFixture(); await f.adapter.pause(f.action('pause'));
+    if (change === 'expired') f.setNow(new Date(Date.parse(f.subscription.trial_ends_at) + 1).toISOString());
+    else f.cycles[0].payment_id = 'pay_ForbiddenTrial';
+    assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, false);
+    await assert.rejects(f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
+  }
 });

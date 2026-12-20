@@ -76,6 +76,11 @@ export function createCustomerSubscriptionProvider({ paymentProvider, env = {}, 
 export class CustomerSubscriptionPaymentAdapter extends WhopPaymentAdapter {
   validateIntent(intent) {
     const credential = intent?.credential;
+    // Trials are schedule receipts, not payments. Even a trusted internal caller
+    // cannot convert the free interval into a zero-money saved-card submission.
+    if (typeof intent?.priceMinor !== 'string' || !/^[1-9][0-9]{0,15}$/.test(intent.priceMinor)) {
+      throw new FeeError('customer_subscription_zero_charge_forbidden', 'Only a real positive-price cycle may submit a saved-card payment.', 409);
+    }
     if (!credential || typeof credential !== 'object' || Object.keys(credential).sort().join(',') !== 'memberId,offSession,paymentMethodId'
       || !id(credential.memberId, 'mber') || !id(credential.paymentMethodId, 'payt')
       || typeof credential.offSession !== 'boolean') {

@@ -11,7 +11,7 @@ import { errorResponse } from '../src/security.js';
 const KEY = '4'.repeat(64); // Isolated encryption fixture only, never a provider credential.
 const ENV = { MULCH_CUSTOMER_UPSELLS_ENABLED: 'yes', PAYLOAD_ENCRYPTION_KEY: KEY, APP_ORIGIN: 'https://merchant.example.test' };
 const clone = value => structuredClone(value);
-function fixture() {
+function fixture(extra = {}) {
   const storeId = randomUUID(), ownerId = randomUUID(), originalId = randomUUID(), offerId = randomUUID(), flowId = randomUUID();
   const user = { id: ownerId, email: 'owner@example.test' };
   const row = { id: storeId, owner_id: ownerId, plan: 'premium', consent: true, shop_domain: 'upsells-fixture.myshopify.com' };
@@ -123,7 +123,7 @@ function fixture() {
   const controller = createCustomerUpsells({ env: ENV, models: { async storeRow(id, s) { assert.equal(id, ownerId); assert.equal(s, storeId);
     if (!controls.paid) throw new Error('paid store gate'); return row; } }, shopperAuthority: authority, shopperCheckout: checkout,
     shopperOrders: { async status() { return { state: 'pending', inventoryPolicy: 'shopify', fulfillmentSource: 'shopify' }; }, async complete() { calls.orderWrites++; } },
-    upsellsRepository: repo, retentionProvider: retention });
+    upsellsRepository: repo, retentionProvider: retention, ...extra });
   const f = { controller, repo, controls, calls, row, user, original, attempt, feeStore, resources, publications, acceptances, b, offerId, flowId, originalId, intentId, intent, customerToken, checkout, retention };
   f.publish = () => controller.publish({ user }, row, offerId, { version: 1, variantId: 'gid://shopify/ProductVariant/12', quantity: 1 });
   f.prepare = () => controller.prepare('post_purchase', originalId, offerId, 'O'.repeat(43), {});
@@ -308,4 +308,80 @@ test('migration is additive/idempotent and never changes shared shopper, fee, pr
   assert.match(sql, /ON CONFLICT\(version\) DO NOTHING/);
   assert.doesNotMatch(sql, /\b(?:DROP|DELETE FROM|GRANT|TRUNCATE|ALTER TABLE)\b/i);
   assert.match(sql, /Original acceptance, consent and submission marker are immutable/);
+});
+
+// These feature tests use synthetic adapters ONLY; no native verification claim.
+test('discounted upsell invokes shared createWithOffer and checks exact net goods and discount', async () => {
+  const f = fixture(); f.repo.extensionsReady = async () => true;
+  f.resources.get(f.offerId).config.discountPercent = 10;
+  let selected;
+  f.checkout.createWithOffer = async (storeId, input, offer) => {
+    selected = offer; const created = await f.checkout.create(storeId, input);
+    Object.assign(created.summary, { goodsMinor: '450', originalGoodsMinor: '500', discountMinor: '50', taxMinor: '45', grossMinor: '595' });
+    return created;
+  };
+  await f.publish(); const p = await f.prepare();
+  assert.deepEqual(selected, { offerId: f.offerId, offerVersion: 1 });
+  assert.equal(p.checkout.checkout.grossMinor, 595); assert.equal(p.checkout.checkout.discountMinor, 50);
+  await f.controller.accept(p.acceptance.id, p.token, { ...f.consent, expectedGrossMinor: '595' });
+  assert.equal(f.calls.pay, 1); assert.equal(f.calls.feeEvents.size, 1); assert.equal(p.trueOneClick, false);
+  const bad = fixture(); bad.repo.extensionsReady = async () => true; bad.resources.get(bad.offerId).config.discountPercent = 10;
+  bad.checkout.createWithOffer = bad.checkout.create;
+  await bad.publish(); await assert.rejects(bad.prepare(), { code: 'customer_offer_changed' }); assert.equal(bad.calls.pay, 0);
+});
+
+function savedFixture() {
+  let f; const customer = { genuineCustomer: true, csrf: 'synthetic' }; let savedCalls = 0, authorizationCalls = 0;
+  const grant = () => ({ store_id: f.row.id, owner_id: f.row.owner_id, account_id: f.b.accountId, shop_id: f.b.shopId,
+    shop_domain: f.b.shopDomain, checkoutId: f.originalId, subject: 'user_SyntheticUpsellBuyer', setupIntentId: 'sint_PreviouslySaved',
+    memberId: 'mber_PreviouslySaved', paymentMethodId: 'payt_PreviouslySaved', expiresAt: new Date(Date.now()+600000).toISOString() });
+  const extensions = { savedMethodConfigured: true,
+    async authorizeSavedMethod(req, purchase, expected) {
+      authorizationCalls++; if (req !== customer || f.controls.savedRevoked) throw new Error('mock genuine saved authority denied');
+      assert.equal(purchase.row.id, f.originalId); if (expected) assert.equal(expected.paymentMethodId, grant().paymentMethodId);
+      return expected ?? grant();
+    },
+    async paySavedMethod(id, token, proof, verifyBuyer) {
+      assert.equal(f.controls.authorityActive, 0); assert.equal(proof.paymentMethodId, 'payt_PreviouslySaved');
+      assert.ok([...f.acceptances.values()].find(a => a.child_checkout_id === id).submission_started_at);
+      await verifyBuyer(); savedCalls++;
+      if (f.controls.payError) throw new Error('SYNTHETIC_SAVED_OUTCOME_LOST_SECRET');
+      f.controls.childStatus = 'succeeded'; f.calls.feeEvents.add(id);
+      return f.checkout.get(id,token);
+    }
+  };
+  f = fixture({ upsellsProvider: extensions }); f.repo.extensionsReady = async () => true;
+  f.prepareSaved = () => f.controller.prepare('post_purchase',f.originalId,f.offerId,'O'.repeat(43),{paymentMode:'saved_card'},customer);
+  return { f, customer, savedCalls: () => savedCalls, authorizationCalls: () => authorizationCalls };
+}
+test('true saved-card branch requires prior verified authority, explicit consent, no fresh token and a durable once-only marker', async () => {
+  const { f,customer,savedCalls,authorizationCalls } = savedFixture(); await f.publish(); const p = await f.prepareSaved();
+  assert.equal(p.trueOneClick,true); assert.equal(p.requiresBuyerConfirmationToken,false); assert.equal(p.paymentMode,'saved_card');
+  assert.equal(p.savedMethodAuthorizationVerified,true); assert.equal(p.requiresGenuineBuyerSignIn,true); assert.equal(p.billing,undefined);
+  assert.doesNotMatch(JSON.stringify(p),/payt_|mber_|sint_|PreviouslySaved/); assert.equal(savedCalls(),0);
+  const consent = {accepted:true,consentVersion:CUSTOMER_UPSELLS_CONSENT_VERSION,expectedGrossMinor:'650'};
+  await assert.rejects(f.controller.accept(p.acceptance.id,p.token,{...consent,confirmationToken:'ctok_WrongMode'},customer),{code:'unknown_field'});
+  await assert.rejects(f.controller.accept(p.acceptance.id,p.token,{...consent,accepted:false},customer));
+  await assert.rejects(f.controller.accept(p.acceptance.id,p.token,consent,{merchant:true})); assert.equal(savedCalls(),0);
+  const result = await f.controller.accept(p.acceptance.id,p.token,consent,customer); assert.equal(result.acceptance.state,'succeeded');
+  await f.controller.accept(p.acceptance.id,p.token,consent,customer); await f.controller.read(p.acceptance.id,p.token,customer);
+  assert.equal(savedCalls(),1); assert.equal(f.calls.pay,0); assert.equal(f.calls.feeEvents.size,1); assert.ok(authorizationCalls()>3);
+  await assert.rejects(f.prepare(),{code:'customer_offer_changed'});
+});
+test('saved-card lost outcome and prior authorization revocation never fall back or re-charge', async () => {
+  const { f,customer,savedCalls } = savedFixture(); await f.publish(); const p = await f.prepareSaved();
+  const consent = {accepted:true,consentVersion:CUSTOMER_UPSELLS_CONSENT_VERSION,expectedGrossMinor:'650'};
+  f.controls.savedRevoked = true; await assert.rejects(f.controller.accept(p.acceptance.id,p.token,consent,customer)); assert.equal(savedCalls(),0);
+  f.controls.savedRevoked = false; f.controls.payError = true; f.controls.childReadError = true;
+  const result = await f.controller.accept(p.acceptance.id,p.token,consent,customer); assert.equal(result.acceptance.state,'unknown');
+  assert.doesNotMatch(JSON.stringify(result),/SECRET|PreviouslySaved/);
+  await f.controller.accept(p.acceptance.id,p.token,consent,customer); assert.equal(savedCalls(),1); assert.equal(f.calls.pay,0);
+  f.controls.childReadError = false; f.controls.childStatus = 'succeeded';
+  assert.equal((await f.controller.read(p.acceptance.id,p.token,customer)).acceptance.state,'succeeded'); assert.equal(savedCalls(),1);
+});
+test('saved-card mode is honestly unavailable without default shared saved-method hook and prior authorization', async () => {
+  const f = fixture(); await f.publish();
+  await assert.rejects(f.controller.prepare('post_purchase',f.originalId,f.offerId,'O'.repeat(43),{paymentMode:'saved_card'},{}),{code:'customer_saved_method_unavailable'});
+  assert.equal(f.calls.create+f.calls.pay,0);
+  const p = await f.prepare(); assert.equal(p.trueOneClick,false); assert.equal(p.paymentMode,'confirmation_token');
 });

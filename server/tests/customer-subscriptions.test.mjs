@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { createCustomerSubscriptions, customerSubscriptionTerms, matchesCustomerSubscriptionsPublic,
   customerSubscriptionsSchemaReady, createCustomerSubscriptionProvider, CustomerSubscriptionPaymentAdapter } from '../src/customer-subscriptions.js';
+import { discountedGoodsMinor, offerDiscountBasisPoints } from '../src/shopper-offer-pricing.js';
 import { CUSTOMER_SUBSCRIPTION_SCOPES } from '../src/customer-subscriptions-provider.js';
 import { errorResponse } from '../src/security.js';
 import { WhopProvider, API_VERSION_DATE } from '../../fee-service/src/whop.js';
@@ -66,36 +67,46 @@ class Ledger {
   async review(id, issue) { const a = this.attempts.get(id); Object.assign(a, { status: 'review', issue }); this.store.fee_review_required = true; return clone(a); }
 }
 
-function fixture() {
+function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 'exclusive', discountPercent = 0, shippingRate = '0', freeOverMinor = '0' } = {}) {
   const storeId = randomUUID(), ownerId = randomUUID(), offerId = randomUUID(), shippingId = randomUUID(), reviewId = randomUUID();
   const binding = { storeId, ownerId, shopDomain: 'synthetic-subscriptions.myshopify.com', shopId: 'gid://shopify/Shop/1',
     parentAccountId: MERCHANT_WHOP_PARENT, accountId: 'biz_SyntheticChild', email: 'test-owner@example.test', registeredCountry: 'US' };
   const appRow = { id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain, country: 'US', plan: 'premium', consent: true };
-  const input = { requestId: randomUUID(), items: [{ variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }],
+  const input = { requestId: randomUUID(), items: [{ variantId: 'gid://shopify/ProductVariant/1', quantity }],
     billing: { email: 'synthetic-buyer@example.test', name: 'Synthetic Buyer', address: { country: 'US', state: 'CA', postal_code: '94105', city: 'Test City', line1: 'SYNTHETIC NONOPERATING ADDRESS' } },
     shippingAddress: { country: 'US', state: 'CA', postal_code: '94105', city: 'Test City', line1: 'SYNTHETIC NONOPERATING ADDRESS' } };
-  const shipping = { id: shippingId, version: 1, status: 'configured', config: { currency: 'usd', zones: [{ country: 'US', rateMinor: '0', freeOverMinor: '0' }] } };
+  const shipping = { id: shippingId, version: 1, status: 'configured', config: { currency: 'usd', zones: [{ country: 'US', rateMinor: shippingRate, freeOverMinor }] } };
   const approved = { id: reviewId, store_id: storeId, owner_id: ownerId, shop_domain: binding.shopDomain, shop_id: binding.shopId,
-    account_id: binding.accountId, product_id: 'prod_Test', tax_code_id: 'ptc_Test', tax_mode: 'exclusive', allowed_variants: [input.items[0].variantId],
+    account_id: binding.accountId, product_id: 'prod_Test', tax_code_id: 'ptc_Test', tax_mode: taxMode, allowed_variants: [input.items[0].variantId],
     shipping_resource_id: shippingId, shipping_version: 1, expires_at: new Date(Date.now() + 3600000).toISOString(), approved_by: ownerId, enabled: true };
   const offer = { id: offerId, store_id: storeId, kind: 'subscription-rule', status: 'active', version: 1, config: { name: 'Synthetic Catalog Subscription',
-    cadence: 'monthly', discountPercent: 0, trialDays: 0, productId: 'gid://shopify/Product/1', priceMinor: '10000', currency: 'usd', taxMode: 'exclusive' } };
+    cadence: 'monthly', discountPercent, trialDays, productId: 'gid://shopify/Product/1', priceMinor, currency: 'usd', taxMode } };
   const checkouts = new Map(), subscriptions = new Map(), cycles = new Map(), held = new Set(), queue = [], orders = [];
   const provider = new TestProvider();
+  if (taxMode === 'inclusive') {
+    const baseQuote = provider.fixture.quote.bind(provider.fixture);
+    provider.fixture.quote = async (body, key) => { const value = await baseQuote(body, key);
+      const subtotal = BigInt(Math.round(body.variant.initial_price * 100));
+      value.total = money(subtotal); value.tax_amount = money((subtotal * 8n + 54n) / 108n); Object.assign(provider.fixture.quotes.get(value.id),value); return value; };
+  }
   const ledger = new Ledger({ id: storeId, merchant_id: ownerId, shop_domain: binding.shopDomain, account_id: binding.accountId,
     product_id: 'prod_Test', lifetime_minor: '4995000', earned_basis_points: 280 });
+  let taxExtra = 0n;
   function createCheckout(clean = input) {
     const id = randomUUID(), expiresAt = new Date(Date.now() + 600000).toISOString();
-    const catalog = { shop: { id: binding.shopId, domain: binding.shopDomain, currency: 'USD', taxesIncluded: false, taxShipping: true },
-      items: clone(clean.items), variants: [{ id: input.items[0].variantId, productId: offer.config.productId, title: 'Synthetic Product', priceMinor: '10000' }] };
+    const adjusted = discountedGoodsMinor((BigInt(priceMinor) * BigInt(quantity)).toString(), offerDiscountBasisPoints(discountPercent));
+    const goods = BigInt(adjusted.goodsMinor), shippingMinor = BigInt(freeOverMinor) > 0n && goods >= BigInt(freeOverMinor) ? 0n : BigInt(shippingRate);
+    const price = goods + shippingMinor, tax = (taxMode === 'exclusive' ? (price * 8n + 50n) / 100n : (price * 8n + 54n) / 108n) + taxExtra, gross = price + (taxMode === 'exclusive' ? tax : 0n);
+    const catalog = { shop: { id: binding.shopId, domain: binding.shopDomain, currency: 'USD', taxesIncluded: taxMode === 'inclusive', taxShipping: true },
+      items: clone(clean.items), variants: [{ id: input.items[0].variantId, productId: offer.config.productId, title: 'Synthetic Product', priceMinor }] };
     const cart = { id, storeId, ownerId, shopDomain: binding.shopDomain, shopId: binding.shopId, accountId: binding.accountId,
-      parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: '10000', grossMinor: '10800', taxMinor: '800', overrideTaxType: 'exclusive',
+      parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: price.toString(), grossMinor: gross.toString(), taxMinor: tax.toString(), overrideTaxType: taxMode,
       productId: 'prod_Test', productVerified: true, taxVerified: true, locationVerified: true, billingAddress: clean.billing.address,
       shippingAddress: clean.shippingAddress, expiresAt, reviewId };
-    const snapshot = { input: clone(clean), binding: clone(binding), review: clone(approved), catalog, config: { shipping: clone(shipping), plan: 'premium' }, cart };
+    const snapshot = { input: clone(clean), binding: clone(binding), review: clone(approved), catalog, config: { shipping: clone(shipping), plan: 'premium', ...(discountPercent > 0 ? {offerPricing:{offerId:offer.id,offerVersion:offer.version,kind:'subscription-rule',publicationId:null,productId:offer.config.productId,basisPoints:offerDiscountBasisPoints(discountPercent),resourceConfig:clone(offer.config),...adjusted}} : {}) }, cart };
     const row = { id, store_id: storeId, owner_id: ownerId, account_id: binding.accountId, shop_id: binding.shopId, product_id: 'prod_Test',
       provider: 'whop', environment: 'production', api_date: API_VERSION_DATE, parent_account_id: MERCHANT_WHOP_PARENT, payload_version: 1,
-      review_id: reviewId, price_minor: '10000', gross_minor: '10800', tax_minor: '800', tax_mode: 'exclusive', expires_at: expiresAt,
+      review_id: reviewId, price_minor: price.toString(), gross_minor: gross.toString(), tax_minor: tax.toString(), tax_mode: taxMode, expires_at: expiresAt,
       command_hash: null, snapshot_ciphertext: vault.seal(snapshot, `mulch-shopper-snapshot:${id}`) };
     for (const [domain, value] of Object.entries({ binding: snapshot.binding, review: snapshot.review, catalog, config: snapshot.config })) row[domain === 'catalog' ? 'cart_hash' : `${domain}_hash`] = snapshotMac(env.PAYLOAD_ENCRYPTION_KEY, domain, value);
     checkouts.set(id, row); return clone(row);
@@ -107,8 +118,8 @@ function fixture() {
     if (q.includes('pg_try_advisory_lock')) { rows = [{ locked: !held.has(p[0]) }]; if (rows[0].locked) held.add(p[0]); }
     else if (q.includes('pg_advisory_unlock')) held.delete(p[0]);
     else if (q.includes('to_regclass')) rows = [{ migrations: 'm', subscriptions: 's', cycles: 'c', checkouts: 'ch', attempts: 'a', fees: 'f', accounts: 'ac', completion: 'co', orders: 'o' }];
-    else if (q.includes('FROM mulch_schema_migrations')) rows = [6, 7, 8, 9].map(version => ({ version }));
-    else if (q.startsWith('SELECT DISTINCT s.id')) rows = [...subscriptions.values()].filter(s => s.state === 'active' && Date.parse(s.next_renewal_at) <= Date.now()
+    else if (q.includes('FROM mulch_schema_migrations')) rows = [6, 7, 8, 9, 21].map(version => ({ version }));
+    else if (q.startsWith('SELECT DISTINCT s.id')) rows = [...subscriptions.values()].filter(s => ['active','trialing'].includes(s.state) && Date.parse(s.next_renewal_at) <= Date.now()
       || [...cycles.values()].some(c => c.subscription_id === s.id && ['submitting', 'pending', 'unknown'].includes(c.state) && c.reconcile_count < 12)).slice(0, 5).map(s => ({ id: s.id }));
     else if (q.startsWith('SELECT s.id,c.id AS cycle_id')) {
       for (const c of cycles.values()) { const s = subscriptions.get(c.subscription_id), a = [...ledger.attempts.values()].find(a => a.command_key === `mulch-checkout-${c.checkout_id}`);
@@ -132,8 +143,8 @@ function fixture() {
     else if (q.startsWith('INSERT INTO mulch_customer_')) {
       const match = /INSERT INTO (\w+)\(([^)]+)\) VALUES\(([^)]+)\)/.exec(q); assert.ok(match, q);
       const keys = match[2].split(','), values = match[3].split(','); const row = Object.fromEntries(keys.map((k, i) => [k, values[i].startsWith('$') ? p[Number(values[i].slice(1)) - 1] : Number(values[i])]));
-      if (match[1] === 'mulch_customer_subscriptions') { row.terms = JSON.parse(row.terms); Object.assign(row, { state: 'enrolled', current_cycle: 0, next_renewal_at: null, canceled_at: null, issue: null }); subscriptions.set(row.id, row); }
-      else { Object.assign(row, { state: 'planned', reconcile_count: 0, checkout_id: row.checkout_id ?? null, submission_started_at: null, payment_id: null, attempt_id: null }); cycles.set(row.id, row); }
+      if (match[1] === 'mulch_customer_subscriptions') { row.terms = JSON.parse(row.terms); Object.assign(row, { state: row.state ?? 'enrolled', current_cycle: 0, next_renewal_at: row.next_renewal_at ?? null, canceled_at: null, issue: null }); subscriptions.set(row.id, row); }
+      else { Object.assign(row, { state: row.state ?? 'planned', reconcile_count: 0, checkout_id: row.checkout_id ?? null, submission_started_at: null, payment_id: null, attempt_id: null }); cycles.set(row.id, row); }
       rows = [row];
     }
     else if (q.startsWith('UPDATE mulch_shopper_checkouts')) { const c = checkouts.get(p[0]); if (!c.command_hash) Object.assign(c, { engine_input_ciphertext: p[1], command_hash: p[2] }); }
@@ -155,7 +166,7 @@ function fixture() {
       else if (q.includes("state='failed'")) { if (!['canceled', 'failed', 'review'].includes(s.state)) Object.assign(s, { state: 'failed', issue: 'payment_failed', next_renewal_at: null }); }
       else if (q.includes("state='canceled'")) Object.assign(s, { state: 'canceled', next_renewal_at: null });
       else if (q.includes('state=$2')) { s.state = p[1]; s.next_renewal_at = null; if (p[2]) s.canceled_at ??= new Date().toISOString(); }
-      else if (q.includes('current_cycle=$2')) s.current_cycle = p[1];
+      else if (q.includes('current_cycle=$2')) { s.current_cycle = p[1]; if (q.includes("WHEN state='trialing'") && s.state === 'trialing') s.state = 'active'; }
       else assert.fail(q);
     } else assert.fail(`Unmocked SQL: ${q}`);
     return { rows: clone(rows), rowCount: rows.length };
@@ -171,8 +182,8 @@ function fixture() {
     if (!access) throw new FeeError('subscription_required', 'Synthetic expired lease', 402);
     const expiresAt = Date.now() + 24000;
     const count = { reads: 0 }; nativeCounts.push(count);
-    const native = { shop: binding.shopDomain, shopId: binding.shopId, deadline: expiresAt, async read() { assert.ok(++count.reads <= 16, 'Preserve existing sixteen-read capability budget'); return { shop: { id: binding.shopId, myshopifyDomain: binding.shopDomain, currencyCode: 'USD', taxesIncluded: false, taxShipping: true },
-      nodes: [{ __typename: 'ProductVariant', id: input.items[0].variantId, price: '100.00', taxable: true, requiresComponents: false, inventoryItem: { requiresShipping: true },
+    const native = { shop: binding.shopDomain, shopId: binding.shopId, deadline: expiresAt, async read() { assert.ok(++count.reads <= 16, 'Preserve existing sixteen-read capability budget'); return { shop: { id: binding.shopId, myshopifyDomain: binding.shopDomain, currencyCode: 'USD', taxesIncluded: taxMode === 'inclusive', taxShipping: true },
+      nodes: [{ __typename: 'ProductVariant', id: input.items[0].variantId, price: `${BigInt(priceMinor)/100n}.${String(BigInt(priceMinor)%100n).padStart(2,'0')}`, taxable: true, requiresComponents: false, inventoryItem: { requiresShipping: true },
         product: { id: offer.config.productId, title: 'Synthetic Product', status: 'ACTIVE', requiresSellingPlan: false, sellingPlanGroups: { nodes: [] } } }] }; } };
     const c = { row: clone(appRow), binding: { ...binding, expiresAt }, native }; c.assertCurrent = async () => { if (!access) throw new FeeError('subscription_required', 'Synthetic expired lease', 402); await native.read('query Identity'); return c; }; return c;
   }
@@ -184,6 +195,10 @@ function fixture() {
     productId: 'prod_Test', reference: `shopper-review:${cart.reviewId}`, expiresAt: approved.expires_at }; } };
   const shopperCheckout = { configured: true, async rateLimit() {}, async authorize(id, token) { if (token !== 'SYNTHETIC_BUYER_CAPABILITY' || !checkouts.has(id)) throw new FeeError('not_found', 'Synthetic capability missing', 404); return clone(checkouts.get(id)); },
     async create(_storeId, clean) { assert.equal(authorityActive, false, 'Concrete creator must acquire its own nonreentrant Shopify lock'); const old = [...checkouts.values()].find(c => openOrderSnapshot(c, env.PAYLOAD_ENCRYPTION_KEY).input.requestId === clean.requestId); return { id: old?.id ?? createCheckout(clean).id }; },
+    async createWithOffer(storeId, clean, selector) {
+      if (selector.offerId !== offer.id || selector.offerVersion !== offer.version || offer.status !== 'active') throw new FeeError('shopper_offer_changed', 'Synthetic changed publication',409);
+      assert.deepEqual(Object.keys(selector).sort(), ['offerId','offerVersion']); return this.create(storeId,clean);
+    },
     async pay(id, _token, value) { assert.equal(authorityActive, false, 'Concrete payer must acquire its own nonreentrant Shopify lock'); const row = checkouts.get(id), snapshot = openOrderSnapshot(row, env.PAYLOAD_ENCRYPTION_KEY);
       const intent = { credential: value.confirmationToken, orderReference: `mulch-checkout:${id}`, priceMinor: snapshot.cart.priceMinor,
         expectedGrossMinor: snapshot.cart.grossMinor, expectedTaxMinor: snapshot.cart.taxMinor, taxTreatment: snapshot.cart.overrideTaxType,
@@ -199,7 +214,8 @@ function fixture() {
   const controller = createCustomerSubscriptions(options);
   const req = { headers: { 'x-mulch-checkout-token': 'SYNTHETIC_BUYER_CAPABILITY' } };
   const terms = customerSubscriptionTerms(offer, initial, openOrderSnapshot(initial, env.PAYLOAD_ENCRYPTION_KEY));
-  return { options, controller, provider, ledger, pool, appRow, binding, offer, initial, req, subscriptions, cycles, checkouts, orders, queue, terms, nativeCounts,
+  return { options, controller, provider, ledger, pool, appRow, binding, offer, initial, req, subscriptions, cycles, checkouts, orders, queue, terms, nativeCounts, approved,
+    setTaxExtra(v) { taxExtra = BigInt(v); },
     setCustomer(v) { customerSubject = v; }, setSetup(v) { setupSubject = v; }, setScopes(v) { scopes = v; }, setAccess(v) { access = v; } };
 }
 async function http(f, work) {
@@ -234,9 +250,9 @@ test('public matcher is limited to supported namespace paths', () => {
 test('missing optional schema fails closed without selecting subscription tables', async () => {
   let queries = 0; assert.equal(await customerSubscriptionsSchemaReady({ async query(sql) { queries++; assert.ok(sql.includes('to_regclass')); return { rows: [{}] }; } }), false); assert.equal(queries, 1);
 });
-test('terms are immutable exact catalog money with no trial, discounts or fake native renewal claim', () => {
+test('terms preserve exact catalog money and explicitly reject unbound discounts or price mismatches', () => {
   const f = fixture(); assert.equal(f.terms.grossMinor, '10800'); assert.equal(f.terms.billingPeriodDays, 30); assert.equal(f.terms.failedPaymentRetries, false);
-  for (const change of [{ discountPercent: 5 }, { trialDays: 7 }, { priceMinor: '9000' }]) { const offer = clone(f.offer); Object.assign(offer.config, change); assert.throws(() => customerSubscriptionTerms(offer, f.initial, openOrderSnapshot(f.initial, env.PAYLOAD_ENCRYPTION_KEY))); }
+  for (const change of [{ discountPercent: 5 }, { priceMinor: '9000' }]) { const offer = clone(f.offer); Object.assign(offer.config, change); assert.throws(() => customerSubscriptionTerms(offer, f.initial, openOrderSnapshot(f.initial, env.PAYLOAD_ENCRYPTION_KEY))); }
 });
 test('real shared engine enrolls, verifies initial payment/order and charges whole crossing renewal at lower rate', async () => {
   const f = fixture(); await http(f, async request => {
@@ -429,4 +445,203 @@ test('public pause cannot undo an in-flight cancellation or invent new renewal a
     const payment = [...f.provider.fixture.payments.values()][0]; payment.status = 'paid'; payment.paid_at = new Date().toISOString();
     assert.equal((await f.controller.processSubscription(id)).state, 'canceled'); assert.equal(f.orders.length, 1);
   });
+});
+
+// Deterministic application clock only; no waiting, scheduler setup or native IO.
+async function withCycleClock(f, id, work, offset = 1000) {
+  const original = Date.now, due = Date.parse(f.subscriptions.get(id).next_renewal_at);
+  Date.now = () => due + offset;
+  f.approved.expires_at = new Date(Date.now() + 3600000).toISOString();
+  try { return await work(); } finally { Date.now = original; }
+}
+test('trial enrollment creates no payment, no fake paid cycle/order and does not reuse expired entry pricing', async () => {
+  const f = fixture({ trialDays: 7 }); await http(f, async request => {
+    const { id } = await enroll(f, request), row = f.subscriptions.get(id), first = [...f.cycles.values()][0];
+    assert.equal(row.state, 'trialing'); assert.equal(first.state, 'trial');
+    assert.equal(first.checkout_id, null); assert.equal(first.payment_id, null); assert.equal(first.attempt_id, null);
+    assert.equal(Date.parse(row.trial_ends_at) - Date.parse(row.accepted_at), 7 * 86400000);
+    assert.equal(f.provider.fixture.paymentCalls.length, 0); assert.equal(f.ledger.attempts.size, 0); assert.equal(f.orders.length, 0);
+    const start = await request(`/api/customer-subscriptions/${id}/start`, { method: 'POST', body: { confirmationToken: 'ctok_NeverUsed' } });
+    assert.equal(start.data.state, 'trialing'); await f.controller.drain(); assert.equal(f.provider.fixture.paymentCalls.length, 0);
+    // Original short lease is naturally expired under the advanced trial clock.
+    await withCycleClock(f, id, async () => {
+      const result = await f.controller.processSubscription(id); assert.equal(result.state, 'active', JSON.stringify(result));
+      assert.equal(result.currentCycle, 1); assert.equal(f.orders.length, 1); assert.equal(f.provider.fixture.paymentCalls.length, 1);
+      const paid = [...f.cycles.values()].find(c => c.cycle_number === 1);
+      assert.equal(paid.state, 'paid'); assert.notEqual(paid.checkout_id, f.initial.id);
+      assert.equal(Date.parse(result.nextRenewalAt), Date.parse(row.trial_ends_at) + 30 * 86400000);
+      assert.equal(f.provider.fixture.paymentCalls[0].body.off_session, true); assert.equal(first.state, 'trial');
+      await f.controller.processSubscription(id); assert.equal(f.provider.fixture.paymentCalls.length, 1);
+    });
+  });
+});
+test('trial first charge and renewal use real tax-inclusive gross tiers and exact fee rounding for reviewed quantity', async () => {
+  for (const taxMode of ['exclusive','inclusive']) {
+    const f = fixture({ trialDays: 2, priceMinor: '201', quantity: 3, taxMode }); await http(f, async request => {
+      const { id } = await enroll(f, request); assert.equal(f.terms.quantity, 3); assert.equal(f.terms.goodsMinor, '603');
+      f.ledger.store.lifetime_minor = '4999900';
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id); assert.equal(result.state, 'active', JSON.stringify(result));
+        const first = [...f.ledger.attempts.values()][0]; assert.equal(first.basis_points, 150);
+        assert.equal(first.gross_minor, taxMode === 'exclusive' ? '651' : '603');
+        assert.equal(first.tax_minor, taxMode === 'exclusive' ? '48' : '45'); assert.equal(first.fee_minor, taxMode === 'exclusive' ? '10' : '9');
+      });
+      f.ledger.store.lifetime_minor = '24999950';
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id); assert.equal(result.currentCycle, 2, JSON.stringify(result));
+        const renewal = [...f.ledger.attempts.values()][1]; assert.equal(renewal.basis_points, 50); assert.equal(renewal.fee_minor, '3');
+        assert.equal(f.orders.length, 2); assert.equal(f.orders[0].payload.order.lineItems[0].quantity, 3);
+        assert.equal(f.orders[0].payload.order.transactions[0].amountSet.shopMoney.amount, taxMode === 'exclusive' ? '6.51' : '6.03');
+      });
+    });
+  }
+});
+test('trial pause or cancel stops expiry collection and never creates orders or charges', async () => {
+  for (const action of ['pause','cancel']) {
+    const f = fixture({ trialDays: 3 }); await http(f, async request => {
+      const { id } = await enroll(f, request), due = f.subscriptions.get(id).next_renewal_at;
+      const result = await request(`/api/customer-subscriptions/${id}/${action}`, { method: 'POST', body: { confirmed: true } });
+      assert.equal(result.data.state, action === 'pause' ? 'paused' : 'canceled');
+      const original = Date.now; Date.now = () => Date.parse(due) + 1000;
+      try { await f.controller.processSubscription(id); await f.controller.drain(); } finally { Date.now = original; }
+      assert.equal(f.provider.fixture.paymentCalls.length, 0); assert.equal(f.orders.length, 0); assert.equal(f.cycles.size, 1);
+    });
+  }
+});
+test('declined or unknown first post-trial submission has no duplicate charge/order and no dunning', async () => {
+  for (const scenario of ['decline','unknown']) {
+    const f = fixture({ trialDays: 1 }); await http(f, async request => {
+      const { id } = await enroll(f, request);
+      if (scenario === 'unknown') f.provider.fixture.failOnce = true;
+      else { const original = f.provider.createPayment.bind(f.provider); f.provider.createPayment = async (...args) => {
+        const payment = await original(...args); payment.status = 'uncollectible'; payment.paid_at = null; return payment;
+      }; }
+      await withCycleClock(f, id, async () => {
+        await f.controller.processSubscription(id);
+        for (let i = 0; i < 15; i++) await f.controller.processSubscription(id);
+        assert.equal(f.subscriptions.get(id).state, scenario === 'decline' ? 'failed' : 'review');
+        assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(f.orders.length, 0); assert.equal(f.ledger.captures, 0);
+      });
+    });
+  }
+});
+test('changed tax or expired trial window requires review before the first real payment', async () => {
+  for (const scenario of ['tax','late']) {
+    const f = fixture({ trialDays: 1 }); await http(f, async request => {
+      const { id } = await enroll(f, request); if (scenario === 'tax') f.setTaxExtra(1);
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id);
+        assert.equal(result.state, 'review'); assert.equal(result.issue, scenario === 'tax' ? 'renewal_terms_changed' : 'missed_renewal_window');
+        assert.equal(f.provider.fixture.paymentCalls.length, 0); assert.equal(f.orders.length, 0);
+      }, scenario === 'late' ? 2 * 86400000 : 1000);
+    });
+  }
+});
+test('offer terms require exact aggregate discounted snapshot proof and reject mixed carts', () => {
+  const f = fixture({ priceMinor: '201', quantity: 3 }), snapshot = openOrderSnapshot(f.initial, env.PAYLOAD_ENCRYPTION_KEY);
+  const offer = clone(f.offer); offer.config.discountPercent = 50;
+  assert.throws(() => customerSubscriptionTerms(offer, f.initial, snapshot), e => e.code === 'customer_subscription_discount_checkout_required');
+  // The common contract owns snapshot encryption/native verification. This pure
+  // terms fixture is not a native or complete discounted-order proof.
+  snapshot.input.items.push({variantId:'gid://shopify/ProductVariant/2',quantity:1});
+  assert.throws(() => customerSubscriptionTerms(offer, f.initial, snapshot), e => e.code === 'customer_subscription_offer_mismatch');
+});
+
+test('discounted first-cycle and renewal preserve exact aggregate rounding, tax, shipping threshold and fee tiers', async () => {
+  for (const taxMode of ['exclusive','inclusive']) {
+    const f = fixture({ priceMinor: '201', quantity: 3, discountPercent: 50, taxMode, shippingRate: '25', freeOverMinor: '500' });
+    await http(f, async request => {
+      f.ledger.store.lifetime_minor = '4999990'; const { id } = await started(f, request);
+      const row = f.subscriptions.get(id), first = [...f.ledger.attempts.values()][0];
+      assert.equal(row.terms.discountRounding, 'aggregate-discount-half-up'); assert.equal(row.terms.discountMinor, '302');
+      assert.equal(row.terms.goodsMinor, '301'); assert.equal(row.terms.shippingMinor, '25'); assert.equal(row.terms.priceMinor, '326');
+      assert.equal(first.gross_minor, taxMode === 'exclusive' ? '352' : '326'); assert.equal(first.tax_minor, taxMode === 'exclusive' ? '26' : '24');
+      assert.equal(first.basis_points, 150); assert.equal(first.fee_minor, '5');
+      const payload = f.orders[0].payload.order;
+      assert.equal(payload.discountCode.itemFixedDiscountCode.amountSet.shopMoney.amount, '3.02');
+      assert.equal(payload.lineItems[0].priceSet.shopMoney.amount, '2.01'); assert.equal(payload.lineItems[0].quantity, 3);
+      assert.equal(payload.shippingLines[0].priceSet.shopMoney.amount, '0.25');
+      assert.equal(payload.transactions[0].amountSet.shopMoney.amount, taxMode === 'exclusive' ? '3.52' : '3.26');
+      f.ledger.store.lifetime_minor = '24999990';
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id); assert.equal(result.state, 'active', JSON.stringify(result));
+        const renewal = [...f.ledger.attempts.values()][1]; assert.equal(renewal.basis_points, 50); assert.equal(renewal.fee_minor, '2');
+        assert.equal(f.orders.length, 2); assert.equal(f.provider.fixture.paymentCalls.length, 2);
+        await f.controller.processSubscription(id); assert.equal(f.provider.fixture.paymentCalls.length, 2);
+      });
+      // The original billed snapshot survives later resource edits unchanged.
+      const original = JSON.stringify(f.orders[0].payload); f.offer.version++;
+      await withCycleClock(f, id, async () => { await f.controller.processSubscription(id); });
+      assert.equal(f.provider.fixture.paymentCalls.length, 2); assert.equal(JSON.stringify(f.orders[0].payload), original);
+    });
+  }
+});
+test('discounted post-trial first real payment creates only a real discounted order after expiry', async () => {
+  const f = fixture({ trialDays: 5, discountPercent: 12.5 }); await http(f, async request => {
+    const { id } = await enroll(f, request); assert.equal(f.provider.fixture.paymentCalls.length, 0); assert.equal(f.orders.length, 0);
+    await withCycleClock(f, id, async () => {
+      const result = await f.controller.processSubscription(id); assert.equal(result.state, 'active', JSON.stringify(result));
+      assert.equal(f.orders.length, 1); assert.equal(f.orders[0].payload.order.discountCode.itemFixedDiscountCode.amountSet.shopMoney.amount, '12.50');
+      assert.equal(f.orders[0].payload.order.transactions[0].amountSet.shopMoney.amount, '94.50');
+      assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal([...f.cycles.values()][0].state, 'trial');
+    });
+  });
+});
+test('discount renewal decline or unknown outcome never creates duplicate payment/order', async () => {
+  for (const outcome of ['decline','unknown']) {
+    const f = fixture({ discountPercent: 10 }); await http(f, async request => {
+      const { id } = await started(f, request);
+      if (outcome === 'unknown') f.provider.fixture.failOnce = true;
+      else { const original = f.provider.createPayment.bind(f.provider); f.provider.createPayment = async (...args) => {
+        const payment = await original(...args); payment.status = 'uncollectible'; payment.paid_at = null; return payment;
+      }; }
+      await withCycleClock(f, id, async () => {
+        for (let i = 0; i < 15; i++) await f.controller.processSubscription(id);
+        assert.equal(f.provider.fixture.paymentCalls.length, 2); assert.equal(f.orders.length, 1);
+        assert.equal(f.subscriptions.get(id).state, outcome === 'decline' ? 'failed' : 'review');
+      });
+    });
+  }
+});
+test('trial migration protects immutable no-money receipt and exact accepted expiry', async () => {
+  const sql = await readFile(new URL('../migrations/021_subscription_offer_extensions.sql', import.meta.url), 'utf8');
+  assert.match(sql, /trial_ends_at=accepted_at/); assert.match(sql, /trialChargeMinor/); assert.match(sql, /trialCreatesOrder/);
+  assert.match(sql, /state<>'trial' OR \(cycle_number=0 AND checkout_id IS NULL/);
+  assert.match(sql, /OLD.state IN \('trial','paid','failed','review'\)/); assert.match(sql, /VALUES\(21\)/);
+  assert.doesNotMatch(sql, /GRANT |TRUNCATE |DELETE FROM|ALTER TABLE mulch_(fee|shopper)/i);
+});
+
+test('saved-card adapter rejects every zero-money trial payment before provider submission', () => {
+  const adapter = new CustomerSubscriptionPaymentAdapter({ provider: null });
+  const credential = {memberId:'mber_SyntheticBuyer',paymentMethodId:'payt_SyntheticCard',offSession:true};
+  for (const priceMinor of ['0','00','-1','0.00',0,undefined]) assert.throws(() => adapter.validateIntent({credential,priceMinor}), e => e.code === 'customer_subscription_zero_charge_forbidden');
+  assert.doesNotThrow(() => adapter.validateIntent({credential,priceMinor:'100'}));
+});
+test('trial expiry does not bypass current paid Premium authority or immutable saved-customer identity', async () => {
+  for (const denied of ['access','method']) {
+    const f = fixture({trialDays:1}); await http(f, async request => {
+      const {id}=await enroll(f,request); if (denied==='access') f.setAccess(false); else f.setSetup('user_ForeignBuyer');
+      await withCycleClock(f,id,async()=>{ await f.controller.processSubscription(id); });
+      assert.equal(f.subscriptions.get(id).state,'review'); assert.equal(f.provider.fixture.paymentCalls.length,0); assert.equal(f.orders.length,0);
+    });
+  }
+});
+
+test('trusted initial subscription pricing creates an explicit offer-bound cart without payment or enrollment', async () => {
+  const f = fixture({ discountPercent: 10 });
+  const original = clone(f.initial), requestId = randomUUID();
+  const created = await f.controller.createOfferCheckout(f.initial.id, f.offer.id, 'SYNTHETIC_BUYER_CAPABILITY', {requestId,confirmed:true});
+  assert.notEqual(created.id, f.initial.id); assert.equal(created.chargePerformed, false);
+  assert.equal(created.enrollmentPath, `/customer-subscriptions/checkouts/${created.id}/offers/${f.offer.id}`);
+  assert.deepEqual(f.checkouts.get(f.initial.id), original); assert.equal(f.provider.fixture.chargeCount, 0);
+  assert.equal(f.subscriptions.size, 0);
+});
+test('trusted initial offer pricing refuses missing explicit intent, revoked publication and submitted original payments', async () => {
+  for (const change of ['consent','revoked','submitted']) {
+    const f = fixture({discountPercent:10});
+    if(change==='revoked')f.offer.status='draft';
+    if(change==='submitted')f.checkouts.get(f.initial.id).command_hash='f'.repeat(64);
+    await assert.rejects(f.controller.createOfferCheckout(f.initial.id,f.offer.id,'SYNTHETIC_BUYER_CAPABILITY',{requestId:randomUUID(),confirmed:change!=='consent'}));
+    assert.equal(f.provider.fixture.chargeCount,0);
+  }
 });

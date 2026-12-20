@@ -7,6 +7,7 @@ function fixture() {
   return { calls, poolFactory: async () => ({ async query(sql, values) {
     calls.push({ sql, values });
     if (sql.includes('version=8')) return { rows: [{ ready: true }] };
+    if (sql.includes('WHERE version=21')) return { rows: [{ ready: true }] };
     if (sql.startsWith('SELECT name')) return { rows: values[0].map(name => ({ name, ready: true })) };
     return { rows: [] };
   }, async end() { calls.push({ end: true }); } }), readSchema: async file => `BEGIN; CREATE TABLE IF NOT EXISTS mulch_runtime_${file.slice(0,3)}(id uuid PRIMARY KEY); COMMIT;` };
@@ -35,5 +36,16 @@ test('destructive or unrelated schema text stops before any schema is submitted'
     await assert.rejects(applyProductRuntimeSchemas({ ...f, env, approved: true, readSchema: async () => sql }));
     assert.equal(f.calls.filter(call => call.sql && !call.sql.includes('version=8')).length, 0);
     assert.deepEqual(f.calls.at(-1), { end: true });
+  }
+});
+
+test('only reviewed migration21 may alter the existing subscription tables without creating a table',async()=>{
+  const sql='BEGIN; ALTER TABLE mulch_customer_subscriptions ADD COLUMN trial_ends_at timestamptz; ALTER TABLE mulch_customer_subscription_cycles ADD CONSTRAINT synthetic_test_check CHECK(true); INSERT INTO mulch_schema_migrations(version) VALUES(21) ON CONFLICT DO NOTHING; COMMIT;';
+  const f=fixture(),fallback=f.readSchema;
+  const result=await applyProductRuntimeSchemas({...f,env,approved:true,readSchema:file=>file==='021_subscription_offer_extensions.sql'?sql:fallback(file)});
+  assert.equal(result.schemas.find(s=>s.file==='021_subscription_offer_extensions.sql').tables,2);
+  for(const invalid of [sql.replace('mulch_customer_subscription_cycles','mulch_app_stores'),sql.replace('VALUES(21)','VALUES(24)')]){
+    const blocked=fixture();await assert.rejects(applyProductRuntimeSchemas({...blocked,env,approved:true,readSchema:file=>file==='021_subscription_offer_extensions.sql'?invalid:blocked.readSchema(file)}));
+    assert.equal(blocked.calls.filter(c=>c.sql?.startsWith('BEGIN')).length,0);
   }
 });

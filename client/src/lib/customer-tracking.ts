@@ -22,8 +22,12 @@ export type CustomerTrackingBrowser = {
 export type CustomerTrackingStatus = {
   implemented: boolean; nativeVerified: boolean; policyVersion: string;
   firstParty: { available: boolean; schemaReady: boolean; reason?: string };
-  destinations: { provider: 'meta' | 'google'; destinationId: string; configured: boolean; nativeVerified: boolean }[];
-  delivery: { provider: 'meta' | 'google'; state: string; count: number }[];
+  destinations: { provider: 'meta' | 'google'; destinationId: string; configured: boolean; nativeVerified: boolean;
+    issue?: string | null; protocol?: string; receiptMeaning?: string }[];
+  delivery: { provider: 'meta' | 'google'; state: string; count: number; issue?: string | null;
+    maximum_attempts?: number; last_updated_at?: string | null }[];
+  deliveryPolicy?: { unknownOutcomeReplay: false; metaMaximumAttempts: 5; googleMaximumAttempts: 1;
+    googleDestination: string; googleRevenue: string };
   receiptMeaning: string; scriptPath: string; retention: string;
 };
 export type CustomerTrackingStatistics = {
@@ -33,8 +37,59 @@ export type CustomerTrackingStatistics = {
     revenue_minor: string; fee_minor: string;
     series: { date: string; sessions: number; paid: number; revenue_minor: string }[] };
 };
-export const customerTrackingStatus = (storeId: string, requester: Requester = request) =>
-  requester<CustomerTrackingStatus>(storePath(storeId, 'customer-tracking'));
+const deliveryStates = ['pending','sending','received','rejected','unknown','cancelled','exhausted'];
+const deliveryIssues = ['consent_revoked','publication_unavailable','destination_unavailable','expired','provider_rejected','provider_unknown','provider_retry','retry_exhausted'];
+const destinationIssues = ['delivery_disabled','approval_missing','destination_invalid','credentials_unavailable'];
+export function customerTrackingDeliveryLabel(item: Pick<CustomerTrackingStatus['delivery'][number], 'provider' | 'state'>): string {
+  if (!deliveryStates.includes(item.state)) return 'Unavailable';
+  if (item.state === 'received') return item.provider === 'meta' ? 'Meta accepted the event; attribution unverified' : 'Google received HTTP request; validation and reporting unverified';
+  return ({ pending: 'Queued', sending: 'Sending', rejected: 'Rejected; not replayed', unknown: 'Outcome unknown; never replayed',
+    cancelled: 'Cancelled; not sent again', exhausted: 'Retry limit reached; not replayed' } as Record<string, string>)[item.state] ?? 'Unavailable';
+}
+export function customerTrackingIssueLabel(issue?: string | null): string {
+  if (!destinationIssues.includes(issue ?? '') && !deliveryIssues.includes(issue ?? '')) return '';
+  return ({ delivery_disabled: 'External delivery is disabled', approval_missing: 'Operator approval is missing', destination_invalid: 'Destination ID is invalid',
+    credentials_unavailable: 'Approved exact-store server credentials are unavailable', consent_revoked: 'Consent expired or revoked',
+    publication_unavailable: 'Original publication is unavailable', destination_unavailable: 'Original destination is unavailable',
+    expired: 'Provider event age limit exceeded', provider_rejected: 'Provider rejected the request', provider_unknown: 'Delivery could not be confirmed',
+    provider_retry: 'Explicit retryable Meta response', retry_exhausted: 'Maximum retry count reached' } as Record<string, string>)[issue ?? ''] ?? '';
+}
+/** Do not render arbitrary provider error text, objects or unearned native-verification flags. */
+export function parseCustomerTrackingStatus(input: unknown, storeId: string): CustomerTrackingStatus {
+  const value = input as CustomerTrackingStatus;
+  const provider = (name: unknown) => name === 'meta' || name === 'google';
+  if (!value || value.implemented !== true || value.nativeVerified !== false || value.policyVersion !== CUSTOMER_TRACKING_POLICY
+    || typeof value.firstParty?.available !== 'boolean' || typeof value.firstParty?.schemaReady !== 'boolean'
+    || value.scriptPath !== `/api/tracking/stores/${storeId}/script.js` || !Array.isArray(value.destinations) || value.destinations.length > 2
+    || !Array.isArray(value.delivery) || value.delivery.length > 128) throw new Error('Current tracking status is unavailable.');
+  const destinations = value.destinations.map(item => {
+    if (!item || !provider(item.provider) || typeof item.configured !== 'boolean' || item.nativeVerified !== false
+      || typeof item.destinationId !== 'string' || !/^[A-Za-z0-9_-]{0,100}$/.test(item.destinationId)) throw new Error('Current tracking destination is unavailable.');
+    if (item.configured && !(item.provider === 'meta' ? /^[1-9][0-9]{1,30}$/.test(item.destinationId)
+      : /^G-[A-Z0-9]{4,30}$/.test(item.destinationId))) throw new Error('Current tracking destination is unavailable.');
+    return { provider: item.provider, destinationId: item.destinationId, configured: item.configured, nativeVerified: false,
+      issue: destinationIssues.includes(item.issue ?? '') ? item.issue : item.configured ? null : 'credentials_unavailable' };
+  });
+  if (new Set(destinations.map(item => item.provider)).size !== destinations.length) throw new Error('Current tracking destination is unavailable.');
+  const delivery = value.delivery.map(item => {
+    if (!item || !provider(item.provider) || !deliveryStates.includes(item.state) || !Number.isInteger(item.count) || item.count < 0
+      || (item.maximum_attempts !== undefined && (!Number.isInteger(item.maximum_attempts) || item.maximum_attempts < 0 || item.maximum_attempts > 5))) throw new Error('Current delivery receipts are unavailable.');
+    return { provider: item.provider, state: item.state, count: item.count,
+      issue: deliveryIssues.includes(item.issue ?? '') ? item.issue : null, maximum_attempts: item.maximum_attempts,
+      last_updated_at: typeof item.last_updated_at === 'string' && Number.isFinite(Date.parse(item.last_updated_at)) ? new Date(item.last_updated_at).toISOString() : null };
+  });
+  return { implemented: true, nativeVerified: false, policyVersion: CUSTOMER_TRACKING_POLICY,
+    firstParty: { available: value.firstParty.available, schemaReady: value.firstParty.schemaReady,
+      ...(!value.firstParty.available ? { reason: 'Tracking is disabled, its exact-store authority is absent, or the required migration is not installed.' } : {}) },
+    destinations, delivery, scriptPath: value.scriptPath,
+    receiptMeaning: 'received is transport/provider acceptance, not attributed analytics reporting',
+    retention: 'Consent expires after 24 hours; no cookies, contact details or addresses are collected.',
+    deliveryPolicy: { unknownOutcomeReplay: false, metaMaximumAttempts: 5, googleMaximumAttempts: 1,
+      googleDestination: 'GA4 only; not a Google Ads conversion action',
+      googleRevenue: 'Net goods value only with verified item prices; tax-inclusive or order-discounted receipts without net allocation are count-only' } };
+}
+export const customerTrackingStatus = async (storeId: string, requester: Requester = request) =>
+  parseCustomerTrackingStatus(await requester<unknown>(storePath(storeId, 'customer-tracking')), storeId);
 export const customerTrackingStatistics = (storeId: string, period: CustomerTrackingStatistics['period'] = '30d', requester: Requester = request) =>
   requester<CustomerTrackingStatistics>(`${storePath(storeId, 'customer-tracking/statistics')}?period=${period}`);
 

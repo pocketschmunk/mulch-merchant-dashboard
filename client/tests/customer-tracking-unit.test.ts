@@ -6,7 +6,9 @@ import type { Requester } from '../src/lib/api';
 const STORE = '6de52fbb-2b1e-4ee1-95ec-497cd54d9be7';
 test('tracking helper uses existing protected merchant API requester, never a provider endpoint', async () => {
   const paths: string[] = [];
-  const requester: Requester = async <T>(path: string): Promise<T> => { paths.push(path); return {} as T; };
+  const requester: Requester = async <T>(path: string): Promise<T> => { paths.push(path); return { implemented: true, nativeVerified: false,
+    policyVersion: CUSTOMER_TRACKING_POLICY, firstParty: { available: false, schemaReady: false }, destinations: [], delivery: [],
+    scriptPath: `/api/tracking/stores/${STORE}/script.js` } as T; };
   await customerTrackingStatus(STORE, requester);
   await customerTrackingStatistics(STORE, '7d', requester);
   assert.deepEqual(paths, [`/api/stores/${STORE}/customer-tracking`, `/api/stores/${STORE}/customer-tracking/statistics?period=7d`]);

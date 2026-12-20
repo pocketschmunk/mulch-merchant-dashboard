@@ -2,8 +2,9 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { API_VERSION_DATE } from '@mulch/merchant-fees/src/whop.js';
 import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
+import { discountedGoodsMinor } from './shopper-offer-pricing.js';
 
-const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const VARIANT = /^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/;
 const canonical = value => value && typeof value === 'object' ? (Array.isArray(value) ? value.map(canonical)
   : Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))) : value;
@@ -80,6 +81,19 @@ export function openOrderSnapshot(row, key) {
       check(variants.length === 1 && review.allowed_variants.includes(item.variantId));
       check(cents(variants[0].priceMinor) > 0n); goods += cents(variants[0].priceMinor) * BigInt(item.quantity);
     }
+    let discountMinor = '0';
+    if (config.offerPricing) {
+      const pricing = config.offerPricing;
+      check(UUID.test(pricing.offerId) && Number.isSafeInteger(pricing.offerVersion) && pricing.offerVersion > 0
+        && ['subscription-rule','offer'].includes(pricing.kind) && Number.isSafeInteger(pricing.basisPoints)
+        && pricing.basisPoints >= 0 && pricing.basisPoints <= 10000);
+      check(catalog.variants.filter(v => input.items.some(i => i.variantId === v.id)).every(v => v.productId === pricing.productId));
+      const adjusted = discountedGoodsMinor(goods.toString(), pricing.basisPoints);
+      check(adjusted.originalGoodsMinor === pricing.originalGoodsMinor && adjusted.discountMinor === pricing.discountMinor
+        && adjusted.goodsMinor === pricing.goodsMinor);
+      discountMinor = adjusted.discountMinor;
+      goods = cents(adjusted.goodsMinor);
+    }
     const shipping = config.shipping;
     check(shipping.id === review.shipping_resource_id && shipping.version === review.shipping_version && shipping.config.currency === 'usd');
     const zones = shipping.config.zones.filter(z => z.country === input.shippingAddress.country); check(zones.length === 1);
@@ -93,7 +107,7 @@ export function openOrderSnapshot(row, key) {
       && typeof input.billing.email === 'string' && input.billing.email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.billing.email)
       && !/[\p{Cc}\p{Cf}]/u.test(input.billing.name + input.billing.email));
     validAddress(input.billing.address); validAddress(input.shippingAddress);
-    return { ...snapshot, goodsMinor: goods.toString(), shippingMinor: shippingMinor.toString() };
+    return { ...snapshot, goodsMinor: goods.toString(), discountMinor, shippingMinor: shippingMinor.toString() };
   } catch { throw orderIssue('snapshot_mismatch'); }
 }
 /** Required Decimal rate is the aggregate effective rate, not a jurisdiction claim. */
@@ -107,6 +121,7 @@ export function buildShopperOrderPayload(row, attempt, snapshot) {
   const tax = cents(cart.taxMinor), price = cents(cart.priceMinor);
   const attrs = { mulch_checkout_id:row.id,mulch_attempt_id:attempt.id,mulch_payment_id:attempt.payment_id,
     mulch_store_id:row.store_id,mulch_account_id:row.account_id,mulch_shop_id:row.shop_id,mulch_quote_id:attempt.quote_id };
+  const discount = cents(snapshot.discountMinor ?? '0');
   return { order: {
     currency:'USD', presentmentCurrency:'USD', test:false, sourceIdentifier:`mulch-checkout:${row.id}`,
     tags:[checkoutTag(row.id)], customAttributes:Object.entries(attrs).map(([key,value]) => ({key,value})),
@@ -114,6 +129,8 @@ export function buildShopperOrderPayload(row, attempt, snapshot) {
     shippingAddress:address(input.shippingAddress,input.billing.name), taxesIncluded:row.tax_mode === 'inclusive',
     lineItems:input.items.map(item => ({variantId:item.variantId,quantity:item.quantity,requiresShipping:true,taxable:true,
       priceSet:money(catalog.variants.find(v => v.id === item.variantId).priceMinor)})),
+    ...(discount > 0n ? { discountCode: { itemFixedDiscountCode: { code: `Mulch-${snapshot.config.offerPricing.offerId}-v${snapshot.config.offerPricing.offerVersion}`,
+      amountSet: money(discount.toString()) } } } : {}),
     shippingLines:[{title:'Shipping',code:'mulch-frozen-shipping',priceSet:money(shippingMinor)}],
     taxLines:tax === 0n ? [] : [{title:'Captured tax',rate:effectiveRate(tax,price - (row.tax_mode === 'inclusive' ? tax : 0n)),priceSet:money(cart.taxMinor)}],
     transactions:[{kind:'SALE',status:'SUCCESS',gateway:'Whop',authorizationCode:attempt.payment_id,test:false,
@@ -161,8 +178,9 @@ export function verifyNativeOrder(order, payload) {
       check(supplied.countryCodeV2 === target.countryCode, 'native_proof_mismatch');
     }
     const gross = nativeCents(expected.transactions[0].amountSet), tax = expected.taxLines.reduce((sum,t) => sum + nativeCents(t.priceSet),0n);
+    const discount = expected.discountCode?.itemFixedDiscountCode ? nativeCents(expected.discountCode.itemFixedDiscountCode.amountSet) : 0n;
     for (const [field,amount] of Object.entries({totalPriceSet:gross,currentTotalPriceSet:gross,totalTaxSet:tax,currentTotalTaxSet:tax,
-      totalDiscountsSet:0n,totalOutstandingSet:0n,totalReceivedSet:gross,totalRefundedSet:0n})) check(nativeCents(order[field]) === amount, 'native_proof_mismatch');
+      totalDiscountsSet:discount,totalOutstandingSet:0n,totalReceivedSet:gross,totalRefundedSet:0n})) check(nativeCents(order[field]) === amount, 'native_proof_mismatch');
     check(order.lineItems?.pageInfo?.hasNextPage === false && Array.isArray(order.lineItems.nodes)
       && order.lineItems.nodes.length === expected.lineItems.length, 'native_proof_mismatch');
     for (const line of expected.lineItems) {

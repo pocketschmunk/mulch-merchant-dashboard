@@ -5,7 +5,9 @@ export const RUNTIME_SCHEMAS = Object.freeze([
   '009_customer_subscriptions.sql', '010_customer_portal.sql', '011_customer_upsells.sql',
   '012_customer_engagement.sql', '013_customer_tracking.sql', '014_customer_refunds.sql',
   '015_checkout_domains.sql', '016_merchant_ai_mcp.sql', '017_customer_whop_auth.sql',
-  '018_customer_subscription_portal_changes.sql', '019_customer_portal_whop_auth.sql'
+  '018_customer_subscription_portal_changes.sql', '019_customer_portal_whop_auth.sql',
+  '020_customer_portal_updates.sql', '021_subscription_offer_extensions.sql',
+  '022_customer_offer_extensions.sql', '023_customer_refund_reconciliation.sql'
 ]);
 const SERVICE = 'srv-dc3mffl9el5s738v1960';
 const ORIGIN = 'https://mulch-merchant-dashboard.onrender.com';
@@ -27,6 +29,12 @@ export async function applyProductRuntimeSchemas({ env = process.env, approved =
     for (const file of RUNTIME_SCHEMAS) {
       const sql = await readSchema(file);
       const tables = [...sql.matchAll(/CREATE TABLE\s+(?:IF NOT EXISTS\s+)?([a-z][a-z0-9_]*)/gi)].map(match => match[1]);
+      if (file === '021_subscription_offer_extensions.sql' && tables.length === 0) {
+        const changed = [...new Set([...sql.matchAll(/ALTER TABLE\s+([a-z][a-z0-9_]*)/gi)].map(match => match[1]))];
+        if (changed.length !== 2 || !changed.includes('mulch_customer_subscriptions') || !changed.includes('mulch_customer_subscription_cycles')
+          || !/INSERT INTO mulch_schema_migrations\(version\) VALUES\(21\)/.test(sql)) stopped();
+        tables.push(...changed);
+      }
       if (!tables.length || tables.some(name => !name.startsWith('mulch_')) || /\b(?:DROP\s+(?:TABLE|SCHEMA|DATABASE)|TRUNCATE\b|DELETE\s+FROM\s+mulch_)/i.test(sql)) stopped();
       schemas.push({ file, sql, tables });
     }
@@ -36,6 +44,13 @@ export async function applyProductRuntimeSchemas({ env = process.env, approved =
       const names = schema.tables.map(name => 'public.' + name);
       const structures = await pool.query('SELECT name,to_regclass(name) IS NOT NULL AS ready FROM unnest($1::text[]) AS name', [names]);
       if (structures.rows.length !== names.length || structures.rows.some(row => row.ready !== true)) stopped();
+      if (schema.file === '021_subscription_offer_extensions.sql') {
+        const trial = await pool.query(`SELECT EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=21)
+          AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public'
+            AND table_name='mulch_customer_subscriptions' AND column_name='trial_ends_at'
+            AND data_type='timestamp with time zone') AS ready`);
+        if (trial.rows[0]?.ready !== true) stopped();
+      }
       results.push({ file: schema.file, tables: names.length, installed: true });
     }
     return { serviceId: SERVICE, installed: true, schemas: results, providerOperations: 0, financialActivation: false };

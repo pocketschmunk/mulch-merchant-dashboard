@@ -14,7 +14,7 @@ function SubscriptionPriceReview({ preview }: { preview: SubscriptionPreview }) 
   return <>
     <div className="data-row"><span>Base product price · USD</span><strong>{money(preview.basePriceMinor)}</strong></div>
     <div className="data-row"><span>Subscription discount per charge</span><span>{money((BigInt(preview.basePriceMinor) - BigInt(preview.renewalPriceMinor)).toString())}</span></div>
-    <div className="data-row"><span>First charge · no trial</span><strong>{money(preview.firstChargeMinor)}</strong></div>
+    <div className="data-row"><span>First charge{preview.trialDays > 0 ? ` · after ${preview.trialDays}-day trial` : ' · no trial'}</span><strong>{money(preview.firstChargeMinor)}</strong></div>
     <div className="data-row"><span>Renewal · Every {preview.billingPeriodDays} days</span><strong>{money(preview.renewalPriceMinor)}</strong></div>
     <div className="data-row"><span>Additional initial charge</span><span>$0.00</span></div>
     <p className="fine-print">{preview.taxMode === 'exclusive'
@@ -33,12 +33,11 @@ export function SubscriptionSetupPanel({ setup, draft, selected, busy = false, e
 }) {
   const products = activeSubscriptionProducts(setup?.products ?? []);
   const validation = validateSubscriptionDraft(draft, setup?.products ?? []);
-  const legacyTrial = draft.trialDays !== 0;
   const blocked = conflict || reloadRequired;
   const change = <K extends keyof SubscriptionDraft>(key: K, value: SubscriptionDraft[K]) => onDraftChange?.({ ...draft, [key]: value });
   return <div className="stack">
     <Panel title="Subscriber setup" action={<button type="button" className="button small" disabled={busy} onClick={onReload}>Refresh saved setup</button>}>
-      <Notice>Subscriber setup saves draft offers only. It does not enroll subscribers, charge customers or create a Whop plan yet. Live enrollment remains off.</Notice>
+      <Notice>Subscriber setup saves draft offers only. Saving does not enroll subscribers, charge customers or create an automatic Whop membership. Live enrollment remains off in this draft view; publish an exact version through Customer operations.</Notice>
       <p className="muted">Refresh saved setup reads the database only and discards unsaved edits. It does not sync Shopify, check Whop or create provider resources.</p>
       {error && <Notice error>{error}</Notice>}
       {message && <Notice>{message}</Notice>}
@@ -57,8 +56,8 @@ export function SubscriptionSetupPanel({ setup, draft, selected, busy = false, e
         <div className="data-row"><span>Whop merchant account</span><Badge tone={setup.whop.accountCreated ? 'blue' : 'warn'}>{setup.whop.accountCreated ? 'Account created' : 'Not connected'}</Badge></div>
         <div className="data-row"><span>Saved Whop verification status</span><Badge>{setup.whop.verificationApproved ? 'Approval recorded' : 'Not approved'}</Badge></div>
         <p className="fine-print">Saved account state: {setup.whop.state}. These are database records, not a fresh provider check or approval to accept subscriptions.</p>
-        <div className="data-row"><span>Whop native plan ID</span><Badge>Not linked yet</Badge></div>
-        <div className="data-row"><span>Subscriber enrollment</span><Badge tone="warn">Off · draft only</Badge></div>
+        <div className="data-row"><span>Collection architecture</span><Badge>Controlled per-cycle · no native membership</Badge></div>
+        <div className="data-row"><span>Subscriber enrollment in this view</span><Badge tone="warn">Off · draft only</Badge></div>
         <div className="row wrap">
           <a className="button small" href="/dashboard/settings/shopify">Open Store &amp; Shopify</a>
           <a className="button small" href="/dashboard/settings/payments">Open Payments settings</a>
@@ -76,9 +75,8 @@ export function SubscriptionSetupPanel({ setup, draft, selected, busy = false, e
               <button type="button" className="button small" disabled={busy || blocked} onClick={() => onEdit?.(offer)}>Edit offer</button>
             </div>
             {offer.issues.length > 0 && <Notice error><strong>Saved offer needs edits</strong><ul>{offer.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul></Notice>}
-            {typeof offer.item.config.trialDays === 'number' && offer.item.config.trialDays > 0 && <Notice>Legacy trial: {offer.item.config.trialDays} days. Trials are unsupported in this first recipe. Edit the offer and explicitly remove the trial before saving; this saved offer is not live.</Notice>}
-            {offer.preview ? <SubscriptionPriceReview preview={offer.preview} /> : <p className="fine-print">No supported pricing preview is available. Edit this legacy offer to complete the current no-trial USD recipe.</p>}
-            <p className="fine-print">Whop native plan ID: Not linked yet. No subscriber enrollment or charges.</p>
+            {offer.preview ? <SubscriptionPriceReview preview={offer.preview} /> : <p className="fine-print">No pricing preview is available. Complete the USD price, tax and bounded trial terms.</p>}
+            <p className="fine-print">Published offers require exact reviewed Shopify pricing and genuine saved-card consent. Saving alone does not publish or charge.</p>
           </div>)}
         </div>}
       </Panel>
@@ -88,7 +86,7 @@ export function SubscriptionSetupPanel({ setup, draft, selected, busy = false, e
             <h3>1. Product</h3>
             <div className="form-grid">
               <Field label="Offer title" hint="Internal name for this saved draft."><input required maxLength={100} value={draft.title} onChange={event => change('title', event.target.value)} /></Field>
-              <Field label="Subscription name" hint="The name customers would see in a future subscription flow."><input required maxLength={100} value={draft.name} onChange={event => change('name', event.target.value)} /></Field>
+              <Field label="Subscription name" hint="The name customers see in published recurring terms."><input required maxLength={100} value={draft.name} onChange={event => change('name', event.target.value)} /></Field>
               <div className="span-all"><Field label="Shopify product" hint="Choose a real ACTIVE product imported for this store. Product IDs cannot be entered manually.">
                 <select required value={products.some(product => product.id === draft.productId) ? draft.productId : ''} onChange={event => change('productId', event.target.value)}>
                   <option value="">Select an ACTIVE product</option>{products.map(product => <option key={product.id} value={product.id}>{product.title}</option>)}
@@ -106,13 +104,11 @@ export function SubscriptionSetupPanel({ setup, draft, selected, busy = false, e
             </div>
             <hr /><h3>3. Cadence</h3>
             <Field label="Time between charges" hint="Fixed-day billing periods, not calendar-month or calendar-quarter promises."><select required value={draft.cadence} onChange={event => change('cadence', event.target.value)}>{!subscriptionCadences.some(item => item.value === draft.cadence) && <option value={draft.cadence}>Choose a billing period</option>}{subscriptionCadences.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}</select></Field>
-            {legacyTrial ? <Notice error>Trials are unsupported in this first recipe. This legacy offer {draft.trialDays === null ? 'has an unsupported or missing trial setting' : `has a ${draft.trialDays}-day trial`}. It has not been silently removed.
-              <label className="check-field"><input type="checkbox" checked={false} onChange={event => { if (event.target.checked) change('trialDays', 0); }} />Explicitly remove the legacy trial and use 0 trial days</label>
-            </Notice> : <p className="fine-print">Trial days: 0. No free trial and no additional first charge. The first charge equals the renewal charge; the additional Whop initial-price amount would be $0.00.</p>}
+            <Field label="Free trial days" hint="Whole days from 0 to 90. A trial saves a consented card but creates no payment or paid order; first real collection uses fresh pricing after expiry."><input type="text" inputMode="numeric" maxLength={2} value={draft.trialDays ?? ''} onChange={event => change('trialDays', /^(0|[1-9][0-9]?)$/.test(event.target.value) ? Number(event.target.value) : null)} /></Field>
           </fieldset>
           <div><h3>4. Review</h3>
             {validation.preview ? <SubscriptionPriceReview preview={validation.preview} /> : <Notice>{validation.error}</Notice>}
-            <p className="fine-print">Proposed cancellation terms: cancel future renewals at the end of the paid period. Contact the merchant about refunds; no self-service refunds or pause option are available in this recipe. These are draft terms, not a live customer portal.</p>
+            <p className="fine-print">Proposed cancellation terms: cancel future renewals at the end of the paid period. Contact the merchant about refunds; no self-service refunds or failed-payment retries. The separate customer portal can stop future renewals or pause eligible schedules. These are draft terms, not live payment approval.</p>
             <div className="data-row"><span>Whop native plan ID</span><span>Not linked yet</span></div>
           </div>
           <div className="row wrap form-footer"><button type="submit" className="button primary" disabled={busy || blocked || validation.error !== null}>{busy ? 'Saving offer…' : 'Save offer'}</button>

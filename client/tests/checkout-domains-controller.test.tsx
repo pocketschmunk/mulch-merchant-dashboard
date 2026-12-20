@@ -51,7 +51,7 @@ test('expired verification or failed refresh does not render a live checkout lin
     verificationExpiresAt: new Date(Date.now() - 60000).toISOString(), checkoutUrl: `${origin}/checkout`, ssl: { healthy: true, validFrom: new Date(0).toISOString(), expiresAt: new Date(Date.now() + 86400000).toISOString() } } };
   assert.equal(checkoutDomainIsCurrent(expired), false);
   assert.doesNotMatch(renderToStaticMarkup(<CheckoutDomainsPanel status={expired} />), /Open verified checkout domain/);
-  const live = { ...expired, domain: { ...expired.domain, verificationExpiresAt: new Date(Date.now() + 300000).toISOString() } };
+  const live = { ...expired, domain: { ...expired.domain, lastCheckedAt: new Date().toISOString(), verificationExpiresAt: new Date(Date.now() + 299000).toISOString() } };
   assert.equal(checkoutDomainIsCurrent(live), true);
   assert.match(renderToStaticMarkup(<CheckoutDomainsPanel status={live} />), /Open verified checkout domain/);
   assert.doesNotMatch(renderToStaticMarkup(<CheckoutDomainsPanel status={live} error="Failed status request" />), /Open verified checkout domain/);
@@ -87,4 +87,60 @@ test('domain shopper adapter reuses existing validators, never stores credential
   const foreign = createCheckoutDomainShopperApi({ fetcher: async () => Response.json({ storeId: domainId, hostname,
     buyerPolicyVersion: CHECKOUT_DOMAIN_BUYER_POLICY }), origin });
   await assert.rejects(foreign.store(storeId, signal));
+});
+
+test('disabled unclaimed domain page shows exact-service read-key and hostname requirements without implying native readiness', () => {
+  const status = parseCheckoutDomainsStatus({ ...value, configured: false, domain: null,
+    configuration: { readOnly: true, hostnameRequired: true, hostnameRule: 'PRIVATE_PROVIDER_INSTRUCTIONS',
+      requirements: ['runtime_disabled', 'separate_render_read_key_required', 'exact_service_key_pin_required', 'read_only_key_confirmation_required'] } }, storeId);
+  const html = renderToStaticMarkup(<CheckoutDomainsPanel status={status} csrfAvailable onClaim={() => {}} />);
+  assert.match(html, /Operator configuration required/); assert.match(html, /separate workspace-scoped Render key/);
+  assert.match(html, /not expose a per-service key-scope proof/); assert.match(html, /checkout.your-store-domain.com/);
+  assert.match(html, /example is not a verified hostname/); assert.match(html, /customer account hostname/);
+  assert.doesNotMatch(html, /PRIVATE_PROVIDER_INSTRUCTIONS|Open verified checkout domain/);
+  assert.equal(checkoutDomainIsCurrent(status), false);
+});
+test('domain issue remediation is reconstructed locally and never renders provider-supplied instructions', () => {
+  for (const issue of ['ownership_required', 'dns_target_mismatch', 'domain_registration_required', 'registration_unknown', 'render_unverified', 'tls_unhealthy', 'verification_unavailable', 'binding_changed', 'verification_expired', 'disabled']) {
+    const status = parseCheckoutDomainsStatus({ ...value, domain: { ...value.domain, issue, state: 'blocked', action: 'PRIVATE_PROVIDER_KEY' } }, storeId);
+    const html = renderToStaticMarkup(<CheckoutDomainsPanel status={status} />);
+    assert.doesNotMatch(html, /PRIVATE_PROVIDER_KEY|Open verified checkout domain/);
+    assert.ok(status.domain!.action.length > 30);
+  }
+});
+test('foreign configuration requirements and inconsistent read-only or hostname claims fail closed', () => {
+  for (const configuration of [
+    { readOnly: true, hostnameRequired: false, requirements: ['PRIVATE_KEY'] },
+    { readOnly: false, hostnameRequired: false, requirements: [] },
+    { readOnly: true, hostnameRequired: true, requirements: [] },
+    { readOnly: true, hostnameRequired: false, requirements: Array(21).fill('runtime_disabled') }
+  ]) assert.throws(() => parseCheckoutDomainsStatus({ ...value, configuration }, storeId));
+});
+test('domain link requires a complete bounded SSL lease and all matching availability flags', () => {
+  const now = Date.now();
+  const liveValue = { ...value, nativeVerified: true, available: true, domain: { ...value.domain, state: 'verified', verified: true, available: true,
+    lastCheckedAt: new Date(now - 1000).toISOString(), verificationExpiresAt: new Date(now + 299000).toISOString(),
+    ssl: { healthy: true, validFrom: new Date(now - 60000).toISOString(), expiresAt: new Date(now + 86400000).toISOString() }, checkoutUrl: `${origin}/checkout` } };
+  const status = parseCheckoutDomainsStatus(liveValue, storeId); assert.equal(checkoutDomainIsCurrent(status, now), true);
+  for (const patch of [
+    { lastCheckedAt: null }, { lastCheckedAt: new Date(now + 1000).toISOString() },
+    { verificationExpiresAt: new Date(now + 600000).toISOString() }, { issue: 'verification_expired' },
+    { checkoutUrl: null }, { ssl: { ...status.domain!.ssl, validFrom: new Date(now + 1000).toISOString() } },
+    { ssl: { ...status.domain!.ssl, expiresAt: new Date(now + 1000).toISOString() } }
+  ]) assert.equal(checkoutDomainIsCurrent({ ...status, domain: { ...status.domain!, ...patch } }, now), false);
+  for (const patch of [{ available: false }, { nativeVerified: false }, { configured: false }, { sourceImplemented: false },
+    { domain: { ...liveValue.domain, verified: false } }, { domain: { ...liveValue.domain, ssl: { ...liveValue.domain.ssl, healthy: false } } }]) {
+    assert.throws(() => parseCheckoutDomainsStatus({ ...liveValue, ...patch }, storeId));
+  }
+});
+
+test('reserved/private/rebinding-friendly hostnames cannot enter domain snapshots, claims or shopper origins', async () => {
+  let calls = 0; const api: Requester = async <T,>() => { calls++; return value as T; };
+  for (const host of ['checkout.merchant.internal', 'checkout.merchant.test', 'checkout.localhost', 'checkout.localtest.me', 'checkout.lvh.me',
+    'checkout.nip.io', 'checkout.sslip.io', '127.0.0.1', 'checkout.merchant.com:443', 'checkout..merchant.com', `${'a'.repeat(64)}.merchant.com`]) {
+    assert.throws(() => parseCheckoutDomainsStatus({ ...value, domain: { ...value.domain, hostname: host } }, storeId));
+    await assert.rejects(mutateCheckoutDomains(api, storeId, 'isolated-csrf', 'claim', host));
+    assert.throws(() => createCheckoutDomainShopperApi({ origin: `https://${host}` }));
+  }
+  assert.equal(calls, 0);
 });

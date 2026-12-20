@@ -11,6 +11,7 @@ import { createCustomerRefunds } from './customer-refunds.js';
 import { createCheckoutDomains } from './checkout-domains.js';
 import { createMerchantAiMcp, isMerchantAiMcpPublicPath } from './merchant-ai-mcp.js';
 import { openOrderSnapshot } from './shopper-order-contract.js';
+import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { fail, send, uuid } from './security.js';
 
 const PRIVATE_SECTIONS = new Set(['customer-subscriptions','customer-portal','customer-upsells','customer-engagement','customer-tracking','customer-refunds','checkout-domain','ai-mcp']);
@@ -58,6 +59,8 @@ export function createProductRuntimes(options) {
       }
       return {authenticated:false};
     },
+    paymentMethodStatus(req,scope) { return portalWhopAuth.paymentMethodStatus(req,scope); },
+    beginPaymentMethodConsent(req,res,scope) { return portalWhopAuth.beginPaymentMethodConsent(req,res,scope); },
     async verify(req,scope) {
       for (const auth of [customerWhopAuth,portalWhopAuth]) {
         if (typeof auth.verify !== 'function') continue;
@@ -76,10 +79,12 @@ export function createProductRuntimes(options) {
     }
   });
   const subscriptions = supplied.subscriptions ?? createCustomerSubscriptions({...shared,customers:supplied.customers ?? customerWhopAuth,subscriptionProvider:supplied.subscriptionProvider});
-  const portalAdapter = supplied.portalAdapter ?? createCustomerSubscriptionPortalAdapter({pool,models,env});
-  const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:customerPortalAuth});
+  const deliveryVault = /^[a-fA-F0-9]{64}$/.test(env.PAYLOAD_ENCRYPTION_KEY ?? '') && !/^0{64}$/.test(env.PAYLOAD_ENCRYPTION_KEY) ? new Vault(env.PAYLOAD_ENCRYPTION_KEY) : undefined;
+  const portalAdapter = supplied.portalAdapter ?? createCustomerSubscriptionPortalAdapter({pool,models,env,deliveryVault});
+  const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:customerPortalAuth,deliveryVault});
   engagement = supplied.engagement ?? createCustomerEngagement(shared);
-  const upsells = supplied.upsells ?? createCustomerUpsells({...shared,retentionProvider:supplied.retentionProvider});
+  const upsells = supplied.upsells ?? createCustomerUpsells({...shared,customers:supplied.customers ?? customerWhopAuth,
+    subscriptionProvider:supplied.subscriptionProvider,upsellsProvider:supplied.upsellsProvider,retentionProvider:supplied.retentionProvider});
   const storefront = supplied.storefront ?? {async publishedStore(storeId) {
     uuid(storeId);
     const publication = (await pool.query(`SELECT p.id,p.store_id,s.owner_id FROM mulch_engagement_publications p

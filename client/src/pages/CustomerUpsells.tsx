@@ -63,7 +63,8 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
     void continueShopperPayment(secret, signal).catch(() => { if (!signal.aborted) setError('Card verification did not complete. Check this same acceptance; do not pay again.'); }).finally(() => { if (!signal.aborted) void refresh(); });
   }, [acceptance?.checkout?.clientSecret, acceptance?.checkout?.status]);
   const canSubmit = !!acceptance && customerAcceptanceCanSubmit(acceptance, now);
-  const showCard = canSubmit && acceptance?.acceptance.kind === 'post_purchase' && !attempted;
+  const savedCard = acceptance?.paymentMode === 'saved_card';
+  const showCard = canSubmit && acceptance?.acceptance.kind === 'post_purchase' && !savedCard && !attempted;
   useEffect(() => {
     const value = latest.current;
     if (!showCard || !value?.checkout || !value.billing || !value.checkoutUrl || !cardNode.current || !branding.current) return;
@@ -77,12 +78,12 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
     });
     return () => { controller.abort(); mounted?.destroy(); if (card.current === mounted) card.current = null; };
   }, [acceptance?.acceptance.id, showCard]);
-  async function prepare(offerId: string) {
+  async function prepare(offerId: string, paymentMode: 'confirmation_token' | 'saved_card' = 'confirmation_token') {
     const route = parseCustomerOfferRoute(window.location.pathname), signal = scope.current?.signal;
     if (!route || route.kind === 'acceptances' || !api.current || preparing.current || signal?.aborted) return;
     preparing.current = true; setBusy(true); setError('');
     try {
-      const value = await api.current.prepare(route, offerId, parseCustomerOfferToken(window.location.hash));
+      const value = await api.current.prepare(route, offerId, parseCustomerOfferToken(window.location.hash), paymentMode);
       if (signal?.aborted) return;
       window.history.replaceState(null, '', `/customer-offers/acceptances/${value.acceptance.id}#token=${value.token}`);
       setAcceptance(value); setOffers([]); setConsented(false); preparing.current = false;
@@ -92,11 +93,11 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
   async function accept() {
     const value = latest.current, signal = scope.current?.signal, mounted = card.current;
     if (!value || !api.current || started.current || !consented || !customerAcceptanceCanSubmit(value) || signal?.aborted
-      || value.acceptance.kind === 'post_purchase' && (!mounted || !value.billing || !ready || !complete)) return;
+      || value.acceptance.kind === 'post_purchase' && value.paymentMode !== 'saved_card' && (!mounted || !value.billing || !ready || !complete)) return;
     started.current = true; setAttempted(true); setBusy(true); setError('');
     try {
       let confirmationToken: string | undefined;
-      if (value.acceptance.kind === 'post_purchase') {
+      if (value.acceptance.kind === 'post_purchase' && value.paymentMode !== 'saved_card') {
         const result = await mounted!.createConfirmationToken({ billingDetails: value.billing! });
         if (result.type !== 'card') throw new Error('unsupported method'); confirmationToken = result.confirmationToken;
       }
@@ -113,18 +114,21 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
         {error && <Notice error>{error}</Notice>}
         {!acceptance && offers.length === 0 && <Notice>No currently verified published offers are available for this purchase or cancellation intent.</Notice>}
         {!acceptance && offers.map(offer => <article key={offer.offerId}><h2>{offer.title}</h2><p>{offer.description}</p>
-          <p>{offer.terms.unitPriceMinor ? `${money(Number(offer.terms.unitPriceMinor))} per item · quantity ${offer.terms.quantity}. Shipping and tax are verified next.` : `${offer.terms.discountPercent}% retention discount; review the provider terms before accepting.`}</p>
-          <button className="button primary" disabled={busy || preparing.current} onClick={() => { void prepare(offer.offerId); }}>Review this offer</button></article>)}
+          <p>{offer.terms.unitPriceMinor ? `Catalog price ${money(Number(offer.terms.unitPriceMinor))} per item · quantity ${offer.terms.quantity}${offer.terms.discountPercent ? ` · ${offer.terms.discountPercent}% goods discount` : ' · no discount'}. Exact discounted total, shipping and tax are verified next.` : `${offer.terms.discountPercent}% retention discount; review the server-owned next-renewal terms before accepting.`}</p>
+          <button className="button primary" disabled={busy || preparing.current} onClick={() => { void prepare(offer.offerId); }}>Review this offer</button>
+          {offer.savedCardMayBeRequested && <><button className="button" disabled={busy || preparing.current} onClick={() => { void prepare(offer.offerId, 'saved_card'); }}>Review with my previously authorized saved card</button>
+            <p className="fine-print">Requires a current genuine buyer sign-in and prior saved-card consent on this store. This option will not save a new card or fall back to another payment.</p></>}</article>)}
         {acceptance && <><h2>Acceptance status: {acceptance.acceptance.state}</h2><p>{acceptance.message}</p>
           {acceptance.checkout && <><ul>{acceptance.checkout.checkout.items.map(item => <li key={item.variantId}>{item.title} · quantity {item.quantity} · {money(item.lineTotalMinor)}</li>)}</ul>
-            <p>Shipping {money(acceptance.checkout.checkout.shippingMinor)} · tax {money(acceptance.checkout.checkout.taxMinor)}</p><strong>Additional total: {money(acceptance.checkout.checkout.grossMinor)} USD</strong>
+            <p>Goods discount {money(acceptance.checkout.checkout.discountMinor)} · shipping {money(acceptance.checkout.checkout.shippingMinor)} · tax {money(acceptance.checkout.checkout.taxMinor)}</p><strong>Additional total: {money(acceptance.checkout.checkout.grossMinor)} USD</strong>
             <p>Payment status: {acceptance.checkout.status}. Shopify order status: {acceptance.order?.state ?? 'not recorded'}; fulfillment remains with Shopify.</p></>}
           {acceptance.terms && <Notice>{acceptance.terms}</Notice>}
           {showCard && <><p>Supply a new secure card confirmation for this additional purchase. This is not a saved-card one-click charge.</p><div ref={cardNode} aria-label="Secure card details" /><div ref={branding} /></>}
+          {savedCard && <Notice>Your previously authorized saved card is used only for this explicitly accepted total. Your bank may require an additional verification step. No card details are displayed or collected here.</Notice>}
           {canSubmit && !attempted && <><label className="shopper-check"><input type="checkbox" checked={consented} onChange={event => setConsented(event.target.checked)} />
-            {acceptance.acceptance.kind === 'post_purchase' ? `I explicitly agree to this additional ${money(acceptance.checkout!.checkout.grossMinor)} USD purchase.` : 'I explicitly accept these retention terms and agree my subscription will continue.'}</label>
-            <button className="button primary" disabled={busy || !consented || acceptance.acceptance.kind === 'post_purchase' && (!ready || !complete)} onClick={() => { void accept(); }}>
-              {acceptance.acceptance.kind === 'post_purchase' ? 'Accept and pay this additional total' : 'Accept retention terms'}</button></>}
+            {acceptance.acceptance.kind === 'post_purchase' ? `I explicitly agree to this additional ${money(acceptance.checkout!.checkout.grossMinor)} USD purchase${savedCard ? ' using my previously authorized saved card' : ''}.` : 'I explicitly accept these next-renewal-only retention terms. No payment or plan change is performed now.'}</label>
+            <button className="button primary" disabled={busy || !consented || acceptance.acceptance.kind === 'post_purchase' && !savedCard && (!ready || !complete)} onClick={() => { void accept(); }}>
+              {acceptance.acceptance.kind === 'post_purchase' ? savedCard ? 'Accept and pay with my saved card' : 'Accept and pay this additional total' : 'Accept retention terms'}</button></>}
           {!canSubmit && acceptance.acceptance.state === 'prepared' && <Notice error>This offer expired. No new payment or discount may be submitted.</Notice>}
           {attempted && <p>The request will not be automatically repeated. Check the same acceptance if the outcome is unknown.</p>}
           <button className="button" disabled={busy} onClick={() => { void refresh(); }}>Check this acceptance</button>

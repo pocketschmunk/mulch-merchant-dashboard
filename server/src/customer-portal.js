@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { AppError, fail, object, readBody, send, text, uuid } from './security.js';
 import { premium } from './validation.js';
 
 export const CUSTOMER_PORTAL_POLICY = 'mulch-customer-portal-2026-12-10';
-const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|sign-in-start|sign-in-session|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}))$/i;
+const PUBLIC = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/(exchange|sign-in|sign-in-start|sign-in-session|session|subscriptions|logout|actions\/[0-9a-f-]{36}|subscriptions\/[0-9a-f-]{36}\/(cancel|pause|resume|deliveries|deliveries\/[0-9a-f-]{36}|payment-method|payment-method\/consent))$/i;
 const MERCHANT = /^\/api\/stores\/([0-9a-f-]{36})\/customer-portal(?:\/(access-links|revoke))?$/i;
 export function isCustomerPortalPublicPath(pathname) { return typeof pathname === 'string' && PUBLIC.test(pathname); }
 export const matchesCustomerPortalPublic = isCustomerPortalPublicPath;
@@ -65,7 +66,13 @@ const missingSchema = error => ['42P01', '42703', '42883'].includes(error?.code)
  * usable production authority. Models.storeRow retains paid/admin and ownership.
  */
 export class CustomerPortalRepository {
-  constructor(pool) { this.pool = pool; }
+  constructor(pool, deliveryVault) { this.pool = pool; this.deliveryVault = deliveryVault; }
+  decodeAction(action) {
+    if (!action?.result?.encryptedDeliveryResult) return action;
+    let result;
+    try { result = this.deliveryVault.open(action.result.encryptedDeliveryResult, `mulch-customer-portal-action:${action.id}`); } catch { unavailable(); }
+    return { ...action, result };
+  }
   async transaction(work) {
     const client = await this.pool.connect();
     try { await client.query('BEGIN'); await client.query("SET LOCAL lock_timeout='5s'"); const value = await work(client); await client.query('COMMIT'); return value; }
@@ -137,7 +144,7 @@ export class CustomerPortalRepository {
     return this.transaction(async client => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`portal-subscription:${value.storeId}:${value.subscriptionId}`]);
       const previous = await client.query(`SELECT * FROM mulch_portal_actions WHERE store_id=$1 AND customer_key=$2 AND request_id=$3`, [value.storeId, value.customerId, value.requestId]);
-      if (previous.rows[0]) return { action: previous.rows[0], created: false };
+      if (previous.rows[0]) return { action: this.decodeAction(previous.rows[0]), created: false };
       const unresolved = await client.query(`SELECT id FROM mulch_portal_actions WHERE store_id=$1 AND subscription_id=$2 AND state IN ('submitting','unknown') LIMIT 1`, [value.storeId, value.subscriptionId]);
       if (unresolved.rows.length) fail('portal_action_unresolved', 'An earlier subscription action is unresolved. Check its status before another action.', 409);
       const result = await client.query(`INSERT INTO mulch_portal_actions(id,store_id,customer_key,subscription_id,delivery_id,request_id,request_hash,type,state,expected_version,account_id)
@@ -147,18 +154,25 @@ export class CustomerPortalRepository {
     });
   }
   async getAction(storeId, customerId, id) {
-    return (await this.pool.query(`SELECT * FROM mulch_portal_actions WHERE id=$1 AND store_id=$2 AND customer_key=$3`, [id, storeId, customerId])).rows[0] ?? null;
+    return this.decodeAction((await this.pool.query(`SELECT * FROM mulch_portal_actions WHERE id=$1 AND store_id=$2 AND customer_key=$3`, [id, storeId, customerId])).rows[0]) ?? null;
   }
   async finish(id, state, result) {
+    let stored = result;
+    if (result?.delivery) {
+      if (typeof this.deliveryVault?.seal !== 'function') unavailable();
+      stored = { encryptedDeliveryResult: this.deliveryVault.seal(result, `mulch-customer-portal-action:${id}`) };
+    }
     const updated = await this.pool.query(`UPDATE mulch_portal_actions SET state=$2,result=$3::jsonb,updated_at=clock_timestamp()
-      WHERE id=$1 AND state IN ('submitting','unknown') RETURNING *`, [id, state, JSON.stringify(result)]);
-    if (updated.rows[0]) return updated.rows[0];
-    return (await this.pool.query('SELECT * FROM mulch_portal_actions WHERE id=$1', [id])).rows[0];
+      WHERE id=$1 AND state IN ('submitting','unknown') RETURNING *`, [id, state, JSON.stringify(stored)]);
+    if (updated.rows[0]) return this.decodeAction(updated.rows[0]);
+    return this.decodeAction((await this.pool.query('SELECT * FROM mulch_portal_actions WHERE id=$1', [id])).rows[0]);
   }
 }
 
-export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapter, customerAuth, repository }) {
-  const db = repository ?? new CustomerPortalRepository(pool);
+export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapter, customerAuth, repository, deliveryVault }) {
+  let vault = deliveryVault;
+  if (!vault && /^[a-fA-F0-9]{64}$/.test(env.MULCH_CUSTOMER_AUTH_KEY || '') && !/^0{64}$/.test(env.MULCH_CUSTOMER_AUTH_KEY)) vault = new Vault(env.MULCH_CUSTOMER_AUTH_KEY);
+  const db = repository ?? new CustomerPortalRepository(pool, vault);
   const adapter = subscriptionAdapter;
   async function callAdapter(method, input) {
     try { return await adapter[method](input); } catch { unavailable(); }
@@ -224,12 +238,16 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     const deliveryAt = iso(value.deliveryAt);
     const immutable = value.billed || value.state !== 'scheduled' || value.orderBound === true || value.paid === true || new Date(deliveryAt).getTime() <= Date.now();
     return { id: value.id, subscriptionId, state: value.state, version: value.version, deliveryAt,
-      editable: !immutable, address: value.address ? address(value.address) : null };
+      editable: !immutable && value.dateEditable !== false, address: value.address ? address(value.address) : null,
+      addressEditable: !immutable && value.addressEditable !== false,
+      ...(value.addressEditable === false ? { addressReason: 'Address changes require fresh tax/shipping pricing and consent to changed totals; no address or amount will change here.' } : {}) };
   }
   function address(input) {
     object(input, ['name', 'line1', 'line2', 'city', 'region', 'postalCode', 'country'], ['name', 'line1', 'city', 'postalCode', 'country']);
     const result = {};
-    for (const [key, max] of [['name', 100], ['line1', 200], ['line2', 200], ['city', 100], ['region', 100], ['postalCode', 32]]) {
+    // Preserve accepted checkout address strings; date-only edits must not
+    // truncate a longer original shipping address or change its tax meaning.
+    for (const [key, max] of [['name', 250], ['line1', 250], ['line2', 250], ['city', 250], ['region', 250], ['postalCode', 250]]) {
       if (input[key] !== undefined) result[key] = text(input[key], 'Delivery address', max, ['line2', 'region'].includes(key));
     }
     if (typeof input.country !== 'string' || !/^[A-Z]{2}$/.test(input.country)) fail('invalid_input', 'Delivery country must be an uppercase two-letter code.');
@@ -254,10 +272,13 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     if (value.actionId !== action.id || action.account_id !== scope.accountId) unavailable();
     if (action.type === 'delivery') {
       const delivery = deliveryDTO(value.delivery, scope, action.subscription_id, action.delivery_id);
-      if (!delivery.editable || delivery.version <= action.expected_version) unavailable();
-      const confirmedHash = hash(JSON.stringify(canonical({ subscriptionId: action.subscription_id, type: 'delivery', deliveryId: action.delivery_id,
-        command: { requestId: action.request_id, confirmed: true, expectedVersion: action.expected_version, address: delivery.address, deliveryAt: delivery.deliveryAt } })));
-      if (confirmedHash !== action.request_hash) unavailable();
+      // A historical committed action remains valid after its delivery becomes
+      // billed/past. Reconciliation never infers success from live editability.
+      if (delivery.version <= action.expected_version) unavailable();
+      const command = { requestId: action.request_id, confirmed: true, expectedVersion: action.expected_version, deliveryAt: delivery.deliveryAt };
+      const confirmed = [command, { ...command, address: delivery.address }].some(candidate =>
+        hash(JSON.stringify(canonical({ subscriptionId: action.subscription_id, type: 'delivery', deliveryId: action.delivery_id, command: candidate }))) === action.request_hash);
+      if (!confirmed) unavailable();
       return { delivery };
     }
     const subscription = subscriptionDTO(value.subscription, scope, action.subscription_id);
@@ -268,15 +289,19 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
   async function perform(req, scope, subscriptionId, type, deliveryId) {
     const input = await readBody(req);
     object(input, type === 'delivery' ? ['requestId', 'confirmed', 'expectedVersion', 'address', 'deliveryAt'] : ['requestId', 'confirmed'],
-      type === 'delivery' ? ['requestId', 'confirmed', 'expectedVersion', 'address', 'deliveryAt'] : ['requestId', 'confirmed']);
+      type === 'delivery' ? ['requestId', 'confirmed', 'expectedVersion', 'deliveryAt'] : ['requestId', 'confirmed']);
     uuid(input.requestId);
     if (input.confirmed !== true) fail('portal_confirmation_required', 'Explicitly confirm this subscription action.');
     let command = { requestId: input.requestId, confirmed: true };
     if (type === 'delivery') {
-      if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1) fail('invalid_input', 'A current delivery version is required.');
+      if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1 || input.expectedVersion >= 2147483647) fail('invalid_input', 'A current delivery version is required.');
       if (typeof input.deliveryAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(input.deliveryAt)
-        || !Number.isFinite(Date.parse(input.deliveryAt)) || Date.parse(input.deliveryAt) <= Date.now()) fail('invalid_input', 'Delivery must be a future UTC date and time.');
-      command = { ...command, expectedVersion: input.expectedVersion, address: address(input.address), deliveryAt: new Date(input.deliveryAt).toISOString() };
+        || !Number.isFinite(Date.parse(input.deliveryAt))) fail('invalid_input', 'Delivery must be a valid UTC date and time.');
+      const deliveryAt = new Date(input.deliveryAt).toISOString();
+      if (deliveryAt !== (input.deliveryAt.includes('.') ? input.deliveryAt : input.deliveryAt.replace(/Z$/, '.000Z')))
+        fail('invalid_input', 'Delivery must be an exact valid UTC calendar date and time.');
+      command = { ...command, expectedVersion: input.expectedVersion,
+        ...(input.address !== undefined ? { address: address(input.address) } : {}), deliveryAt };
     }
     // Even a valid customer cannot reserve/block another customer's subscription.
     // Ownership only is checked here; changed capabilities must not block safe
@@ -303,6 +328,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         fail('portal_action_unsupported', type === 'pause' ? subscription.pauseReason : 'This action is not supported for this subscription.', 409);
       }
       if (type === 'delivery') {
+        if (Date.parse(command.deliveryAt) <= Date.now()) fail('portal_delivery_immutable', 'Only future unbilled deliveries can be changed.', 409);
         if (typeof adapter.listDeliveries !== 'function') unavailable();
         const deliveries = await callAdapter('listDeliveries', { ...scope, subscriptionId });
         if (!Array.isArray(deliveries)) unavailable();
@@ -311,6 +337,9 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         const dto = deliveryDTO(delivery, scope, subscriptionId, deliveryId);
         if (!dto.editable) fail('portal_delivery_immutable', 'Only future unbilled deliveries can be changed. Billed orders are immutable.', 409);
         if (dto.version !== command.expectedVersion) fail('portal_delivery_version_conflict', 'This delivery changed. Reload before updating.', 409);
+        if (command.address !== undefined && dto.addressEditable === false
+          && JSON.stringify(canonical(command.address)) !== JSON.stringify(canonical(dto.address)))
+          fail('portal_delivery_pricing_required', 'Address changes require fresh tax/shipping pricing and consent to changed totals. No address or amount was changed.', 409);
       }
       // Recheck paid/admin store and customer capability after all awaited reads.
       const currentRow = await models.storeRow(scope.row.owner_id, scope.storeId);
@@ -435,6 +464,31 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
         }
         send(res, 200, actionDTO(action)); return true;
       }
+      const methodMatch = /^subscriptions\/([0-9a-f-]{36})\/payment-method(?:\/(consent))?$/i.exec(route);
+      if (methodMatch) {
+        const subscriptionId = uuid(methodMatch[1]);
+        const owned = await callAdapter('getSubscription', { ...scope, subscriptionId });
+        if (!owned) fail('not_found', 'Subscription not found.', 404);
+        subscriptionDTO(owned, scope, subscriptionId);
+        if (!methodMatch[2] && req.method === 'GET') {
+          let status = { state: 'buyer_sign_in_required', consentAvailable: false, setupCreationAvailable: false, replacementImplemented: false, nativeVerified: false };
+          if (typeof customerAuth?.paymentMethodStatus === 'function') {
+            const value = await customerAuth.paymentMethodStatus(req, { ...scope, subscriptionId });
+            if (['buyer_sign_in_required', 'buyer_oauth_consent_required', 'buyer_oauth_authorized_setup_unavailable'].includes(value?.state))
+              status = { ...status, state: value.state, consentAvailable: value.consentAvailable === true };
+          }
+          send(res, 200, status); return true;
+        }
+        if (methodMatch[2] && req.method === 'POST') {
+          const input = await readBody(req); object(input, ['accepted', 'allowOffSession', 'policyVersion'], ['accepted', 'allowOffSession', 'policyVersion']);
+          if (input.accepted !== true || input.allowOffSession !== true || input.policyVersion !== CUSTOMER_PORTAL_POLICY)
+            fail('portal_consent_required', 'Explicit permission for a new saved method for this subscription’s future charges is required.');
+          if (typeof customerAuth?.beginPaymentMethodConsent !== 'function') unavailable();
+          const value = await customerAuth.beginPaymentMethodConsent(req, res, { ...scope, subscriptionId, ...input });
+          send(res, 200, { authorizeUrl: value.authorizeUrl, setupCreationAvailable: false, replacementImplemented: false, nativeVerified: false }); return true;
+        }
+        fail('not_found', 'Portal route not found.', 404);
+      }
       const subMatch = /^subscriptions\/([0-9a-f-]{36})\/(cancel|pause|resume|deliveries)(?:\/([0-9a-f-]{36}))?$/i.exec(route);
       if (subMatch) {
         const subscriptionId = uuid(subMatch[1]);
@@ -454,7 +508,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     } catch (error) {
       // Own errors are static and safe. Never leak arbitrary adapter AppErrors.
       if (error instanceof AppError && /^(portal_|csrf_invalid|invalid_input|not_found|premium_required|unsupported_media_type|body_too_large|invalid_json|unknown_field)/.test(error.code)) {
-        const safeCodes = new Set(['portal_unauthorized', 'csrf_invalid', 'premium_required', 'invalid_input', 'not_found', 'portal_consent_required', 'portal_confirmation_required', 'portal_action_unsupported', 'portal_delivery_immutable', 'portal_delivery_version_conflict', 'portal_idempotency_conflict', 'portal_action_unresolved', 'portal_rate_limited']);
+        const safeCodes = new Set(['portal_unauthorized', 'csrf_invalid', 'premium_required', 'invalid_input', 'not_found', 'portal_consent_required', 'portal_confirmation_required', 'portal_action_unsupported', 'portal_delivery_immutable', 'portal_delivery_version_conflict', 'portal_delivery_pricing_required', 'portal_idempotency_conflict', 'portal_action_unresolved', 'portal_rate_limited']);
         send(res, error.status, { error: error.code, message: safeCodes.has(error.code) ? error.message : 'The customer portal request could not be completed.' });
       } else send(res, 503, { error: 'portal_unavailable', message: 'Customer portal is unavailable. No provider success is implied.' });
       return true;

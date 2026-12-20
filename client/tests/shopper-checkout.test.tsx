@@ -28,7 +28,7 @@ test('only the two exact UUID shopper routes bypass merchant initialization', ()
   assert.deepEqual(parseShopperRoute(`/checkout/shopper/${checkoutId}`), { kind: 'shopper', id: checkoutId });
   for (const path of ['/dashboard', '/checkout', '/checkout/store/not-a-uuid', `/checkout/store/${storeId}/`, `/checkout/store/${storeId}/extra`, `/checkout/shopper/${checkoutId}?status=succeeded`, '/checkout/store/00000000-0000-0000-0000-000000000000']) assert.equal(parseShopperRoute(path), null, path);
   const main = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8');
-  assert.match(main, /if \(shopperRoute\)/); assert.match(main, /import\('\.\/pages\/ShopperCheckout'\)/);
+  assert.match(main, /if \(parseShopperRoute\(path\)\)/); assert.match(main, /import\('\.\/pages\/ShopperCheckout'\)/);
   assert.match(main, /else \{\s*void import\('\.\/App'\)/); assert.match(main, /appRoot\.render\(<App \/>\)/);
   assert.doesNotMatch(main, /import \{ App \}|\/api\/session|localStorage|public-config/);
 });

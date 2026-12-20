@@ -57,3 +57,21 @@ test('new page renders working controls without fake operational data or initial
   assert.equal(calls, 0); assert.match(html, /Ask assistant/); assert.match(html, /Read selected tool/); assert.match(html, /Create scoped token/); assert.match(html, /I consent/); assert.match(html, /Native integration not externally verified/);
   assert.doesNotMatch(html, /sample revenue|Live AI available|Bearer mcp_/i); assert.match(html, /disabled=""/);
 });
+
+test('gap: client refuses impossible configured/catalog states and unknown protocol claims', () => {
+  for (const assistant of [{ configured: true, model: null, catalogVerified: false, nativeVerified: false }, { configured: false, model: null, catalogVerified: true, nativeVerified: false }, { configured: true, model: 'mcp_sensitive_model', catalogVerified: false, nativeVerified: false }]) assert.throws(() => validateMerchantAiStatus({ ...status(), assistant }, store.id));
+  for (const protocolVersions of [[], ['future-version'], ['2025-06-18', '2025-06-18']]) assert.throws(() => validateMerchantAiStatus({ ...status(), mcp: { ...status().mcp, protocolVersions } }, store.id));
+  assert.throws(() => validateMerchantAiStatus({ ...status(), apiKey: 'synthetic-secret' }, store.id));
+});
+test('gap: sensitive or raw evidence is rejected rather than rendered while exact money is retained', async () => {
+  for (const extra of [{ customer: { email: 'synthetic-buyer@example.test' } }, { paymentId: 'synthetic-id' }, { bankAccount: 'synthetic' }, { raw: { credential: 'synthetic' } }, { note: `mcp_${'A'.repeat(43)}` }]) {
+    await assert.rejects(readMerchantAiTool(api({ storeId: store.id, source: 'verified-fee-ledger', ...extra }), store.id, 'csrf', 'verified_fees'), /redacted/);
+    assert.throws(() => validateMerchantAiAnswer({ ...answer(), sources: { verified_fees: { storeId: store.id, ...extra } } }, store.id));
+  }
+  assert.equal(validateMerchantAiAnswer(answer(), store.id).sources.verified_fees && (answer().sources.verified_fees.lifetimeGrossMinor), '900719925474099300000');
+  assert.throws(() => validateMerchantAiAnswer({ ...answer(), sources: {} }, store.id));
+  assert.throws(() => validateMerchantAiAnswer({ ...answer(), usageTokens: 0 }, store.id));
+});
+test('gap: token metadata rejects hidden secrets, duplicate grants, and malformed expiry', () => {
+  for (const token of [{ ...issued().token, token_hash: 'synthetic-hash' }, { ...issued().token, scopes: ['store.summary', 'store.summary'] }, { ...issued().token, expiresAt: 'not-a-date' }]) assert.throws(() => validateMerchantAiIssuedToken({ ...issued(), token }, store.id));
+});

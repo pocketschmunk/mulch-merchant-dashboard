@@ -10,6 +10,15 @@ const START = /^\/api\/customer-portal\/stores\/([0-9a-f-]{36})\/sign-in-start$/
 const CALLBACK = '/api/customer-auth/callback';
 const STATE_COOKIE = '__Host-mulch-customer-portal-state', SESSION_COOKIE = '__Host-mulch-customer-portal-auth';
 const FLOWS = 'mulch_customer_portal_auth_flows', SESSIONS = 'mulch_customer_portal_auth_sessions';
+// Official OAuth + Create Setup Intent contracts checked 2026-12-20. This is
+// buyer permission, NEVER the subscriptions read-only account key. No setup POST
+// or native membership update is implemented/advertised by this auth controller.
+// https://docs.whop.com/developer/guides/oauth
+// https://docs.whop.com/api-reference/setup-intents/create-setup-intent
+// https://docs.whop.com/developer/guides/save-payment-methods
+// A native membership update may retry a past-due payment immediately; controlled
+// schedules have no native membership ID and must NEVER use that update endpoint.
+const METHOD_SCOPE = 'member:payment_methods:use';
 const BINDING = 'store_id owner_id account_id shop_id shop_domain parent_account_id external_id app_id'.split(' ');
 const sha = s => createHash('sha256').update(s).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
@@ -135,6 +144,64 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       message: reason ? CALLBACK_REASONS[reason] : 'Customer sign-in could not be verified. No provider success is implied.',
       ...(reason ? { reason } : {}) });
   }
+  async function issueFlow(res, binding, replacement) {
+    const id = randomUUID(), value = secret(), state = secret(), verifier = secret(), nonce = secret();
+    const row = { id, ...binding, cookie_hash: sha(value), state_hash: sha(state), nonce_hash: sha(nonce), policy_version: CUSTOMER_PORTAL_POLICY,
+      private_ciphertext: vault.seal({ verifier, state, nonce, ...(replacement ? { replacement } : {}) }, `mulch-customer-portal-flow:${id}`) };
+    const keys = Object.keys(row);
+    await pool.query(`WITH stamp AS (SELECT clock_timestamp() AS at) INSERT INTO ${FLOWS}(${keys.join(',')},created_at,expires_at)
+      SELECT ${keys.map((_, i) => `$${i + 1}`).join(',')},at,at+interval '10 minutes' FROM stamp RETURNING *`, keys.map(k => row[k]));
+    res.setHeader('Set-Cookie', setCookie(STATE_COOKIE, value, 600));
+    const authorize = new URL(`${API}/oauth/authorize`);
+    for (const [k, v] of Object.entries({ response_type: 'code', client_id: APP, redirect_uri: origin + CALLBACK,
+      scope: replacement ? `openid ${METHOD_SCOPE}` : 'openid', state, nonce,
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' })) authorize.searchParams.set(k, v);
+    return { authorizeUrl: authorize.href };
+  }
+  async function subscriptionBinding(scope, binding) {
+    uuid(scope.subscriptionId);
+    if (!nativeId(scope.customerId, 'user') || scope.accountId !== binding.account_id || scope.customerId !== scope.expectedSubject) denied();
+    const rows = (await pool.query(`SELECT * FROM mulch_customer_subscriptions
+      WHERE id=$1 AND store_id=$2 AND owner_id=$3 AND account_id=$4 AND customer_subject=$5`,
+    [scope.subscriptionId, binding.store_id, binding.owner_id, binding.account_id, scope.customerId])).rows;
+    if (rows.length !== 1) denied();
+    const saved = rows[0];
+    if (saved.id !== scope.subscriptionId || saved.store_id !== binding.store_id || saved.owner_id !== binding.owner_id
+      || saved.account_id !== binding.account_id || saved.customer_subject !== scope.customerId
+      || saved.parent_account_id !== PARENT || saved.shop_id !== binding.shop_id || saved.shop_domain !== binding.shop_domain
+      || saved.provider !== 'whop' || saved.environment !== 'production' || saved.accepted_at == null
+      || !['enrolled', 'active', 'paused'].includes(saved.state) || saved.canceled_at != null) denied();
+    return saved;
+  }
+  async function beginPaymentMethodConsent(req, res, scope) {
+    await requireReady(); exactOrigin(req); await rateLimit(req, 'method-consent', 20);
+    if (scope.accepted !== true || scope.allowOffSession !== true || scope.policyVersion !== CUSTOMER_PORTAL_POLICY)
+      fail('portal_consent_required', 'Explicit current buyer saved-method permission is required.', 400);
+    const identity = await verify(req, { storeId: scope.storeId });
+    if (identity.customerId !== scope.customerId || await verifyCsrf(req, identity) !== true)
+      fail('csrf_invalid', 'Current genuine Whop buyer sign-in and its CSRF token are required.', 403);
+    const binding = await fresh(scope.storeId);
+    await subscriptionBinding({ ...scope, expectedSubject: identity.customerId }, binding);
+    // The portal has already checked accepted+allowOffSession+current policy.
+    // Store exact intended subject/subscription encrypted BEFORE leaving browser.
+    return issueFlow(res, binding, { subscriptionId: scope.subscriptionId, subject: scope.customerId,
+      accountId: binding.account_id, ownerId: binding.owner_id, allowOffSession: true, policyVersion: CUSTOMER_PORTAL_POLICY });
+  }
+  async function paymentMethodStatus(req, scope) {
+    const result = { state: 'buyer_sign_in_required', consentAvailable: false, setupCreationAvailable: false,
+      replacementImplemented: false, nativeVerified: false };
+    if (!configured) return result;
+    try {
+      const { row, data } = await proof(req, { storeId: scope.storeId });
+      if (row.subject !== scope.customerId || row.account_id !== scope.accountId) return result;
+      await subscriptionBinding({ ...scope, expectedSubject: row.subject }, row);
+      const grant = data.replacement;
+      const authorized = data.scopes.includes(METHOD_SCOPE) && grant?.subject === row.subject
+        && grant.subscriptionId === scope.subscriptionId && grant.accountId === row.account_id && grant.ownerId === row.owner_id
+        && grant.allowOffSession === true && grant.policyVersion === CUSTOMER_PORTAL_POLICY;
+      return { ...result, state: authorized ? 'buyer_oauth_authorized_setup_unavailable' : 'buyer_oauth_consent_required', consentAvailable: true };
+    } catch { return result; }
+  }
   async function handleStart(req, res, url) {
     const match = START.exec(url.pathname); if (!match) return false;
     try {
@@ -143,17 +210,7 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       exactOrigin(req); await rateLimit(req, 'start', 20); uuid(match[1]);
       const input = await readBody(req); object(input, ['accepted', 'policyVersion'], ['accepted', 'policyVersion']);
       if (input.accepted !== true || input.policyVersion !== CUSTOMER_PORTAL_POLICY) fail('portal_consent_required', 'Explicit current policy acceptance required.', 400);
-      const binding = await fresh(match[1]), id = randomUUID(), value = secret(), state = secret(), verifier = secret(), nonce = secret();
-      const row = { id, ...binding, cookie_hash: sha(value), state_hash: sha(state), nonce_hash: sha(nonce), policy_version: CUSTOMER_PORTAL_POLICY,
-        private_ciphertext: vault.seal({ verifier, state, nonce }, `mulch-customer-portal-flow:${id}`) };
-      const keys = Object.keys(row);
-      await pool.query(`WITH stamp AS (SELECT clock_timestamp() AS at) INSERT INTO ${FLOWS}(${keys.join(',')},created_at,expires_at)
-        SELECT ${keys.map((_, i) => `$${i + 1}`).join(',')},at,at+interval '10 minutes' FROM stamp RETURNING *`, keys.map(k => row[k]));
-      res.setHeader('Set-Cookie', setCookie(STATE_COOKIE, value, 600));
-      const authorize = new URL(`${API}/oauth/authorize`);
-      for (const [k, v] of Object.entries({ response_type: 'code', client_id: APP, redirect_uri: origin + CALLBACK, scope: 'openid',
-        state, nonce, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' })) authorize.searchParams.set(k, v);
-      send(res, 200, { authorizeUrl: authorize.href }); return true;
+      send(res, 200, await issueFlow(res, await fresh(match[1]))); return true;
     } catch (e) { error(res, e); return true; }
   }
   async function maybeHandleCallback(req, res, url) {
@@ -195,20 +252,37 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       const data = open(consumed, 'flow');
       if (!token(data.verifier) || !token(data.state) || !equal(sha(data.state), consumed.state_hash)
         || !token(data.nonce) || !equal(sha(data.nonce), consumed.nonce_hash)) denied();
+      const replacement = data.replacement;
+      if (replacement) {
+        if (!nativeId(replacement.subject, 'user') || replacement.accountId !== consumed.account_id || replacement.ownerId !== consumed.owner_id
+          || replacement.policyVersion !== CUSTOMER_PORTAL_POLICY || replacement.allowOffSession !== true) denied();
+        await subscriptionBinding({ subscriptionId: replacement.subscriptionId, customerId: replacement.subject,
+          accountId: replacement.accountId, expectedSubject: replacement.subject }, consumed);
+      }
       const result = await native('/oauth/token', null, { grant_type: 'authorization_code', client_id: APP, code_verifier: data.verifier,
         code, redirect_uri: origin + CALLBACK });
       if (typeof result.token_type !== 'string' || result.token_type.toLowerCase() !== 'bearer'
         || typeof result.access_token !== 'string' || !/^[\x21-\x7e]{1,8000}$/.test(result.access_token)
         || !Number.isFinite(result.expires_in) || result.expires_in <= 0
         || (Object.hasOwn(result, 'scope') && !scopes(result.scope).includes('openid'))) denied();
+      // Ordinary openid retains its documented omitted-scope behavior. Escalation
+      // needs the explicitly granted buyer scope; never infer it from a callback,
+      // successful enrollment, email, account key, or an omitted token scope.
+      if (replacement && !scopes(result.scope).includes(METHOD_SCOPE)) denied();
       // Whop's documented token response may omit scope. Only this exact openid
       // exchange followed by successful native userinfo proves identification;
       // an explicit narrowed/malformed grant is never ignored. No card authority.
       const info = await native('/oauth/userinfo', result.access_token); if (!nativeId(info.sub, 'user')) denied();
       await fresh(consumed.store_id, consumed);
+      if (replacement) {
+        if (info.sub !== replacement.subject) denied();
+        await subscriptionBinding({ subscriptionId: replacement.subscriptionId, customerId: info.sub,
+          accountId: replacement.accountId, expectedSubject: replacement.subject }, consumed);
+      }
       const id = randomUUID(), value = secret(), csrf = secret();
       const row = { id, flow_id: consumed.id, ...Object.fromEntries(BINDING.map(k => [k, consumed[k]])), subject: info.sub,
-        cookie_hash: sha(value), csrf_hash: sha(csrf), private_ciphertext: vault.seal({ accessToken: result.access_token, csrf, scopes: ['openid'] }, `mulch-customer-portal-session:${id}`) };
+        cookie_hash: sha(value), csrf_hash: sha(csrf), private_ciphertext: vault.seal({ accessToken: result.access_token, csrf,
+          scopes: replacement ? ['openid', METHOD_SCOPE] : ['openid'], ...(replacement ? { replacement } : {}) }, `mulch-customer-portal-session:${id}`) };
       const fields = Object.keys(row), params = fields.map(k => row[k]);
       params.push(consumed.consumed_at, Math.min(3600, result.expires_in));
       const saved = (await pool.query(`WITH stamp AS (SELECT clock_timestamp() AS at), deadline AS
@@ -270,6 +344,7 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       return same(row, original.row, ['id', ...BINDING, 'subject', 'cookie_hash', 'csrf_hash', 'private_ciphertext', 'expires_at']);
     } catch { return false; }
   }
-  return Object.freeze({ configured, ready, handleStart, maybeHandleCallback, portalSession, verify, verifyCsrf });
+  return Object.freeze({ configured, ready, handleStart, maybeHandleCallback, portalSession, verify, verifyCsrf,
+    beginPaymentMethodConsent, paymentMethodStatus });
 }
 export default createCustomerPortalWhopAuth;

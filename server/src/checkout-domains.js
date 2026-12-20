@@ -27,6 +27,18 @@ const notFound = () => fail('not_found', 'Verified checkout domain not found.', 
 const time = value => value == null ? NaN : new Date(value).getTime();
 const iso = value => value instanceof Date ? value.toISOString() : value;
 const copy = value => value && { ...value };
+const DOMAIN_ACTIONS = Object.freeze({
+  ownership_required: 'Keep the exact TXT ownership challenge in DNS at the name shown below, then wait for propagation and verify again.',
+  dns_target_mismatch: 'Use one direct CNAME to the exact target below; remove AAAA and conflicting A records, disable DNS proxying, and allow letsencrypt.org and pki.goog in restrictive CAA records.',
+  domain_registration_required: 'An authorized operator must independently arrange this exact hostname on the pinned Render service. This dashboard does not add domains, change plans or perform paid provider operations.',
+  registration_unknown: 'The prior provider operation has an unknown outcome. An authorized operator must reconcile the existing exact-service domain; do not retry or recreate it.',
+  render_unverified: 'The exact-service Render domain is not DNS-verified. An authorized operator must check its existing registration and verification in Render; then refresh this read-only check.',
+  tls_unhealthy: 'Wait for Render certificate issuance or renewal. The certificate must authenticate this exact hostname on every observed target address and remain valid beyond the routing lease.',
+  verification_unavailable: 'A DNS, TLS or read-only provider check failed or timed out. Check provider permissions and DNS propagation, then wait at least 30 seconds before checking again.',
+  binding_changed: 'The original Shopify primary domain, store owner or provider binding changed. Routing is blocked; an operator must review the permanent reservation without reassigning it.',
+  verification_expired: 'The bounded routing proof expired. Run Verify DNS and SSL to obtain a fresh read-only check. No automatic polling or payment activation occurs.',
+  disabled: 'This permanent reservation is disabled and cannot be reassigned. No DNS or Render domain was removed.'
+});
 const CLAIM_ERRORS = Object.freeze({
   checkout_domain_unrelated: [409, 'Claim only a dedicated checkout subdomain of this exact Shopify store’s verified primary domain.'],
   checkout_domain_subdomain_required: [409, 'Use one dedicated non-www checkout subdomain under the verified Shopify primary domain.'],
@@ -109,16 +121,18 @@ function renderDomain(value, saved) {
 }
 function healthy(saved, configured) {
   return configured && saved?.state === 'verified' && !saved.disabled_at && !saved.verification_nonce
-    && saved.provider_domain_id && time(saved.last_checked_at) <= Date.now()
-    && time(saved.verified_until) > Date.now() && time(saved.verified_until) <= time(saved.last_checked_at) + 300000
-    && time(saved.ssl_not_before) <= Date.now() && time(saved.ssl_not_after) >= time(saved.verified_until)
+    && !saved.issue && saved.provider_domain_id && time(saved.last_checked_at) > 0 && time(saved.last_checked_at) <= Date.now()
+    && time(saved.verified_until) > Date.now() && time(saved.verified_until) > time(saved.last_checked_at)
+    && time(saved.verified_until) <= time(saved.last_checked_at) + 300000
+    && time(saved.ssl_not_before) <= time(saved.last_checked_at) && time(saved.ssl_not_after) >= time(saved.verified_until)
     && /^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$/.test(saved.ssl_fingerprint || '');
 }
 function view(saved, configured) {
   if (!saved) return null;
   const verified = Boolean(healthy(saved, configured));
+  const issue = saved.issue || (saved.state === 'verified' && !verified ? 'verification_expired' : null);
   return { id: saved.id, hostname: saved.hostname, state: saved.state, verified,
-    available: verified, issue: saved.issue || (saved.state === 'verified' && !verified ? 'verification_expired' : null),
+    available: verified, issue, action: DOMAIN_ACTIONS[issue] || 'Follow the DNS instructions and run one read-only verification check.',
     instructions: { ownership: { type: 'TXT', name: `_mulch-checkout.${saved.hostname}`, value: saved.challenge },
       routing: { type: 'CNAME', name: saved.hostname, value: saved.canonical_target },
       removeAAAA: true, proxyMode: 'DNS only',
@@ -208,13 +222,25 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
     });
   }
   async function status(session, row) {
-    await current(session, row);
+    deadline(await current(session, row), session.user, Date.now() + 300000);
     const schemaReady = await checkoutDomainsSchemaReady(pool);
     const saved = schemaReady ? await savedForStore(row) : null;
-    await current(session, row);
+    deadline(await current(session, row), session.user, Date.now() + 300000);
+    const requirements = [
+      ...(settings.MULCH_CHECKOUT_DOMAINS_ENABLED !== 'yes' ? ['runtime_disabled'] : []),
+      ...(!appHost ? ['canonical_https_origin_required'] : []),
+      ...(!target ? ['render_target_required'] : []),
+      ...(!schemaReady ? ['domain_schema_required'] : []),
+      ...(!shopify?.withCheckoutOwnership ? ['shopify_ownership_provider_required'] : []),
+      ...(provider?.configured !== true ? ['separate_render_read_provider_required'] : []),
+      ...((provider?.requirements || []).filter(code => ['render_target_required', 'separate_render_read_key_required',
+        'deployment_key_reuse_forbidden', 'exact_service_key_pin_required', 'read_only_key_confirmation_required'].includes(code)))
+    ];
     return { storeId: row.id, sourceImplemented: true, nativeVerified: Boolean(healthy(saved, configured && schemaReady)), configured, schemaReady,
       domain: view(saved, configured && schemaReady), available: Boolean(healthy(saved, configured && schemaReady)),
       registrationApproved: mutationsApproved,
+      configuration: { readOnly: !mutationsApproved, requirements: [...new Set(requirements)],
+        hostnameRequired: !saved, hostnameRule: 'Use one dedicated non-www checkout subdomain of this exact connected Shopify store’s verified merchant-owned primary domain. Do not change the Shopify storefront, canonical merchant origin or customer account hostname.' },
       message: !schemaReady ? 'Checkout domain schema is not installed. Existing checkout service is unchanged.'
         : !configured ? 'Exact-service Render and Shopify verification providers are not configured.'
         : !saved ? 'No custom domain was supplied or claimed. Claim a dedicated checkout subdomain of the connected store’s verified primary domain.'
@@ -228,6 +254,7 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
     try {
       await bounded(signal => nativeStore(session, row, signal, async native => {
         scopedHostname(hostname, native.primary);
+        if (hostname === appHost || hostname === target) changed();
         renderService(await provider.service({ signal }), target);
         await native.assertCurrent();
         await transaction(async client => {
@@ -270,8 +297,10 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
     try {
       await bounded(signal => nativeStore(session, row, signal, async native => {
         sameDomain(saved, row, target, native.primary, native.shopId); scopedHostname(saved.hostname, native.primary);
+        if (saved.hostname === appHost || saved.hostname === target) changed();
         renderService(await provider.service({ signal }), target);
-        const dns = await probe.dns({ hostname: saved.hostname, challenge: saved.challenge, target, signal });
+        const dnsInput = { hostname: saved.hostname, challenge: saved.challenge, target, primaryDomain: native.primary, signal };
+        const dns = await probe.dns(dnsInput);
         if (dns?.ownership !== true) { issue = 'ownership_required'; return; }
         if (dns.target !== true || !Array.isArray(dns.addresses) || !dns.addresses.length || dns.addresses.length > 32
           || dns.addresses.some(ip => !checkoutDomainPublicIPv4(ip))) { issue = 'dns_target_mismatch'; return; }
@@ -301,7 +330,8 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
         }
         // The Render API exposes DNS verification, NOT certificate health.
         // Require a separate authenticated, hostname-checked TLS handshake.
-        certificate = await probe.certificate({ hostname: saved.hostname, addresses: dns.addresses, signal });
+        try { certificate = await probe.certificate({ hostname: saved.hostname, addresses: dns.addresses, signal }); }
+        catch (error) { signal.throwIfAborted(); issue = 'tls_unhealthy'; certificate = null; return; }
         const now = Date.now();
         if (certificate?.authorized !== true || certificate.hostname !== saved.hostname
           || !Number.isFinite(time(certificate.notBefore)) || time(certificate.notBefore) > now
@@ -309,6 +339,21 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
           || !/^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$/.test(certificate.fingerprint || '')) {
           issue = 'tls_unhealthy'; certificate = null; return;
         }
+        // DNS changes during a handshake must not turn into a routing lease.
+        // Keep sockets pinned to the first observation and compare a fresh proof;
+        // do not reconnect to a new address or retry an unknown native operation.
+        const finalDns = await probe.dns(dnsInput);
+        if (finalDns?.ownership !== true) { issue = 'ownership_required'; certificate = null; return; }
+        if (finalDns.target !== true || !Array.isArray(finalDns.addresses) || !finalDns.addresses.length
+          || finalDns.addresses.length > 32
+          || finalDns.addresses.some(ip => !checkoutDomainPublicIPv4(ip))
+          || new Set(finalDns.addresses).size !== new Set(dns.addresses).size
+          || finalDns.addresses.some(ip => !dns.addresses.includes(ip))) {
+          issue = 'dns_target_mismatch'; certificate = null; return;
+        }
+        renderService(await provider.service({ signal }), target);
+        const finalDomain = renderDomain(await provider.domain(saved.hostname, { signal }), { ...saved, provider_domain_id: domain.id });
+        if (finalDomain.verificationStatus !== 'verified') { issue = 'render_unverified'; certificate = null; return; }
         await native.assertCurrent(); signal.throwIfAborted();
         // Native's 24s operation lease is NOT a 5m domain routing proof. The
         // durable routing lease is separately capped by current paid dates.
@@ -383,7 +428,13 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
   }
   async function guardHost(req, url) {
     const host = requestHost(req);
-    if (host === appHost || host === target) return Object.freeze({ custom: false });
+    if (host === appHost) return Object.freeze({ custom: false });
+    // The canonical routing target is not a second merchant/customer origin.
+    // Keep Render's health check available without exposing merchant namespaces.
+    if (host === target) {
+      if (req.method === 'GET' && url.pathname === '/healthz' && !url.search) return Object.freeze({ custom: false });
+      notFound();
+    }
     const binding = await resolveHost(host);
     if (!publicCheckoutDomainPath(url.pathname) && !checkoutDomainAssetPath(url.pathname)) notFound();
     const pageStore = new RegExp(`^/checkout/store/(${UUID_PATH})$`, 'i').exec(url.pathname);
@@ -404,7 +455,7 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
     const match = PROTECTED.exec(url.pathname);
     if (match) {
       if (url.search) fail('invalid_input', 'Checkout domain management accepts no query parameters.');
-      const host = requestHost(req); if (host !== appHost && host !== target) notFound();
+      const host = requestHost(req); if (host !== appHost) notFound();
       if (!context.session?.user || !context.row || context.row.id !== match[1].toLowerCase()) notFound();
       const [, , action] = match; let result;
       if (req.method === 'GET' && !action) result = await status(context.session, context.row);

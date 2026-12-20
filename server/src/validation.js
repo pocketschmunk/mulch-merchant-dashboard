@@ -135,14 +135,15 @@ export function validateConfig(resourceKind, input, plan) {
         if (!priceFields.every(key => Object.hasOwn(input, key))) fail('invalid_input', 'Subscription price, currency and tax mode must be supplied together.');
         if (typeof input.priceMinor !== 'string' || !/^[1-9][0-9]{2,8}$/.test(input.priceMinor)
           || BigInt(input.priceMinor) < 100n || BigInt(input.priceMinor) > 100000000n) fail('invalid_input', 'Subscription price must be a canonical integer-cent string from 100 to 100000000.');
-        if (result.trialDays !== 0) fail('invalid_input', 'Priced subscriber setup supports no trial; trialDays must be zero.');
+        // A trial defers the first real controlled saved-card charge; it never
+        // creates a zero-money payment or a fabricated paid Shopify order.
         // Decimal parsing yields integer basis points, never a floating-point
         // discount calculation. Half cents round up exactly in minor units.
         const discount = String(result.discountPercent);
         if (!/^(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,2})?$/.test(discount)) fail('invalid_input', 'Subscription discount must have at most two decimal places.');
         const [whole, fraction = ''] = discount.split('.');
         const basisPoints = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
-        const renewalMinor = (BigInt(input.priceMinor) * (10000n - basisPoints) + 5000n) / 10000n;
+        const renewalMinor = BigInt(input.priceMinor) - (BigInt(input.priceMinor) * basisPoints + 5000n) / 10000n;
         if (renewalMinor < 100n) fail('invalid_input', 'The discounted subscription price must be at least 100 cents.');
         result = { ...result, priceMinor: input.priceMinor, currency: oneOf(input.currency, ['usd'], 'Currency'), taxMode: oneOf(input.taxMode, ['inclusive', 'exclusive'], 'Tax mode') };
       }

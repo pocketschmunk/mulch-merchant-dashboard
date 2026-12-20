@@ -374,3 +374,77 @@ test('migration installs only in a disposable Unix-socket cluster; checkout iden
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+function discountedOfferFixture() {
+  const f=fixture();f.row.plan='premium';
+  const offer={id:randomUUID(),store_id:f.row.id,kind:'subscription-rule',version:1,status:'active',config:{productId:f.node.product.id,discountPercent:10}};
+  const query=f.pool.query.bind(f.pool);
+  f.pool.query=async (sql,values)=>sql.includes("kind IN ('subscription-rule','offer')")?{rows:[structuredClone(offer)]}:query(sql,values);
+  const selector={offerId:offer.id,offerVersion:offer.version};
+  return {...f,offer,selector};
+}
+
+test('published discount uses new tax quote, exact fee engine and the original idempotent payment path',async()=>{
+  const f=discountedOfferFixture(), created=await f.checkout.createWithOffer(f.row.id,f.input,f.selector);
+  assert.equal(created.summary.originalGoodsMinor,'10000');assert.equal(created.summary.discountMinor,'1000');
+  assert.equal(created.summary.goodsMinor,'9000');assert.equal(created.summary.shippingMinor,'500');
+  assert.equal(created.summary.priceMinor,'9500');
+  assert.equal(BigInt(created.summary.grossMinor),BigInt(created.summary.priceMinor)*108n/100n);
+  assert.equal(created.summary.addedBuyerFeeMinor,'0');
+  assert.equal((await f.checkout.createWithOffer(f.row.id,f.input,f.selector)).id,created.id);
+  const result=await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'});
+  assert.equal(result.status,'succeeded');
+  const attempt=[...f.ledger.attempts.values()][0];
+  assert.equal(attempt.gross_minor,created.summary.grossMinor);
+  assert.equal(attempt.fee_minor,((BigInt(attempt.gross_minor)*150n+5000n)/10000n).toString());
+  assert.equal(attempt.actual_fee_minor,attempt.fee_minor);assert.equal(f.provider.native.chargeCount,1);
+  await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'});
+  assert.equal(f.provider.native.chargeCount,1);
+  await assert.rejects(()=>f.checkout.create(f.row.id,f.input),error=>error.code==='shopper_request_conflict');
+});
+
+test('changed or unpublished discounted offer cannot submit a new payment; public input cannot choose prices',async()=>{
+  const f=discountedOfferFixture(), created=await f.checkout.createWithOffer(f.row.id,f.input,f.selector);
+  f.offer.config.discountPercent=20;
+  await assert.rejects(()=>f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'}));
+  assert.equal(f.provider.native.chargeCount,0);
+  const unpublished=discountedOfferFixture();unpublished.offer.status='draft';
+  await assert.rejects(()=>unpublished.checkout.createWithOffer(unpublished.row.id,unpublished.input,unpublished.selector));
+  for(const field of ['priceMinor','offerId','discountPercent']) {
+    const f=fixture();await assert.rejects(()=>f.checkout.create(f.row.id,{...f.input,[field]:'1'}));
+    assert.equal(f.provider.native.chargeCount,0);
+  }
+  const disabled=fixture({WHOP_ENVIRONMENT:'disabled'});
+  await assert.rejects(()=>disabled.checkout.createWithOffer(disabled.row.id,disabled.input,{offerId:randomUUID(),offerVersion:1}));
+  assert.equal(disabled.provider.native.chargeCount,0);
+});
+
+function savedBuyer(f) {
+  const proof = { subject: 'user_SavedBuyer', accountId: f.binding.accountId, memberId: 'mber_SavedBuyer', paymentMethodId: 'payt_SavedBuyer' };
+  const submit = f.provider.createPayment.bind(f.provider);
+  f.provider.createPayment = async (body, key) => {
+    assert.equal(body.member_id, proof.memberId); assert.equal(body.payment_method_id, proof.paymentMethodId);
+    assert.equal(body.off_session, false); assert.equal('confirmation_token' in body, false);
+    const result = await submit(body, key);
+    Object.assign(result, { member_id: proof.memberId, payment_method_id: proof.paymentMethodId, user: { id: proof.subject } });
+    return result;
+  };
+  return { credential: { memberId: proof.memberId, paymentMethodId: proof.paymentMethodId, offSession: false }, verifyBuyer: async () => ({ ...proof }) };
+}
+test('private saved-card upsell uses the actual shared fee engine and reconciles after buyer session expiry without replay', async () => {
+  const f = fixture(), auth = savedBuyer(f), created = await f.checkout.create(f.row.id, f.input);
+  const result = await f.checkout.payWithSavedMethod(created.id, created.token, auth);
+  assert.equal(result.status, 'succeeded'); assert.equal(f.provider.tokenReads, 0); assert.equal(f.provider.native.chargeCount, 1);
+  const attempt = [...f.ledger.attempts.values()][0]; assert.equal(attempt.fee_minor, '170'); assert.equal(attempt.actual_fee_minor, '170');
+  auth.verifyBuyer = async () => { throw Error('Original buyer session expired'); }; f.state.noAuthority = true;
+  assert.equal((await f.checkout.get(created.id, created.token)).status, 'succeeded');
+  assert.equal(f.provider.native.chargeCount, 1);
+  assert.equal(JSON.stringify(result).includes('payt_SavedBuyer'), false);
+});
+test('public pay rejects saved IDs and private saved-card proof cannot change account, method or identity', async () => {
+  const f = fixture(), auth = savedBuyer(f), created = await f.checkout.create(f.row.id, f.input);
+  await assert.rejects(f.checkout.pay(created.id, created.token, { memberId: auth.credential.memberId, paymentMethodId: auth.credential.paymentMethodId }));
+  const proof = await auth.verifyBuyer(); auth.verifyBuyer = async () => ({ ...proof, accountId: 'biz_OtherStore' });
+  await assert.rejects(f.checkout.payWithSavedMethod(created.id, created.token, auth));
+  assert.equal(f.provider.native.chargeCount, 0);
+});

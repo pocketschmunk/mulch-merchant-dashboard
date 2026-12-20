@@ -8,6 +8,8 @@ import { publicAttempt } from '@mulch/merchant-fees/src/repository.js';
 import { object, uuid, integer, text, fail } from './security.js';
 import { validateConfig } from './validation.js';
 import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
+import { discountedGoodsMinor, offerPricingIdentity, resolveOwnedOfferPricing } from './shopper-offer-pricing.js';
+import { createCustomerUpsellPaymentAdapter } from './customer-upsells-provider.js';
 
 export const SHOPPER_TABLES = Object.freeze({ reviews: 'mulch_shopper_checkout_reviews', checkouts: 'mulch_shopper_checkouts', rateLimits: 'mulch_shopper_rate_limits' });
 const GATES = ['LIVE_PAYMENT_ACTIVATION_APPROVED', 'TAX_INCLUSIVE_SANDBOX_VERIFIED', 'ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE', 'BUYER_FEES_DISABLED_VERIFIED'];
@@ -178,7 +180,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     if (found.rows.length !== 1) fail('shopper_consent_required', 'Current shared fee-policy consent is required.', 409);
     return found.rows[0].id;
   }
-  async function catalog(context, approved, input) {
+  async function catalog(context, approved, input, offerIdentity = null) {
     validContext(context);
     if (input.items.some(item => !approved.allowed_variants.includes(item.variantId))) fail('shopper_variant_unreviewed', 'The cart contains an unreviewed variant.', 409);
     if (!input.shippingAddress || !approved.shipping_resource_id || !Number.isSafeInteger(approved.shipping_version)) {
@@ -209,14 +211,20 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const zone = config.zones.find(item => item.country === input.shippingAddress.country);
     if (!zone) fail('shopper_shipping_unsupported', 'No reviewed shipping zone supports this address.', 409);
     const goodsMinor = input.items.reduce((sum, item) => sum + minor(variants.find(v => v.id === item.variantId).priceMinor) * BigInt(item.quantity), 0n);
-    minor(goodsMinor.toString());
-    const shippingMinor = zone.freeOverMinor !== '0' && goodsMinor >= minor(zone.freeOverMinor) ? 0n : minor(zone.rateMinor);
+    const catalogSnapshot = { shop: { id: shop.id, domain: shop.myshopifyDomain, currency: 'USD', taxesIncluded: shop.taxesIncluded, taxShipping: shop.taxShipping }, variants, items: input.items };
+    const offerPricing = offerIdentity ? await resolveOwnedOfferPricing({ pool, context, input, catalog: catalogSnapshot, identity: offerIdentity }) : null;
+    const adjusted = discountedGoodsMinor(goodsMinor.toString(), offerPricing?.basisPoints ?? 0);
+    const netGoodsMinor = minor(adjusted.goodsMinor);
+    if (netGoodsMinor === 0n) fail('shopper_offer_zero_price_unsupported', 'A discounted merchandise purchase must retain a positive goods price. Free trials use the separate consented subscription schedule.', 409);
+    const shippingMinor = zone.freeOverMinor !== '0' && netGoodsMinor >= minor(zone.freeOverMinor) ? 0n : minor(zone.rateMinor);
     // Whop quotes this reviewed basket as one taxable variant. Never tax exempt shipping by guessing a split.
     if (shippingMinor > 0n && !shop.taxShipping) fail('shopper_shipping_tax_unsupported', 'Tax-exempt shipping requires a separately reviewed implementation.', 409);
-    const priceMinor = minor((goodsMinor + shippingMinor).toString()).toString(); major(priceMinor);
-    return { catalog: { shop: { id: shop.id, domain: shop.myshopifyDomain, currency: 'USD', taxesIncluded: shop.taxesIncluded, taxShipping: shop.taxShipping }, variants, items: input.items },
-      config: { shipping: { id: shipping.id, version: shipping.version, status: shipping.status, config }, plan: context.row.plan },
-      goodsMinor: goodsMinor.toString(), shippingMinor: shippingMinor.toString(), priceMinor };
+    const priceMinor = minor((netGoodsMinor + shippingMinor).toString()).toString(); major(priceMinor);
+    return { catalog: catalogSnapshot,
+      config: { shipping: { id: shipping.id, version: shipping.version, status: shipping.status, config }, plan: context.row.plan,
+        ...(offerPricing ? { offerPricing: { ...offerPricing, ...adjusted } } : {}) },
+      goodsMinor: netGoodsMinor.toString(), originalGoodsMinor: goodsMinor.toString(), discountMinor: adjusted.discountMinor,
+      shippingMinor: shippingMinor.toString(), priceMinor };
   }
   async function product(context, approved) {
     pin();
@@ -232,7 +240,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const approved = reviewSnapshot(await review.current(active.row), active);
     if (!sameHash(mac('review', approved), checkoutRow.review_hash)) conflict();
     if (readCatalog) {
-      const latest = await catalog(active, approved, snapshot.input);
+      const selectedOffer = snapshot.config.offerPricing;
+      const latest = await catalog(active, approved, snapshot.input, selectedOffer ? { offerId: selectedOffer.offerId, offerVersion: selectedOffer.offerVersion } : null);
       if (!sameHash(mac('catalog', latest.catalog), checkoutRow.cart_hash) || !sameHash(mac('config', latest.config), checkoutRow.config_hash)
         || latest.priceMinor !== snapshot.cart.priceMinor) conflict();
       await product(active, approved);
@@ -251,9 +260,10 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const adapter = new WhopPaymentAdapter({ provider, env: { PUBLIC_APP_ORIGIN: origin } });
     return adapter.normalizeQuote(native);
   }
-  async function create(storeId, input) {
+  async function createCheckout(storeId, input, selectedOffer = null) {
     uuid(storeId); const clean = checkoutInput(input); await ready();
-    const requestHash = mac('create-request', { storeId, input: clean });
+    const offerIdentity = selectedOffer ? offerPricingIdentity(selectedOffer) : null;
+    const requestHash = mac('create-request', { storeId, input: clean, ...(offerIdentity ? { offer: offerIdentity } : {}) });
     // Serialize same-store/request before quote. A retry never refreshes or requotes its cart.
     return transaction(async client => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`mulch-shopper:${storeId}:${clean.requestId}`]);
@@ -267,7 +277,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       return authority.withStore(storeId, async context => {
         validContext(context);
         const approved = reviewSnapshot(await review.current(context.row), context);
-        const priced = await catalog(context, approved, clean); await product(context, approved);
+        const priced = await catalog(context, approved, clean, offerIdentity); await product(context, approved);
         const id = randomUUID(), now = Date.now(), expiresAt = new Date(now + 15 * 60000).toISOString();
         const cart = { id, storeId, ownerId: context.row.owner_id, shopDomain: context.binding.shopDomain, shopId: context.binding.shopId,
           accountId: context.binding.accountId, parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: priced.priceMinor,
@@ -292,6 +302,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
           cart_hash: mac('catalog', priced.catalog), config_hash: mac('config', priced.config), price_minor: cart.priceMinor,
           gross_minor: cart.grossMinor, tax_minor: cart.taxMinor, tax_mode: cart.overrideTaxType,
           summary: { storeName: context.row.name, currency: 'usd', goodsMinor: priced.goodsMinor, shippingMinor: priced.shippingMinor,
+            ...(offerIdentity ? { originalGoodsMinor: priced.originalGoodsMinor, discountMinor: priced.discountMinor } : {}),
             priceMinor: cart.priceMinor, grossMinor: cart.grossMinor, taxMinor: cart.taxMinor, taxMode: cart.overrideTaxType, addedBuyerFeeMinor: '0',
             items: clean.items.map(item => ({ ...item, title: priced.catalog.variants.find(v => v.id === item.variantId).title,
               unitPriceMinor: priced.catalog.variants.find(v => v.id === item.variantId).priceMinor })), inventoryReserved: false },
@@ -304,6 +315,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       });
     });
   }
+  const create = (storeId, input) => createCheckout(storeId, input);
+  const createWithOffer = (storeId, input, offer) => createCheckout(storeId, input, offer);
   async function attempt(row) {
     const found = await pool.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1 AND command_key=$2', [row.store_id, `mulch-checkout-${row.id}`]);
     if (found.rows.length > 1) conflict();
@@ -327,7 +340,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     await pool.query('UPDATE mulch_shopper_checkouts SET action_ciphertext=$2,updated_at=clock_timestamp() WHERE id=$1',
       [row.id, vault.seal(action, `mulch-shopper-action:${row.id}`)]);
   }
-  function engine(row, snapshot, guard) {
+  function engine(row, snapshot, guard, serverAuthorization) {
     const guarded = {
       quote: async (body, key) => { if (!guard) blocked(); await guard('quote-before'); pin(); const native = await provider.quote(body, key); quoteNative(native); await guard('quote-after'); return native; },
       createPayment: async (body, key) => { if (!guard) blocked(); await guard('payment-post'); pin(); return provider.createPayment(body, key); },
@@ -342,7 +355,16 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       },
       applicationFee: async id => { const saved = await attempt(row); if (id !== saved?.payment_id) conflict(); await ledgerIdentity(row); pin(); return provider.applicationFee(id); }
     };
-    const adapter = new WhopPaymentAdapter({ provider: guarded, env: { PUBLIC_APP_ORIGIN: origin } });
+    const intent = row.engine_input_ciphertext ? vault.open(row.engine_input_ciphertext, `mulch-shopper-command:${row.id}`) : null;
+    if (intent && !sameHash(mac('engine-command', intent), row.command_hash)) conflict();
+    const adapter = intent?.savedBuyer ? createCustomerUpsellPaymentAdapter({ provider: guarded, env: { PUBLIC_APP_ORIGIN: origin },
+      serverAuthorization: { credential: intent.credential, verifyBuyer: async () => {
+        // A new quote/POST still requires genuine live buyer proof. Original
+        // payment reads after browser expiry use only the sealed original identity.
+        const proof = guard ? await serverAuthorization?.verifyBuyer?.() : intent.savedBuyer;
+        if (!proof || ['subject','memberId','paymentMethodId','accountId'].some(k => proof[k] !== intent.savedBuyer[k])) conflict();
+        return proof;
+      } } }) : new WhopPaymentAdapter({ provider: guarded, env: { PUBLIC_APP_ORIGIN: origin } });
     const original = adapter.paymentPayload.bind(adapter);
     // Shopper-only override. Existing merchant adapter and ciphertext remain untouched.
     adapter.paymentPayload = (preparation, quote, calculation) => ({ ...original(preparation, quote, calculation), return_url: checkoutUrl(row.id) });
@@ -442,11 +464,25 @@ export function createShopperCheckout({ pool, models, authority, review, provide
   async function pay(id, token, input) {
     object(input, ['confirmationToken'], ['confirmationToken']);
     if (typeof input.confirmationToken !== 'string' || !/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken)) fail('invalid_input', 'A one-time card confirmation token is required.');
+    return payInternal(id, token, { credential: input.confirmationToken });
+  }
+  /** Server-only composition hook. Public pay still accepts ONLY a fresh ctok.
+   * No browser-selected member/method IDs or merchant session confer authority. */
+  async function payWithSavedMethod(id, token, serverAuthorization) {
+    object(serverAuthorization, ['credential','verifyBuyer'], ['credential','verifyBuyer']);
+    object(serverAuthorization.credential, ['memberId','paymentMethodId','offSession'], ['memberId','paymentMethodId','offSession']);
+    if (serverAuthorization.credential.offSession !== false || typeof serverAuthorization.verifyBuyer !== 'function'
+      || !/^mber_[A-Za-z0-9]{1,100}$/.test(serverAuthorization.credential.memberId || '')
+      || !/^payt_[A-Za-z0-9]{1,100}$/.test(serverAuthorization.credential.paymentMethodId || '')) conflict();
+    return payInternal(id, token, serverAuthorization);
+  }
+  async function payInternal(id, token, serverAuthorization) {
+    const credential = serverAuthorization.credential;
     let row = await authorize(id, token); const snapshot = open(row); let saved = await attempt(row);
     let intent;
     if (row.engine_input_ciphertext) {
       intent = vault.open(row.engine_input_ciphertext, `mulch-shopper-command:${id}`);
-      if (intent.credential !== input.confirmationToken || !sameHash(mac('engine-command', intent), row.command_hash)) conflict();
+      if (!sameHash(mac('payment-credential', intent.credential), mac('payment-credential', credential)) || !sameHash(mac('engine-command', intent), row.command_hash)) conflict();
     }
     if (saved?.payment_id) { await engine(row, snapshot).reconcile(saved.id); return publicState(row); }
     if (saved && !['quoting', 'prepared', 'unknown', 'submitting'].includes(saved.status)) return publicState(row);
@@ -456,7 +492,14 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       const consentId = await current(context, snapshot, row);
       await register(context, snapshot, row, consentId);
       if (!intent) {
-        intent = { credential: input.confirmationToken, orderReference: `mulch-checkout:${id}`, priceMinor: snapshot.cart.priceMinor,
+        let savedBuyer;
+        if (typeof credential === 'object') {
+          const proof = await serverAuthorization.verifyBuyer();
+          if (!proof || !/^user_[A-Za-z0-9]{1,100}$/.test(proof.subject || '') || proof.accountId !== row.account_id
+            || proof.memberId !== credential.memberId || proof.paymentMethodId !== credential.paymentMethodId) conflict();
+          savedBuyer = Object.fromEntries(['subject','memberId','paymentMethodId','accountId'].map(k => [k,proof[k]]));
+        }
+        intent = { credential, ...(savedBuyer ? { savedBuyer } : {}), orderReference: `mulch-checkout:${id}`, priceMinor: snapshot.cart.priceMinor,
           expectedGrossMinor: snapshot.cart.grossMinor, expectedTaxMinor: snapshot.cart.taxMinor, taxTreatment: snapshot.cart.overrideTaxType,
           billingAddress: snapshot.cart.billingAddress, shippingAddress: snapshot.cart.shippingAddress };
         row = await transaction(async client => {
@@ -473,14 +516,14 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       }
       saved = await attempt(row);
       // A consumed token is not read again for a saved attempt; replay uses its exact encrypted command/key.
-      if (!saved) { pin(); await provider.verifyToken(intent.credential, row.account_id, snapshot.cart.billingAddress, context.native.deadline); }
+      if (!saved && typeof intent.credential === 'string') { pin(); await provider.verifyToken(intent.credential, row.account_id, snapshot.cart.billingAddress, context.native.deadline); }
       // Re-read the catalog/product at entry and immediately before POST. Every
       // quote still brackets current owner/account/review/consent/expiry checks.
       // This uses at most 16 scoped native reads, matching checkout authority's
       // bounded query budget rather than disabling its ownership guards.
       const guard = stage => current(context, snapshot, row, { readCatalog: stage === 'payment-post' });
       await guard();
-      await engine(row, snapshot, guard).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
+      await engine(row, snapshot, guard, serverAuthorization).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
       return publicState(row);
     });
   }
@@ -526,6 +569,6 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     [mac('rate-limit', bucket), window, new Date((window + 2) * seconds * 1000).toISOString()])).rows[0];
     if (!found || found.hits > limit) fail('rate_limited', 'Too many checkout requests. Try again later.', 429);
   }
-  return Object.freeze({ configured, storeInfo, create, authorize, get, pay, chargeForMerchant, checkoutAdapter, rateLimit, reconcileCompletion, schemaReady: () => schemaReady(pool) });
+  return Object.freeze({ configured, storeInfo, create, createWithOffer, authorize, get, pay, payWithSavedMethod, chargeForMerchant, checkoutAdapter, rateLimit, reconcileCompletion, schemaReady: () => schemaReady(pool) });
 }
 export default createShopperCheckout;

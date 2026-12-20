@@ -102,7 +102,7 @@ async function server(f,work) {
 }
 async function establish(request,extra={}) { const access=capability();const input=choice(extra);const result=await request('consent',{body:input,access});assert.equal(result.status,200);return{access,input,sessionId:result.data.sessionId}; }
 async function bind(request,access) { return request('events',{access,body:{kind:'checkout',checkoutId:CHECKOUT},headers:{'X-Mulch-Checkout-Token':'genuine-checkout-token'}}); }
-function paymentProof(extra={}) { return{checkout_id:CHECKOUT,store_id:STORE,status:'succeeded',payment_id:'pay_trackingtest',gross_minor:'123456',checkout_gross_minor:'123456',tax_minor:'3456',checkout_tax_minor:'3456',fee_minor:'3457',actual_fee_minor:'3457',refunded_minor:'0',counted_at:new Date().toISOString(),summary:{items:[{variantId:'gid://shopify/ProductVariant/123',quantity:2}]},...extra}; }
+function paymentProof(extra={}) { return{checkout_id:CHECKOUT,store_id:STORE,status:'succeeded',payment_id:'pay_trackingtest',gross_minor:'123456',checkout_gross_minor:'123456',tax_minor:'3456',checkout_tax_minor:'3456',fee_minor:'3457',actual_fee_minor:'3457',refunded_minor:'0',counted_at:new Date().toISOString(),summary:{currency:'usd',items:[{variantId:'gid://shopify/ProductVariant/123',quantity:2}]},...extra}; }
 
 test('public matcher exposes only exact tracking paths, never generic authentication bypass',()=>{
   assert.equal(isCustomerTrackingPublicPath(`/api/tracking/stores/${STORE}/consent`),true);
@@ -212,7 +212,7 @@ test('bounded worker never sends after original publication or provider destinat
 });
 test('Meta retries are bounded and Google unknown/non-2xx outcomes are never automatically replayed',async()=>{
   for(const providerName of['meta','google']){
-    const provider={configured:true,canSend:async()=>true,send:async()=>({state:'retry',issue:'provider_unknown'})};const f=fixture({provider});f.repository.targetList=[{provider:providerName,destinationId:providerName==='meta'?'123456':'G-TRACKING'}];
+    const provider={configured:true,canSend:async()=>true,send:async()=>({state:'retry',issue:'provider_retry'})};const f=fixture({provider});f.repository.targetList=[{provider:providerName,destinationId:providerName==='meta'?'123456':'G-TRACKING'}];
     await server(f,async request=>{await establish(request,{metaAds:true,googleAnalytics:true});const job=[...f.repository.jobs.values()][0];job.attempts=4;await f.controller.dispatchOutbox();assert.equal(job.state,providerName==='meta'?'exhausted':'unknown');assert.equal(job.attempts,5);});
   }
 });
@@ -228,8 +228,9 @@ test('provider/database exceptions are sanitized and never returned as secrets o
 });
 
 const CAPI_ENV={MULCH_TRACKING_CAPI_ENABLED:'yes',MULCH_TRACKING_CAPI_APPROVED:'yes',MULCH_TRACKING_META_STORE_ID:STORE,MULCH_TRACKING_META_PIXEL_ID:'123456',MULCH_TRACKING_META_ACCESS_TOKEN:'isolated-test-token',MULCH_TRACKING_META_GRAPH_VERSION:'v25.0',MULCH_TRACKING_GOOGLE_STORE_ID:STORE,MULCH_TRACKING_GOOGLE_MEASUREMENT_ID:'G-TRACKING',MULCH_TRACKING_GOOGLE_API_SECRET:'isolated-test-secret'};
-const providerSession=()=>({id:randomUUID(),origin:ORIGIN,analytics:true,meta_ads:true,google_analytics:true,ad_user_data:false,ad_personalization:false,user_agent:'Tracking test agent',consent_at:new Date().toISOString()});
-const providerEvent=()=>({id:randomUUID(),kind:'payment',payment_id:'pay_trackingtest',gross_minor:'123456',occurred_at:new Date().toISOString(),items:[{variantId:'gid://shopify/ProductVariant/123',quantity:2}]});
+const PROVIDER_SESSION = randomUUID();
+const providerSession=()=>({id:PROVIDER_SESSION,store_id:STORE,origin:ORIGIN,analytics:true,meta_ads:true,google_analytics:true,ad_user_data:false,ad_personalization:false,user_agent:'Tracking test agent',consent_at:new Date(Date.now()-1000).toISOString()});
+const providerEvent=()=>({id:randomUUID(),store_id:STORE,session_id:PROVIDER_SESSION,source:'verified-fee-ledger',currency:'USD',kind:'payment',payment_id:'pay_trackingtest',gross_minor:'123456',occurred_at:new Date().toISOString(),items:[{variantId:'gid://shopify/ProductVariant/123',quantity:2}]});
 test('Meta schema uses required website fields, hashed opaque ID and stable deduplication ID; no contact PII',()=>{
   const event=providerEvent(),payload=trackingProviderPayload('meta',event,providerSession());assert.equal(payload.data[0].event_id,event.id);assert.equal(payload.data[0].action_source,'website');assert.equal(payload.data[0].event_name,'Purchase');assert.equal(payload.data[0].custom_data.value,1234.56);assert.match(payload.data[0].user_data.external_id[0],/^[a-f0-9]{64}$/);assert.doesNotMatch(JSON.stringify(payload),/email|address|client_ip|token/);
 });
@@ -292,4 +293,62 @@ test('collection availability is never earned by schema/configuration alone with
   assert.equal(status.firstParty.schemaReady, true);
   assert.equal(status.firstParty.available, false);
   assert.equal(status.nativeVerified, false);
+});
+
+test('gap release: GA4 worker revalidates immutable receipt and sends exact net prices once after genuine buyer consent', async () => {
+  const calls = [];
+  const provider = createCustomerTrackingCapi({ env: CAPI_ENV, fetchImpl: async (url, options) => {
+    calls.push({ url, payload: JSON.parse(options.body) }); return new Response(null, { status: 204 });
+  } });
+  const f = fixture({ provider }); f.repository.targetList = [{ provider: 'google', destinationId: 'G-TRACKING' }];
+  await server(f, async request => {
+    const s = await establish(request, { googleAnalytics: true }); await bind(request, s.access);
+    f.repository.payments.set(CHECKOUT, paymentProof({ summary: { currency: 'usd', goodsMinor: '120000', shippingMinor: '0', priceMinor: '120000',
+      grossMinor: '123456', taxMinor: '3456', taxMode: 'exclusive', addedBuyerFeeMinor: '0',
+      items: [{ variantId: 'gid://shopify/ProductVariant/123', quantity: 2, unitPriceMinor: '60000' }] } }));
+    assert.equal((await f.controller.recordPaymentCompletion({ checkoutId: CHECKOUT })).recorded, true);
+    await f.controller.dispatchOutbox(); await f.controller.dispatchOutbox();
+    const purchases = calls.filter(call => call.payload.events[0].name === 'purchase'); assert.equal(purchases.length, 1);
+    assert.equal(purchases[0].payload.events[0].params.value, 1200); assert.equal(purchases[0].payload.events[0].params.tax, 34.56);
+    assert.equal(purchases[0].payload.events[0].params.items[0].price, 600);
+    assert.equal((await f.controller.recordPaymentCompletion({ checkoutId: CHECKOUT })).duplicate, true);
+    assert.equal((await f.controller.status({ id: STORE })).nativeVerified, false);
+  });
+});
+test('gap release: a changed or refunded immutable payment receipt prevents pending conversion sends', async () => {
+  const f = fixture(); f.repository.targetList = [{ provider: 'meta', destinationId: '123456' }];
+  await server(f, async request => {
+    const s = await establish(request, { metaAds: true }); await bind(request, s.access);
+    f.repository.payments.set(CHECKOUT, paymentProof()); await f.controller.recordPaymentCompletion({ checkoutId: CHECKOUT });
+    f.repository.payments.set(CHECKOUT, paymentProof({ refunded_minor: '1' })); await f.controller.dispatchOutbox();
+    assert.equal(f.sends.filter(call => call.event.kind === 'payment').length, 0);
+    const job = [...f.repository.jobs.values()].find(row => f.repository.events.get(row.event_id).kind === 'payment');
+    assert.equal(job.state, 'rejected'); assert.equal(job.last_issue, 'provider_rejected');
+  });
+});
+test('gap release: uncertain/throwing Meta outcomes are terminal and never become a retry, even with stable event IDs', async () => {
+  for (const outcome of ['throw','unknown','retry']) {
+    let calls = 0; const provider = { configured: true, canSend: async () => true, send: async () => {
+      calls++; if (outcome === 'throw') throw new Error('private-provider-error'); return { state: outcome, issue: 'provider_unknown' };
+    } };
+    const f = fixture({ provider }); f.repository.targetList = [{ provider: 'meta', destinationId: '123456' }];
+    await server(f, async request => { await establish(request, { metaAds: true }); await f.controller.dispatchOutbox(); await f.controller.dispatchOutbox();
+      assert.equal(calls, 1); assert.equal([...f.repository.jobs.values()][0].state, 'unknown'); });
+  }
+});
+test('gap release: explicit Meta retries preserve the original payload and exhaust at five synthetic responses', async () => {
+  const payloads = []; const provider = createCustomerTrackingCapi({ env: CAPI_ENV, fetchImpl: async (_url, options) => {
+    payloads.push(options.body); return new Response('', { status: 429 });
+  } });
+  const f = fixture({ provider }); f.repository.targetList = [{ provider: 'meta', destinationId: '123456' }];
+  await server(f, async request => { await establish(request, { metaAds: true }); const job = [...f.repository.jobs.values()][0];
+    for (let i = 0; i < 6; i++) { job.next = 0; await f.controller.dispatchOutbox({ limit: 1 }); }
+    assert.equal(payloads.length, 5); assert.equal(new Set(payloads).size, 1); assert.equal(job.state, 'exhausted'); assert.equal(job.attempts, 5);
+  });
+});
+test('gap release: blocked destinations remain visible with sanitized diagnostics when publication is unavailable', async () => {
+  const f = fixture({ provider: createCustomerTrackingCapi({ env: {} }) }); f.repository.targetList = [{ provider: 'google', destinationId: 'G-TRACKING' }]; f.setLive(false);
+  const status = await f.controller.status({ id: STORE }); assert.equal(status.firstParty.available, false);
+  assert.equal(status.destinations[0].issue, 'delivery_disabled'); assert.equal(status.destinations[0].nativeVerified, false);
+  assert.equal(status.destinations[0].protocol, 'ga4-measurement-protocol'); assert.equal(status.deliveryPolicy.unknownOutcomeReplay, false);
 });

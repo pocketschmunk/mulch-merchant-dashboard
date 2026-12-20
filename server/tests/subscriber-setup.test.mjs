@@ -82,7 +82,7 @@ test('validation preserves exact legacy five fields and accepts only complete ca
   for (const priceMinor of ['0', '99', '0100', '+100', '100.00', ' 100', '100000001', 100, null]) {
     assert.throws(() => validateConfig('subscription-rule', { ...PRICED, priceMinor }, 'premium'), coded('invalid_input'));
   }
-  for (const change of [{ currency: 'USD' }, { currency: 'eur' }, { taxMode: 'automatic' }, { trialDays: 1 },
+  for (const change of [{ currency: 'USD' }, { currency: 'eur' }, { taxMode: 'automatic' }, { trialDays: 91 },
     { discountPercent: 1.001 }, { discountPercent: 1.00000000001 }, { priceMinor: '100', discountPercent: 1 }, { discountPercent: 100 }]) {
     assert.throws(() => validateConfig('subscription-rule', { ...PRICED, ...change }, 'premium'), coded('invalid_input'));
   }
@@ -102,7 +102,7 @@ test('pure previews use integer basis points, BigInt half-up cents, exact cadenc
   assert.deepEqual(PRICED, original);
   for (const [cadence, billingPeriodDays] of [['weekly', 7], ['monthly', 30], ['quarterly', 90]]) {
     const preview = subscriberPreview({ ...PRICED, cadence, priceMinor: '201', discountPercent: 50, taxMode: 'inclusive' });
-    assert.equal(preview.renewalPriceMinor, '101'); assert.equal(preview.firstChargeMinor, '101');
+    assert.equal(preview.renewalPriceMinor, '100'); assert.equal(preview.firstChargeMinor, '100');
     assert.equal(preview.billingPeriodDays, billingPeriodDays); assert.equal(preview.additionalInitialChargeMinor, '0');
   }
   for (const [priceMinor, discountPercent, expected] of [['10005', 33.33, '6670'], ['999', 1.25, '987'],
@@ -132,7 +132,7 @@ test('status is an exact sanitized draft view and preserves legacy offers with h
   assert.deepEqual(result.whop, { accountCreated: true, verificationApproved: true, state: 'verified', readyForSubscriptions: false });
   assert.equal(result.offers[0].item, ITEM); assert.deepEqual(result.offers[0].preview, subscriberPreview(PRICED));
   assert.deepEqual(result.offers[0].issues, []); assert.equal(result.offers[1].item, legacy); assert.equal(result.offers[1].preview, null);
-  assert.ok(result.offers[1].issues.some(issue => /price/i.test(issue))); assert.ok(result.offers[1].issues.some(issue => /trial/i.test(issue)));
+  assert.ok(result.offers[1].issues.some(issue => /price/i.test(issue))); assert.ok(!result.offers[1].issues.some(issue => /unsupported.*trial/i.test(issue)));
   assert.equal(result.offers[2].preview, null); assert.ok(result.offers[2].issues.some(issue => /ACTIVE/.test(issue)));
   assert.match(result.message, /disabled/); assert.doesNotMatch(JSON.stringify(result), /do-not-disclose|biz_hidden|prod_native|shopId|readyForPayments/);
   assert.deepEqual(f.events, ['storeRow', 'shopify.status', 'storeRow', 'shopify.products', 'storeRow', 'merchantOnboarding.status', 'storeRow', 'resources', 'storeRow']);
@@ -198,7 +198,7 @@ test('save delegates only validated Resource fields and existing model version/p
 });
 
 test('new setup saves reject legacy/partial/client fields and unavailable, foreign or malformed snapshot products', async () => {
-  for (const config of [LEGACY, { ...LEGACY, priceMinor: '10000' }, { ...PRICED, trialDays: 1 },
+  for (const config of [LEGACY, { ...LEGACY, priceMinor: '10000' }, { ...PRICED, trialDays: 91 },
     { ...PRICED, productId: 'gid://shopify/Product/0' }, { ...PRICED, accountId: 'biz_client' }]) {
     const f = fixture(); await assert.rejects(f.service.save(SESSION, ROW, { title: ITEM.title, config }));
     assert.equal(f.state.saved.length, 0); assert.equal(f.events.includes('shopify.products'), false);
@@ -239,7 +239,7 @@ test('internal recipe binds the verified child/product, has exact modern fields,
   assert.deepEqual(Object.keys(recipe), ['body', 'idempotencyKey', 'readyForPayments', 'requiresRenewalFeeVerification']);
   for (const [cadence, days] of [['weekly', 7], ['quarterly', 90]]) {
     const next = compileSubscriberVariant({ ...args, resource: { ...args.resource, config: { ...PRICED, cadence, priceMinor: '201', discountPercent: 50 } } });
-    assert.equal(next.body.billing_period, days); assert.equal(next.body.initial_price, 0); assert.equal(next.body.renewal_price, 1.01);
+    assert.equal(next.body.billing_period, days); assert.equal(next.body.initial_price, 0); assert.equal(next.body.renewal_price, 1);
   }
   for (const binding of [null, { ...BINDING, storeId: OTHER }, { ...BINDING, ownerId: OTHER },
     { ...BINDING, shopDomain: 'foreign.myshopify.com' }, { ...BINDING, shopId: 'gid://shopify/Shop/999' },

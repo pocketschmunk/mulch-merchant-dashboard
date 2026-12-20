@@ -60,6 +60,7 @@ export function MerchantAiMcpPage({ store, api, csrf }: { store: Store; api: Req
         <Notice>{status.message}</Notice>
         <div className="data-row"><span>Production AI</span><span>{status.assistant.configured ? `${status.assistant.model} · ${status.assistant.catalogVerified ? 'catalog validated' : 'catalog validation required on first question'}` : 'Not configured — no sandbox credential fallback'}</span></div>
         <p className="muted">Limits: {status.limits.aiPerMinute} questions/minute, {status.limits.aiRequestsPerDay} questions/day, {status.limits.aiTokenBudgetPerDay.toLocaleString()} reserved tokens/day per store. Failed calls retain their reservation.</p>
+        <p className="muted">This provider supports only a separately configured official OpenAI production endpoint. Configuration and catalog validation are not native verification. A timeout may still have incurred provider usage; failed questions are never retried automatically.</p>
       </>}
       <button className="button secondary" disabled={visible.busy} onClick={refresh}>Refresh capability status</button>
       <form className="stack" onSubmit={event => { event.preventDefault(); if (!blocked && aiConsent && sources.length && question.trim()) void perform(async () => ({ answer: await askMerchantAi(api, store.id, csrf, { question, sources, period, accepted: true }), data: null })); }}>
@@ -78,6 +79,7 @@ export function MerchantAiMcpPage({ store, api, csrf }: { store: Store; api: Req
     </Panel>
     <Panel title="Scoped merchant MCP access">
       <p>Endpoint: <code>{status?.mcp.endpoint ?? '/api/merchant-mcp'}</code>. Use an MCP client supporting Streamable HTTP, a bearer Authorization header and negotiated session/version headers. Sessions expire within one hour. SSE streaming is not offered.</p>
+      <p className="muted">Supported negotiated revisions: {status?.mcp.protocolVersions.join(', ') ?? '2025-06-18, 2025-03-26'}. Send initialize, then notifications/initialized, then tools/list or tools/call. Standard _meta request metadata is accepted but never used as tool arguments or authority. Clients requiring OAuth discovery or newer-only revisions are not supported.</p>
       <p className="muted">Tokens grant only the selected read scopes of this store, remain subject to paid access, and cannot call arbitrary tools or write operations. Save a token only in your trusted MCP client; never in a URL. Creating a token explicitly consents to that client reading its selected scopes.</p>
       <form className="stack" onSubmit={event => { event.preventDefault(); if (!blocked && mcpConsent && scopes.length && name.trim()) void perform(async (_, valid) => { const issued = await issueMerchantAiToken(api, store.id, csrf, { name, scopes, expiresInDays: days, accepted: true }); if (!valid()) return {}; const fallback = status ? { ...status, mcp: { ...status.mcp, tokens: [issued.token, ...status.mcp.tokens] } } : null; return { issued, status: await loadMerchantAi(api, store.id).catch(() => fallback) }; }); }}>
         <label>Client label<input maxLength={60} value={name} onChange={event => setName(event.target.value)} /></label>

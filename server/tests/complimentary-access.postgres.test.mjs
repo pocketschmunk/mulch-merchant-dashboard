@@ -17,7 +17,7 @@ if (connection && !safe) throw new Error('Refusing a nonlocal or nontest databas
 test('complimentary Premium is a verified, durable, one-store grant without payment or administrator authority', { skip: !safe }, async t => {
   const pool = new Pool({ connectionString: connection });
   const owner = { id: COMPLIMENTARY_USER_ID, email: COMPLIMENTARY_EMAIL, name: 'Complimentary local fixture' };
-  const other = { id: randomUUID(), email: `other-${randomUUID()}@example.test`, name: 'Other fixture' };
+  const other = { id: randomUUID(), email: `other-${randomUUID()}@example.invalid`, name: 'Other fixture' };
   const models = new Models(pool);
   let providerCalls = 0;
   const billing = createEntitlements({ pool, env: {}, transport() { providerCalls++; throw new Error('No provider calls permitted'); } });
@@ -78,7 +78,7 @@ test('complimentary Premium is a verified, durable, one-store grant without paym
       await pool.query('UPDATE mulch_users SET email_verified_at=now() WHERE id=$1', [owner.id]);
     });
     await t.test('changed or recreated same-email identities never inherit the grant', async () => {
-      await pool.query("UPDATE mulch_users SET email='renamed-complimentary@example.test' WHERE id=$1", [owner.id]);
+      await pool.query("UPDATE mulch_users SET email='renamed-complimentary@example.invalid' WHERE id=$1", [owner.id]);
       await pool.query('UPDATE mulch_users SET email=$2,email_verified_at=now() WHERE id=$1', [other.id, owner.email]);
       assert.equal(await complimentaryPremiumAccess(pool, { ...other, email: owner.email }), null);
       assert.equal(await complimentaryPremiumAccess(pool, owner), null);

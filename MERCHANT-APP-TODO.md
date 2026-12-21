@@ -62,7 +62,7 @@ Source evidence: 19 pure exact-money/whitelist backend fixtures passed; new prov
 
 ## December 4 — owner administrator access exception
 
-- [x] Give only the existing durable verified `main@mulchcheckout.com` owner account administrator access independent of subscription/refund status. Recheck exact server-bound user ID, durable verified email and actual owned store bindings; keep ordinary merchant payment, authentication, CSRF, tenancy, Shopify installation and payment-activation protections intact. No client role claim or new free signup/access path.
+- [x] Give only the existing durable verified owner account administrator access independent of subscription/refund status. Keep its exact identity pair in private server configuration, not source. Recheck the configured user ID, durable verified email and actual owned store bindings; keep ordinary merchant payment, authentication, CSRF, tenancy, Shopify installation and payment-activation protections intact. No client role claim or new free signup/access path.
 - [x] Show administrator access/subscription exemption honestly in the dashboard and billing panel, without claiming an active paid period or changing Whop payment/membership records or original paid entitlement evidence.
 - [ ] Complete focused source/local-fixture checks and deploy only the intended dashboard changes through its existing automatic Render main deployment. No new schema/environment/credentials/plans, native provider operations, customer-payment activation, separate checkout, sandbox or Shopify homepage changes.
 

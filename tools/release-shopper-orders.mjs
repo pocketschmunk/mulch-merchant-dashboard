@@ -37,6 +37,8 @@ try {
     'TAX_INCLUSIVE_SANDBOX_VERIFIED', 'ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE', 'BUYER_FEES_DISABLED_VERIFIED'];
   if (gates.some(key => ['yes', 'true'].includes(settings.get(key))) || settings.get('WHOP_ENVIRONMENT') === 'production'
     || settings.get('MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED') !== 'true' || !settings.get('PAYLOAD_ENCRYPTION_KEY') || !settings.get('WHOP_API_KEY')) stop();
+  const expectedOwnerUserId = settings.get('MULCH_OWNER_ADMIN_USER_ID');
+  if (typeof expectedOwnerUserId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(expectedOwnerUserId)) stop();
   stage = 'connection-info';
   const info = await read(`/postgres/${DATABASE}/connection-info`);
   stage = 'connection-target';
@@ -49,7 +51,7 @@ try {
   pool = new Pool(options);
   const binding = (await pool.query(`SELECT s.owner_id,s.shop_domain,n.account_id,n.parent_account_id
     FROM mulch_app_stores s JOIN mulch_merchant_whop_accounts n ON n.store_id=s.id WHERE s.id=$1`, [STORE])).rows;
-  if (binding.length !== 1 || binding[0].owner_id !== '75e90a75-74c9-4248-b594-655a625279c5'
+  if (binding.length !== 1 || binding[0].owner_id !== expectedOwnerUserId
     || binding[0].shop_domain !== 'mulch-integration-test.myshopify.com' || binding[0].account_id !== ACCOUNT
     || binding[0].parent_account_id !== PARENT) stop();
   stage = 'additive-schema';

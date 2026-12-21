@@ -8,8 +8,8 @@
   "exports": { ".": "./src/app.js", "./models": "./src/models.js" },
   "scripts": {
     "check": "node tools/check.mjs",
-    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
-    "test:postgres": "node --test --test-concurrency=1 tests/postgres.test.mjs"
+    "test": "node --import ./tests/test-access-identities.mjs --test --test-concurrency=1 tests/*.test.mjs",
+    "test:postgres": "node --import ./tests/test-access-identities.mjs --test --test-concurrency=1 tests/postgres.test.mjs"
   },
   "dependencies": { "pg": "8.23.1", "@mulch/merchant-fees": "workspace:*", "@shopify/admin-api-client": "2.0.1", "@whop/sdk": "2.8.1" }
 }

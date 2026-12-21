@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createEnrollmentApi } from '../src/lib/customer-subscription-enrollment';
 import { publishedSubscriptionOffers } from '../src/lib/customer-subscription-offers';
 import { newSubscriptionDraft, previewSubscription, validateSubscriptionDraft } from '../src/lib/subscriberSetup';
-const checkoutId='f6fffe8a-c003-43da-a14b-970bcae57664',offerId='75e90a75-74c9-4248-b594-655a625279c5';
+const checkoutId='f6fffe8a-c003-43da-a14b-970bcae57664',offerId='00000000-0000-4000-8000-000000000101';
 const token='synthetic-trial-capability-only',termsHash='8'.repeat(64),origin='https://subscriptions.example.test';
 const signal=new AbortController().signal;
 const terms={storeId:checkoutId,title:'Synthetic trial',cadence:'monthly',grossMinor:'9450',taxMinor:'700',shippingMinor:'0',trialDays:7,discountPercent:12.5,quantity:1,trialChargeMinor:'0',trialCreatesOrder:false,firstPayment:'saved-card-after-trial'};

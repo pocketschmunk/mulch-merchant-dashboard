@@ -18,7 +18,7 @@ export DATABASE_URL="postgresql://ubuntu@127.0.0.1:$PORT/mulch_app_test"
 export TEST_DATABASE_URL="$DATABASE_URL"
 if [[ "$#" -gt 0 ]]; then
   # Each supplied test owns any schema it needs; no production DSN is accepted.
-  node --test --test-concurrency=1 "$@"
+  node --import ./server/tests/test-access-identities.mjs --test --test-concurrency=1 "$@"
   exit 0
 fi
 "$PG_BIN/createdb" -h 127.0.0.1 -p "$PORT" -U ubuntu mulch_fee_test

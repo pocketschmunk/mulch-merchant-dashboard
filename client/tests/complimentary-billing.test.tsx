@@ -9,7 +9,7 @@ import { validStoreAccess } from '../src/lib/access';
 import { authenticatedLandingPath } from '../src/lib/onboarding-navigation';
 import type { Store, Access, Session, MerchantBillingSnapshot } from '../src/types';
 Object.assign(globalThis, { React });
-const store: Store = { id: 'a5358ed0-9199-4ba5-86f4-924fdc2eaefa', name: 'Complimentary fixture',
+const store: Store = { id: '00000000-0000-4000-8000-000000000102', name: 'Complimentary fixture',
   shopDomain: 'complimentary-fixture.myshopify.com', country: 'US', plan: 'premium', planStatus: 'active', accessSource: 'complimentary',
   readiness: { shopify: 'unconnected', payments: 'unconnected', storeReview: 'pending', consent: false }, lifetimeGrossMinor: '0', earnedBasisPoints: 280 };
 const snapshot: MerchantBillingSnapshot = { storeId: store.id, plan: 'premium', planStatus: 'active', accessSource: 'complimentary', paidAccessUntil: null, verificationExpiresAt: null };

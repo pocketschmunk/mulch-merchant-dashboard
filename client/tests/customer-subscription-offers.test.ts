@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {publishedSubscriptionOffers} from '../src/lib/customer-subscription-offers';
-const checkout='f6fffe8a-c003-43da-a14b-970bcae57664',id='75e90a75-74c9-4248-b594-655a625279c5',origin='https://mulch-merchant-dashboard.onrender.com';
+const checkout='f6fffe8a-c003-43da-a14b-970bcae57664',id='00000000-0000-4000-8000-000000000101',origin='https://mulch-merchant-dashboard.onrender.com';
 const path=`/customer-subscriptions/checkouts/${checkout}/offers/${id}`,offer={offerId:id,title:'Physical subscription',cadence:'monthly',grossMinor:'10800',url:origin+path};
 test('only affirmative published availability returns minimal exact-route offer DTOs',()=>{assert.deepEqual(publishedSubscriptionOffers({available:false,offers:[offer]},checkout,origin),[]);assert.deepEqual(publishedSubscriptionOffers({available:true,offers:[{...offer,subject:'user_Private',paymentMethod:'private'}]},checkout,origin),[{offerId:id,title:offer.title,cadence:'monthly',grossMinor:'10800',path}]);});
 test('offer discovery rejects external, other-checkout and capability-bearing URLs',()=>{for(const url of ['https://attacker.test'+path,origin+path+'?token=private',origin+path+'#token=private',origin+path.replace(checkout,id),'https://user:pass@mulch-merchant-dashboard.onrender.com'+path])assert.deepEqual(publishedSubscriptionOffers({available:true,offers:[{...offer,url}]},checkout,origin),[]);});

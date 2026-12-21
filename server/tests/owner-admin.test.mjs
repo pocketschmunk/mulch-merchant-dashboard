@@ -8,7 +8,7 @@ const storeId = '00000000-0000-4000-8000-000000000001';
 const entitlementId = '00000000-0000-4000-8000-000000000002';
 test('owner admin is exact durable identity, never an email-only/client role grant', async () => {
   const pool = { query() { throw new Error('must not query'); } };
-  for (const user of [null, {}, { ...owner, id: storeId }, { ...owner, email: 'other@mulchcheckout.com' },
+  for (const user of [null, {}, { ...owner, id: storeId }, { ...owner, email: 'other-owner-fixture@example.invalid' },
     { id: storeId, email: OWNER_ADMIN_EMAIL, role: 'admin' }]) {
     assert.equal(await ownerAdministratorAccess(pool, user), null);
   }

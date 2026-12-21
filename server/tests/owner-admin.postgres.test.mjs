@@ -16,7 +16,7 @@ if (connection && !safe) throw new Error('Refusing nonlocal/non-test database; n
 test('owner administrator access uses durable local proof, not a paid record mutation', { skip: !safe }, async t => {
   const pool = new Pool({ connectionString: connection });
   const owner = { id: OWNER_ADMIN_USER_ID, email: OWNER_ADMIN_EMAIL, name: 'Owner fixture only' };
-  const other = { id: randomUUID(), email: `other-${randomUUID()}@example.test`, name: 'Other fixture' };
+  const other = { id: randomUUID(), email: `other-${randomUUID()}@example.invalid`, name: 'Other fixture' };
   const storeId = randomUUID(); const otherStore = randomUUID();
   const entitlementId = randomUUID(); const otherEntitlement = randomUUID();
   const models = new Models(pool);
@@ -96,7 +96,7 @@ test('owner administrator access uses durable local proof, not a paid record mut
       await pool.query('UPDATE mulch_users SET email_verified_at=NULL WHERE id=$1', [owner.id]);
       assert.equal(await ownerAdministratorAccess(pool, owner), null);
       await assert.rejects(models.storeRow(owner.id, storeId), error => error.status === 404);
-      await pool.query("UPDATE mulch_users SET email_verified_at=now(),email='renamed-owner@example.test' WHERE id=$1", [owner.id]);
+      await pool.query("UPDATE mulch_users SET email_verified_at=now(),email='renamed-owner@example.invalid' WHERE id=$1", [owner.id]);
       assert.equal(await ownerAdministratorAccess(pool, owner), null);
       await assert.rejects(models.storeRow(owner.id, storeId), error => error.status === 404);
     });

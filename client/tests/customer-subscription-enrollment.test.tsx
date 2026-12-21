@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {CustomerSubscriptionEnrollment} from '../src/pages/CustomerSubscriptionEnrollment';
 import {createEnrollmentApi,enrollmentCapability,enrollmentRequestId,mountSubscriptionSetup,parseEnrollmentRoute} from '../src/lib/customer-subscription-enrollment';
-const checkoutId='f6fffe8a-c003-43da-a14b-970bcae57664',offerId='75e90a75-74c9-4248-b594-655a625279c5',setupId='93b48ba8-0066-4b37-88c9-42ad9c311b94';
+const checkoutId='f6fffe8a-c003-43da-a14b-970bcae57664',offerId='00000000-0000-4000-8000-000000000101',setupId='93b48ba8-0066-4b37-88c9-42ad9c311b94';
 const route={checkoutId,offerId},token='isolated-test-capability-token',csrf='isolated-test-customer-csrf',termsHash='3'.repeat(64);
 function storage(){const values=new Map<string,string>();return{getItem:(k:string)=>values.get(k)??null,setItem:(k:string,v:string)=>{values.set(k,v);},values};}
 test('customer enrollment dispatch requires exact checkout and offer UUIDs',()=>{assert.deepEqual(parseEnrollmentRoute(`/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`),route);for(const p of ['/customer-subscriptions/checkouts/x/offers/y',`/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}/extra`, '/dashboard/customer-subscriptions'])assert.equal(parseEnrollmentRoute(p),null);});

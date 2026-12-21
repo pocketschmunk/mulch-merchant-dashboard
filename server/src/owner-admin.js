@@ -1,15 +1,17 @@
+import { OWNER_ADMIN_IDENTITY, accessExceptionSqlLiteral } from './access-exceptions-config.js';
+
 // Owner-authorized subscription exemption, not Whop payment evidence.
 // Pin the existing durable identity: a newly registered/recreated same-email
 // account, client role field or another merchant never receives this grant.
-export const OWNER_ADMIN_USER_ID = '75e90a75-74c9-4248-b594-655a625279c5';
-export const OWNER_ADMIN_EMAIL = 'main@mulchcheckout.com';
-export const OWNER_ADMIN_SQL = `e.user_id='${OWNER_ADMIN_USER_ID}'::uuid AND EXISTS (
+export const OWNER_ADMIN_USER_ID = OWNER_ADMIN_IDENTITY?.userId ?? null;
+export const OWNER_ADMIN_EMAIL = OWNER_ADMIN_IDENTITY?.email ?? null;
+export const OWNER_ADMIN_SQL = OWNER_ADMIN_IDENTITY ? `e.user_id=${accessExceptionSqlLiteral(OWNER_ADMIN_USER_ID)}::uuid AND EXISTS (
   SELECT 1 FROM mulch_users admin_user WHERE admin_user.id=e.user_id
-    AND admin_user.email='${OWNER_ADMIN_EMAIL}' AND admin_user.auth_provider='email'
-    AND admin_user.email_verified_at IS NOT NULL)`;
+    AND admin_user.email=${accessExceptionSqlLiteral(OWNER_ADMIN_EMAIL)} AND admin_user.auth_provider='email'
+    AND admin_user.email_verified_at IS NOT NULL)` : 'FALSE';
 
 export async function ownerAdministratorAccess(pool, user) {
-  if (user?.id !== OWNER_ADMIN_USER_ID || user?.email !== OWNER_ADMIN_EMAIL) return null;
+  if (!OWNER_ADMIN_IDENTITY || user?.id !== OWNER_ADMIN_USER_ID || user?.email !== OWNER_ADMIN_EMAIL) return null;
   // The retained entitlement is only a store binding, not a synthetic payment.
   // No lease, paid date, active flag, provider ID or billing check is changed.
   const { rows } = await pool.query(`SELECT e.id,e.store_id FROM mulch_entitlements e

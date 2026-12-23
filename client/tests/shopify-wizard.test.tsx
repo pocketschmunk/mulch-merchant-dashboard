@@ -20,8 +20,8 @@ const groups = [
   ['confirm-store', 'dedicated-app', 'app-version', 'app-urls', 'release-app'],
   ['app-credentials', 'connect-shopify'], ['customer-data-access', 'sync-snapshots'],
   ['fee-policy', 'connect-payments', 'refresh-payments'], ['review-store'],
-  ['download-connector', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls', 'remove-alternate-checkouts'],
-  ['preview-handoff', 'authorized-payment-tests', 'publish-after-approval'],
+  ['download-connector', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls', 'remove-alternate-checkouts', 'preview-handoff'],
+  ['authorized-payment-tests', 'publish-after-approval'],
 ];
 const primaryIds = ['configure-app', 'connect-shopify', 'sync-snapshots', 'connect-payments', 'review-store', 'install-storefront', 'publish-after-approval'];
 const text = (html: string) => html.replace(/<[^>]*>/g, '').replaceAll('&#x27;', "'").replaceAll('&amp;', '&').replaceAll('&gt;', '>').replaceAll('&lt;', '<');
@@ -54,12 +54,13 @@ test('seven stable primary pages group every untouched legacy instruction exactl
 });
 
 test('new and saved app primary configuration keeps the same merchant-owned dedicated app', () => {
-  assert.match(pages[0].paragraphs.join(' '), /Create a dedicated Mulch Dashboard Sync app.*store’s Dev Dashboard and organization/);
+  assert.match(pages[0].paragraphs.join(' '), /select Create app → Start from Dev Dashboard and name it Mulch Dashboard Sync.*belongs to this store’s organization/);
   const saved = shopifyWizardPages({ ...app, saved: true, clientId: 'PUBLIC_ID_NOT_IN_GUIDE' });
-  assert.match(saved[0].paragraphs.join(' '), /saved Mulch Dashboard Sync app.*same dedicated app/);
-  assert.doesNotMatch(saved[0].paragraphs.join(' '), /Create a dedicated/);
-  assert.match(saved[1].paragraphs.join(' '), /BOTH credential fields blank/);
-  assert.match(saved[1].paragraphs.join(' '), /owner approval.*never returned or refilled/);
+  assert.match(saved[0].paragraphs.join(' '), /Open the saved Mulch Dashboard Sync app/);
+  assert.doesNotMatch(saved[0].paragraphs.join(' '), /Create app/);
+  assert.match(saved[1].paragraphs.join(' '), /leave BOTH credential fields blank/);
+  assert.match(saved[1].paragraphs.join(' '), /reuses the saved app/);
+  assert.match(saved[1].tip ?? '', /not your Mulch sign-in/);
   assert.doesNotMatch(JSON.stringify(saved), /PUBLIC_ID_NOT_IN_GUIDE/);
 });
 
@@ -129,7 +130,8 @@ test('OAuth return and stored downstream reading position cannot forge connectio
   assert.equal(walkthroughVerified(pages[2], unconnected), false);
   assert.equal(walkthroughVerified(pages[6], status()), false);
   assert.doesNotMatch(render(6, unconnected), /Server confirms|Setup complete|Payments active|type="checkbox"/);
-  assert.match(text(render(6, unconnected)), /Reading this final page does not approve, publish or activate anything/);
+  assert.match(text(render(6, unconnected)), /Keep the copy unpublished until Mulch confirms approval/);
+  assert.doesNotMatch(text(render(6, unconnected)), /Connected to Shopify|Products and orders imported|Not done yet/);
   assert.equal(shopifyWizardResumeIndex(pages, status(), shopDomain, { version: 1, stepId: 'app-urls', open: true }), 2);
 });
 
@@ -181,7 +183,7 @@ test('configuration places exact URL and scope copies inline rather than requiri
   assert.match(primary, /Copy Required access scopes/);
   assert.match(text(primary), /Embedded app OFF/);
   assert.match(text(primary), /Shopify API 2026-10/);
-  assert.match(text(primary), /release the version/);
+  assert.match(text(primary), /select Release/);
 });
 
 test('connection form is rendered once and only on the connection page, keeping the dialog action inline', () => {
@@ -220,7 +222,9 @@ test('wizard sync calls only supplied controls and stays disabled without actual
   ]) assert.match(render(2, current, controls), /data-shopify-sync="true" disabled="">Sync now</);
   assert.match(render(2, status(), { ...controls, busy: true }), /data-shopify-sync="true" disabled="">Sync now</);
   assert.match(render(2), /data-shopify-sync="true" disabled="">Sync now</);
-  assert.match(render(2, status({ shopDomain: 'other-store.myshopify.com' }), controls), /Not verified by current server status/);
+  assert.match(render(2, status({ shopDomain: 'other-store.myshopify.com' }), controls), />Not done yet</);
+  assert.match(render(2, status(), controls), />Not done yet</);
+  assert.match(render(2, status({ sync: { ...status().sync, state: 'completed', lastSyncedAt: '2026-12-22T00:00:00Z' } }), controls), />Products and orders imported</);
 });
 
 test('sync accepts equivalent paid-order grants, not arbitrary extra scopes', () => {
@@ -233,8 +237,7 @@ test('sync accepts equivalent paid-order grants, not arbitrary extra scopes', ()
 test('protected customer data and hosted private identity remain distinct explicit approvals', () => {
   const syncText = text(render(2));
   for (const phrase of ['Level 1: Customer data', 'Settings → Customer data use', 'Selected is not approval',
-    'Level 2', 'First and last name', 'Phone number (default and billing)', 'Address (shipping and billing)',
-    'Do not request those fields unless a separately reviewed feature', 'Products and orders publish together',
+    'Level 2 fields (name, email, phone, address) are not needed', 'Products and orders publish together',
     'do not create a new app or replace working credentials']) assert.ok(syncText.includes(phrase), phrase);
   const paymentText = text(render(3));
   for (const phrase of ['Record fee-policy consent', 'actual registered country', 'Whop’s hosted setup',
@@ -243,37 +246,45 @@ test('protected customer data and hosted private identity remain distinct explic
   assert.doesNotMatch(render(3), /type="password"|Server confirms|type="checkbox"/);
 });
 
-test('preferred same-custom-app embed explains authorization and leaves manual ZIP as a collapsed alternative', () => {
-  const html = render(5), primary = html.slice(0, html.indexOf('<details'));
-  assert.match(text(primary), /same merchant-owned custom app/);
-  assert.match(text(primary), /Mulch-operator-authorized developer deployment/);
-  assert.match(text(primary), /does not deploy or install it/);
-  assert.match(text(primary), /enable the Mulch embed and save/);
-  assert.match(text(primary), /settings link does not prove the embed is installed or ready/);
-  assert.match(text(primary), /App embed settings are unavailable/);
-  assert.match(html, /<summary>Manual connector ZIP alternative — task references \(5\)<\/summary>/);
+test('storefront embed page keeps every embed instruction, the Themes shortcut and the preview check together', () => {
+  const html = render(5), primary = html.slice(0, html.indexOf('<details')), copy = text(primary);
+  assert.match(copy, /Add the Mulch checkout embed to your store/);
+  assert.match(copy, /Follow each page in order\. Your place is saved in this browser tab/);
+  assert.match(copy, /“Cart checkout guard” \(from the “Mulch cart checkout” extension\)/);
+  assert.match(html, /<ol class="walkthrough-checklist"><li>Mulch adds the embed to your Mulch Dashboard Sync app for you/);
+  assert.match(html, /<a href="mailto:main@mulchcheckout.com">main@mulchcheckout.com<\/a>/);
+  for (const phrase of ['email main@mulchcheckout.com and ask us to add the “Mulch cart checkout” embed to your app',
+    'open Online Store → Themes. On your live theme, click ⋯ → Duplicate to make a copy',
+    'On the copy, click ⋯ → Edit',
+    'Theme settings \(paintbrush icon, bottom left\) → App embeds → turn on “Cart checkout guard” → Save \(top right\)',
+    'Click Preview on the copy, add a product to the cart and click the Mulch checkout button',
+    'No “Cart checkout guard” in App embeds? Reload the editor and check you are editing the copy, not the live theme',
+    'manual connector ZIP route below']) assert.ok(copy.includes(phrase), phrase);
+  assert.match(html, new RegExp(`<a class="button primary" href="https://${shopDomain}/admin/online_store/themes" target="_blank" rel="noopener noreferrer">Open Online Store → Themes</a>`));
+  assert.match(html, /<button type="button" class="button">Open Shopify Admin<\/button>/);
+  assert.doesNotMatch(primary, /activateAppId|after deployment|does not deploy or install/);
+  assert.match(html, /<summary>Manual connector ZIP route \(no embed needed\) \(6\)<\/summary>/);
   assert.doesNotMatch(primary, /<pre>|Download this store’s connector ZIP/);
   assert.match(text(html), /ZIP is not a full theme and cannot be uploaded as one/);
   assert.match(text(html), /assets\/mulch-shopper-checkout.js/);
   assert.match(text(html), /snippets\/mulch-shopper-checkout.liquid/);
   assert.match(html, /<pre><code>/);
-  assert.match(text(html), /no Shop Pay or native Shopify checkout fallback/);
-  assert.doesNotMatch(html, /automatically deployed|Embed installed|Setup complete/);
+  assert.match(text(html), /without submitting a payment/);
+  const publish = text(render(6));
+  assert.match(publish, /Mulch runs a controlled test payment with you/);
+  assert.match(publish, /Online Store → Themes → ⋯ on the copy → Publish/);
+  assert.doesNotMatch(publish, /Reading this final page/);
 });
 
-test('validated embed settings link has an honest after-deployment label and cannot point at another store', () => {
-  const embedActivationUrl = `https://${shopDomain}/admin/themes/current/editor?context=apps&activateAppId=fixture-id/mulch-checkout`;
-  const html = render(5, status(), { embedActivationUrl });
-  assert.match(html, /target="_blank" rel="noopener noreferrer">Open app embed settings \(after deployment\)</);
-  assert.doesNotMatch(html, /App embed settings are unavailable here|Server confirms|Embed installed/);
-  for (const url of ['javascript:alert(1)', `http://${shopDomain}/admin/themes/current/editor`,
-    'https://another-store.myshopify.com/admin/themes/current/editor', `https://${shopDomain}/checkout`,
-    `https://${shopDomain}:444/admin/themes/current/editor`, `https://user:pass@${shopDomain}/admin/themes/current/editor`,
-    `${embedActivationUrl}#synthetic`, ` ${embedActivationUrl}`, `${embedActivationUrl}\n`]) {
-    const unsafe = render(5, status(), { embedActivationUrl: url });
-    assert.doesNotMatch(unsafe, />Open app embed settings \(after deployment\)</);
-    assert.match(unsafe, /App embed settings are unavailable here/);
+test('themes shortcut is only offered for a valid selected shop domain', () => {
+  const current = status();
+  const currentApp = current.merchantApp!;
+  const html = (domain: string) => renderToStaticMarkup(<ShopifyWalkthroughDialog app={currentApp} status={{ ...current, shopDomain: domain }} shopDomain={domain}
+    steps={shopifyWalkthroughSteps(currentApp)} pages={shopifyWizardPages(currentApp)} index={5} onClose={() => {}} onStep={() => {}} onAction={() => {}} />);
+  for (const domain of ['evil.example.com', 'shop.myshopify.com.evil.test', 'javascript:alert(1)', 'SHOP.myshopify.com', ' shop.myshopify.com']) {
+    assert.doesNotMatch(html(domain), /Open Online Store → Themes|Open Shopify Admin/);
   }
+  assert.match(html('good-store.myshopify.com'), /https:\/\/good-store\.myshopify\.com\/admin\/online_store\/themes/);
 });
 
 test('dialog defaults to old detail mode even when slots are provided, with bounded indices', () => {

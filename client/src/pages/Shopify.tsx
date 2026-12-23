@@ -70,8 +70,6 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   const reusableCredentials = Boolean(app?.saved || pendingCredentials);
   const showCredentials = credentialsOpen || Boolean(wizardOpen && app && !reusableCredentials);
   const duplicateCredentials = Boolean(app && showCredentials && clientId.trim() && clientSecret === clientId.trim());
-  const embedActivationUrl = app?.saved && /^[A-Za-z0-9_-]{16,128}$/.test(app.clientId || '') && /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shopDomain)
-    ? `https://${shopDomain}/admin/themes/current/editor?context=apps&activateAppId=${encodeURIComponent(app.clientId!)}/mulch-checkout` : undefined;
   const connectionContent = <form id="shopify-connection" className="form-stack" method="post" autoComplete="off" onSubmit={event => { event.preventDefault(); onConnect?.(); }}>
     {app && <>
       <Field label="Bound Shopify shop domain" hint="This form cannot rebind your store. Initial unused-store typo recovery is a separate action."><input readOnly autoComplete="off" value={shopDomain} /></Field>
@@ -124,7 +122,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
       {status && !redacted && <ShopifySetupWalkthrough key={storeId || shopDomain} app={app} status={error || busy ? null : status} shopDomain={shopDomain} storeId={storeId}
         connectionContent={connectionContent} paymentsContent={paymentsContent} reviewContent={reviewContent} storefrontContent={storefrontContent}
-        embedActivationUrl={embedActivationUrl} onOpenChange={setWizardOpen} onRefresh={onRefresh} onSync={onSync} busy={busy} error={error} message={message}
+        onOpenChange={setWizardOpen} onRefresh={onRefresh} onSync={onSync} busy={busy} error={error} message={message}
         autoOpen={!status.connected && Boolean(app?.ready && !app.saved)} />}
       {!wizardOpen && connectionContent}
     </Panel>

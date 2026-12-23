@@ -212,71 +212,75 @@ export interface ShopifyWizardPage extends ShopifyWalkthroughStep {
 /** Seven reading pages. The legacy detail source remains authoritative and unchanged. */
 export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']> | null): ShopifyWizardPage[] {
   const details = shopifyWalkthroughSteps(app);
+  // Instructions only: imperative steps, no narration, acknowledgments or disclaimers.
   const groups: (Omit<ShopifyWizardPage, 'tasks' | 'fields'> & { taskIds: string[] })[] = [{
-    id: 'configure-app', stage: 'Configure app', title: app
-      ? app.saved ? 'Configure your saved Shopify app' : 'Configure your store’s Shopify app'
-      : 'Confirm your Shopify store',
-    paragraphs: app ? [
+    id: 'configure-app', stage: 'Configure app', title: app ? 'Configure your Shopify app' : 'Confirm your Shopify store',
+    paragraphs: [],
+    steps: app ? [
       app.saved
-        ? 'Open the saved Mulch Dashboard Sync app in this store’s Dev Dashboard and select Create version.'
-        : 'In this store’s Dev Dashboard, select Create app → Start from Dev Dashboard and name it Mulch Dashboard Sync. Make sure it belongs to this store’s organization.',
-      'In the version, set Embedded app OFF, paste the App URL, callback URL and access scopes from below, choose Shopify API 2026-10, then select Release.',
-    ] : ['Check that the shop domain above is your store. This connection mode needs no Shopify app or credentials.'],
-    tip: app ? 'Copy every value exactly with the copy buttons; the App URL is not your shop domain.' : 'Your store must be the one shown at the top of this guide.',
+        ? 'Open the Mulch Dashboard Sync app in Dev Dashboard.'
+        : 'In Dev Dashboard, select Create app → Start from Dev Dashboard. Name it Mulch Dashboard Sync.',
+      'Select Create version and set Embedded app OFF.',
+      'Paste the App URL, Callback / redirect URL and access scopes below.',
+      'Set Shopify API 2026-10, then select Release.',
+    ] : ['Check that the shop domain above is your store.'],
     action: app ? 'shopifyAdmin' : undefined,
     taskIds: ['confirm-store', 'dedicated-app', 'app-version', 'app-urls', 'release-app'],
   }, {
-    id: 'connect-shopify', stage: 'Connect Shopify', title: 'Connect Shopify in this tab',
-    paragraphs: [app
-      ? app.saved
-        ? 'Select Connect Shopify below and leave BOTH credential fields blank. Mulch reuses the saved app.'
-        : 'In your app, open Settings → Credentials. Copy the Client ID and Client Secret into the form below, then select Connect Shopify.'
-      : 'Use the form below to connect this store.',
-    'Shopify asks you to approve access. Approve it, come back to this page and select Refresh status.'],
-    tip: app ? 'These are Shopify API credentials from your app, not your Mulch sign-in. The Client Secret is not the same value as the Client ID.' : 'Select Connect Shopify below, then approve access in Shopify.',
+    id: 'connect-shopify', stage: 'Connect Shopify', title: 'Connect Shopify',
+    paragraphs: [], steps: [
+      ...(app && !app.saved ? ['In your app, open Settings → Credentials and copy the Client ID and Client Secret.'] : []),
+      app?.saved ? 'Select Connect Shopify below. Leave both credential fields blank.' : 'Paste both into the form below and select Connect Shopify.',
+      'Approve access in Shopify, then return here and select Refresh status.',
+    ],
     action: 'connection', verification: 'connection', taskIds: ['app-credentials', 'connect-shopify'],
   }, {
-    id: 'sync-snapshots', stage: 'Sync snapshots', title: 'Import products and recent orders',
-    paragraphs: [
-      ...(app ? ['First, request Level 1: Customer data in your app’s Dev Dashboard (Settings → Customer data use) and wait for Shopify to approve it. Orders cannot import until then. Level 2 fields (name, email, phone, address) are not needed.'] : []),
-      'Once connected, select Sync now. Your products and recent orders appear below when the import finishes.',
+    id: 'sync-snapshots', stage: 'Sync snapshots', title: 'Import products and orders',
+    paragraphs: [], steps: [
+      ...(app ? [
+        'In Dev Dashboard, open Settings → Customer data use and select Level 1: Customer data.',
+        'Select Request access. Leave the Level 2 fields (name, email, phone, address) unticked.',
+        'After Shopify approves, return here and select Sync now.',
+      ] : ['Select Sync now.']),
     ],
-    tip: 'Orders show zero on the first sync while Shopify is still approving customer-data access. Wait for approval, then select Sync now again.',
     action: 'sync', verification: 'sync', taskIds: ['customer-data-access', 'sync-snapshots'],
   }, {
-    id: 'connect-payments', stage: 'Connect payments', title: 'Set up payments for this store',
-    paragraphs: [
-      'In Payments, accept the Mulch fee policy and select Record fee-policy consent.',
-      'Select Connect payments and choose the actual registered country of the person or company. Finish Whop’s hosted setup with your identity, business and bank details.',
-      'Come back and select Refresh verification. If Whop needs more, use Continue verification for the same store account, not create another one.',
+    id: 'connect-payments', stage: 'Connect payments', title: 'Set up payments',
+    paragraphs: [], steps: [
+      'In Payments, accept the fee policy and select Record fee-policy consent.',
+      'Select Connect payments and choose your registered country.',
+      'Complete Whop’s setup with your identity, business and bank details.',
+      'Return to Payments and select Refresh verification.',
+      'If Whop asks for more, select Continue verification on the same account.',
     ],
     action: 'payments', taskIds: ['fee-policy', 'connect-payments', 'refresh-payments'],
   }, {
     id: 'review-store', stage: 'Review store', title: 'Review the store with Mulch',
-    paragraphs: ['Ask Mulch to check your products, variants, tax and shipping with you. Keep customer payments disabled until Mulch approves.'],
+    paragraphs: [], steps: [
+      'Ask Mulch to review your products, variants, tax and shipping.',
+      'Keep customer payments disabled until Mulch approves.',
+    ],
     action: 'payments', taskIds: ['review-store'],
   }, {
-    id: 'install-storefront', stage: 'Install storefront', title: 'Add the Mulch checkout embed to your own Shopify app',
-    paragraphs: [
-      'The embed is an app embed called “Cart checkout guard”. It puts the Mulch checkout button on your cart page, cart drawer and cart notification, and hides the Shopify checkout buttons in those carts. You deploy it into your own Mulch Dashboard Sync app with the Shopify CLI; Mulch never needs access to your app.',
+    id: 'install-storefront', stage: 'Install storefront', title: 'Add the Mulch checkout embed',
+    paragraphs: [], steps: [
+      'Download your store’s connector ZIP at the bottom of this page.',
+      'Install Node.js 18+ and run npm install -g @shopify/cli@latest.',
+      'In an empty folder, run shopify app config link --client-id YOUR_CLIENT_ID with your app’s public Client ID from the connection form above, and choose Mulch Dashboard Sync.',
+      'Copy extensions/mulch-checkout from the ZIP next to shopify.app.toml, then run shopify app deploy and confirm the release in Shopify.',
+      'Online Store → Themes: duplicate your live theme.',
+      'On the copy, select ⋯ → Edit → Theme settings (paintbrush icon) → App embeds → turn on “Cart checkout guard” → Save.',
+      'Select Preview, add a product to the cart and click the Mulch checkout button. Do not enter payment details.',
+      'If “Cart checkout guard” is missing, reload the editor and check you are editing the copy, not the live theme.',
     ],
-    steps: [
-      'Download your store’s connector ZIP from the bottom of this Shopify page. It includes the extensions/mulch-checkout folder with your app’s Client ID and shop domain already filled in (available once your app credentials are saved).',
-      'Install Node.js 18 or later, then run npm install -g @shopify/cli@latest.',
-      'In an empty folder, run shopify app config link --client-id YOUR_CLIENT_ID, pasting the public Client ID shown in the connection form above, and choose your Mulch Dashboard Sync app. Do not create a new app.',
-      'Copy the extensions/mulch-checkout folder from the ZIP next to shopify.app.toml, then run shopify app deploy and confirm the release in Shopify.',
-      'In Shopify Admin, open Online Store → Themes and duplicate your live theme. On the copy, click ⋯ → Edit → Theme settings (paintbrush icon) → App embeds → turn on “Cart checkout guard” → Save.',
-      'Click Preview on the copy, add a product to the cart and click the Mulch checkout button. Mulch checkout should open. Stop there; do not enter payment details.',
-    ],
-    tip: 'No “Cart checkout guard” in App embeds? The deploy in step 4 has not finished, or you are editing the live theme instead of the copy. Redeploy, reload the editor and look again.',
     taskIds: ['download-connector', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls', 'remove-alternate-checkouts', 'preview-handoff'],
   }, {
-    id: 'publish-after-approval', stage: 'Publish after approval', title: 'Publish after Mulch approval',
-    paragraphs: [
-      'Mulch runs a controlled test payment with you and checks it against your fees and Shopify orders.',
-      'When Mulch approves your store and payments, publish the copy: Online Store → Themes → ⋯ on the copy → Publish. Then switch on customer payments in Mulch Payments.',
+    id: 'publish-after-approval', stage: 'Publish after approval', title: 'Publish after approval',
+    paragraphs: [], steps: [
+      'Ask Mulch to run a test payment and reconcile it with your fees and Shopify orders.',
+      'After Mulch approves, publish the copy: Online Store → Themes → ⋯ on the copy → Publish.',
+      'Turn on customer payments in Mulch Payments.',
     ],
-    tip: 'Keep the copy unpublished until Mulch confirms approval.',
     action: 'payments', taskIds: ['authorized-payment-tests', 'publish-after-approval'],
   }];
   return groups.map(({ taskIds, ...page }) => {

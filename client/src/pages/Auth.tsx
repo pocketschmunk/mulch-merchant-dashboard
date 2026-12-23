@@ -98,7 +98,7 @@ export function AuthPage({ path, api, configured, onLogin, onResetSuccess, check
       <button type="button" className="link" onClick={() => switchPlan(selectedPlan === 'standard' ? 'premium' : 'standard')}>Switch to {selectedPlan === 'standard' ? 'Premium ($250/mo)' : 'Standard ($150/mo)'}</button>
     </div>}
     <p className="muted">{verify ? 'Use your single-use email token. Verification does not sign you in or grant paid access.' : reset ? 'Your reset token is single-use. Resetting revokes existing sessions; sign in again afterward.' : checkoutSignup ? 'Create your Mulch account with your email and password, then continue directly to secure Whop checkout. Use the same email at checkout.' : 'Verify your email, sign in, then purchase a plan. No dashboard or configuration is available before verified payment.'}</p>
-    {configured === false && <Notice error>Email authentication is not configured on this server. No email or login has been confirmed.</Notice>}
+    {configured === false && <Notice error>Email authentication is not configured on this server.</Notice>}
     {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
     {(!done || login) && <form onSubmit={submit} className="form-stack">
       {signup && !checkoutSignup && <Field label="Your name"><input autoComplete="name" required maxLength={80} value={name} onChange={event => setName(event.target.value)} /></Field>}

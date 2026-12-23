@@ -47,20 +47,21 @@ test('seven stable primary pages group every untouched legacy instruction exactl
   assert.equal(tasks.length, steps.length);
   for (const old of steps) assert.deepEqual(tasks.find(task => task.id === old.id), old);
   for (const page of pages) {
-    assert.ok(page.title && page.paragraphs.length > 0 && page.paragraphs.length <= 3);
+    assert.ok(page.title && page.paragraphs.length === 0 && page.steps.length > 0 && page.steps.length <= 8);
+    assert.equal(page.tip, undefined);
+    // Instructions only: no narration, acknowledgments or disclaimers in page copy.
+    assert.doesNotMatch(page.steps.join(' '), /\bfor you\b|\bwe\b|\bI\b|Mulch never|This guide|Reading this|does not prove|does not deploy|is not (?:approval|payment|verification)|no automatic/i, page.id);
     assert.deepEqual(page.fields ?? [], [...new Set(page.tasks.flatMap(task => task.fields ?? []))]);
   }
   assert.doesNotMatch(JSON.stringify(pages), /https?:\/\/|clientSecret|encryptedSecret|completedTasks/);
 });
 
 test('new and saved app primary configuration keeps the same merchant-owned dedicated app', () => {
-  assert.match(pages[0].paragraphs.join(' '), /select Create app → Start from Dev Dashboard and name it Mulch Dashboard Sync.*belongs to this store’s organization/);
+  assert.match(pages[0].steps.join(' '), /select Create app → Start from Dev Dashboard\. Name it Mulch Dashboard Sync/);
   const saved = shopifyWizardPages({ ...app, saved: true, clientId: 'PUBLIC_ID_NOT_IN_GUIDE' });
-  assert.match(saved[0].paragraphs.join(' '), /Open the saved Mulch Dashboard Sync app/);
-  assert.doesNotMatch(saved[0].paragraphs.join(' '), /Create app/);
-  assert.match(saved[1].paragraphs.join(' '), /leave BOTH credential fields blank/);
-  assert.match(saved[1].paragraphs.join(' '), /reuses the saved app/);
-  assert.match(saved[1].tip ?? '', /not your Mulch sign-in/);
+  assert.match(saved[0].steps.join(' '), /Open the Mulch Dashboard Sync app in Dev Dashboard/);
+  assert.doesNotMatch(saved[0].steps.join(' '), /Create app/);
+  assert.ok(saved[1].steps.includes('Select Connect Shopify below. Leave both credential fields blank.'));
   assert.doesNotMatch(JSON.stringify(saved), /PUBLIC_ID_NOT_IN_GUIDE/);
 });
 
@@ -130,8 +131,8 @@ test('OAuth return and stored downstream reading position cannot forge connectio
   assert.equal(walkthroughVerified(pages[2], unconnected), false);
   assert.equal(walkthroughVerified(pages[6], status()), false);
   assert.doesNotMatch(render(6, unconnected), /Server confirms|Setup complete|Payments active|type="checkbox"/);
-  assert.match(text(render(6, unconnected)), /Keep the copy unpublished until Mulch confirms approval/);
-  assert.doesNotMatch(text(render(6, unconnected)), /Connected to Shopify|Products and orders imported|Not done yet/);
+  assert.match(text(render(6, unconnected)), /After Mulch approves, publish the copy/);
+  assert.doesNotMatch(text(render(6, unconnected)), />Connected<|>Imported<|>Not connected<|>Not imported</);
   assert.equal(shopifyWizardResumeIndex(pages, status(), shopDomain, { version: 1, stepId: 'app-urls', open: true }), 2);
 });
 
@@ -222,9 +223,9 @@ test('wizard sync calls only supplied controls and stays disabled without actual
   ]) assert.match(render(2, current, controls), /data-shopify-sync="true" disabled="">Sync now</);
   assert.match(render(2, status(), { ...controls, busy: true }), /data-shopify-sync="true" disabled="">Sync now</);
   assert.match(render(2), /data-shopify-sync="true" disabled="">Sync now</);
-  assert.match(render(2, status({ shopDomain: 'other-store.myshopify.com' }), controls), />Not done yet</);
-  assert.match(render(2, status(), controls), />Not done yet</);
-  assert.match(render(2, status({ sync: { ...status().sync, state: 'completed', lastSyncedAt: '2026-12-22T00:00:00Z' } }), controls), />Products and orders imported</);
+  assert.match(render(2, status({ shopDomain: 'other-store.myshopify.com' }), controls), />Not imported</);
+  assert.match(render(2, status(), controls), />Not imported</);
+  assert.match(render(2, status({ sync: { ...status().sync, state: 'completed', lastSyncedAt: '2026-12-22T00:00:00Z' } }), controls), />Imported</);
 });
 
 test('sync accepts equivalent paid-order grants, not arbitrary extra scopes', () => {
@@ -236,41 +237,39 @@ test('sync accepts equivalent paid-order grants, not arbitrary extra scopes', ()
 
 test('protected customer data and hosted private identity remain distinct explicit approvals', () => {
   const syncText = text(render(2));
-  for (const phrase of ['Level 1: Customer data', 'Settings → Customer data use', 'Selected is not approval',
-    'Level 2 fields (name, email, phone, address) are not needed', 'Products and orders publish together',
-    'do not create a new app or replace working credentials']) assert.ok(syncText.includes(phrase), phrase);
+  for (const phrase of ['Settings → Customer data use and select Level 1: Customer data',
+    'Select Request access. Leave the Level 2 fields (name, email, phone, address) unticked',
+    'After Shopify approves, return here and select Sync now', 'Products and orders publish together']) assert.ok(syncText.includes(phrase), phrase);
   const paymentText = text(render(3));
-  for (const phrase of ['Record fee-policy consent', 'actual registered country', 'Whop’s hosted setup',
-    'identity, business and bank details', 'Continue verification', 'same store account, not create another one',
+  for (const phrase of ['Record fee-policy consent', 'choose your registered country', 'Whop’s setup',
+    'identity, business and bank details', 'Continue verification on the same account',
     'Keep customer payments disabled']) assert.ok(paymentText.includes(phrase), phrase);
   assert.doesNotMatch(render(3), /type="password"|Server confirms|type="checkbox"/);
 });
 
-test('storefront embed page has the merchant deploy their own app, keeps the preview check and the Themes shortcut together', () => {
+test('embed page is a bare numbered checklist with the Shopify shortcuts and the manual ZIP fallback', () => {
   const html = render(5), primary = html.slice(0, html.indexOf('<details')), copy = text(primary);
-  assert.match(copy, /Add the Mulch checkout embed to your own Shopify app/);
-  assert.match(copy, /“Cart checkout guard”\. It puts the Mulch checkout button on your cart page/);
-  assert.match(copy, /You deploy it into your own Mulch Dashboard Sync app with the Shopify CLI; Mulch never needs access to your app/);
-  assert.match(html, /<ol class="walkthrough-checklist"><li>Download your store’s connector ZIP from the bottom of this Shopify page/);
-  for (const phrase of ['Client ID and shop domain already filled in',
-    'npm install -g @shopify/cli@latest',
-    'shopify app config link --client-id YOUR_CLIENT_ID, pasting the public Client ID shown in the connection form above',
-    'Copy the extensions/mulch-checkout folder from the ZIP next to shopify.app.toml, then run shopify app deploy',
-    'duplicate your live theme. On the copy, click ⋯ → Edit → Theme settings (paintbrush icon) → App embeds → turn on “Cart checkout guard” → Save',
-    'Click Preview on the copy, add a product to the cart and click the Mulch checkout button',
-    'The deploy in step 4 has not finished, or you are editing the live theme instead of the copy']) assert.ok(copy.includes(phrase), phrase);
-  assert.doesNotMatch(copy, /Mulch adds the embed|Mulch-operator|for you\./);
+  assert.equal(pages[5].paragraphs.length, 0);
+  assert.equal(pages[5].steps.length, 8);
+  assert.match(html, /<ol class="walkthrough-checklist"><li>Download your store’s connector ZIP at the bottom of this page\.<\/li><li>Install Node.js 18\+/);
+  for (const phrase of ['npm install -g @shopify/cli@latest',
+    'shopify app config link --client-id YOUR_CLIENT_ID with your app’s public Client ID from the connection form above, and choose Mulch Dashboard Sync',
+    'Copy extensions/mulch-checkout from the ZIP next to shopify.app.toml, then run shopify app deploy',
+    'Online Store → Themes: duplicate your live theme',
+    'select ⋯ → Edit → Theme settings (paintbrush icon) → App embeds → turn on “Cart checkout guard” → Save',
+    'Select Preview, add a product to the cart and click the Mulch checkout button. Do not enter payment details',
+    'If “Cart checkout guard” is missing, reload the editor and check you are editing the copy, not the live theme']) assert.ok(copy.includes(phrase), phrase);
+  assert.doesNotMatch(copy, /for you|Mulch never|Follow each page|Your place is saved|Opens in a new tab|Mulch adds/);
+  assert.doesNotMatch(primary, /class="notice "/);
   assert.match(html, new RegExp(`<a class="button primary" href="https://${shopDomain}/admin/online_store/themes" target="_blank" rel="noopener noreferrer">Open Online Store → Themes</a>`));
   assert.match(html, /<button type="button" class="button">Open Shopify Admin<\/button>/);
-  assert.match(html, /<summary>Manual connector ZIP route \(no embed needed\) \(6\)<\/summary>/);
+  assert.match(html, /<summary>Connector ZIP \(manual install\) \(6\)<\/summary>/);
   assert.doesNotMatch(primary, /<pre>|Download this store’s connector ZIP/);
   assert.match(text(html), /ZIP is not a full theme and cannot be uploaded as one/);
-  assert.match(text(html), /assets\/mulch-shopper-checkout.js/);
   assert.match(html, /<pre><code>/);
-  assert.match(text(html), /without submitting a payment/);
-  const publish = text(render(6));
-  assert.match(publish, /Mulch runs a controlled test payment with you/);
-  assert.doesNotMatch(publish, /Reading this final page/);
+  const publish = pages[6].steps.join(' ');
+  assert.match(publish, /Ask Mulch to run a test payment/);
+  assert.match(publish, /Turn on customer payments in Mulch Payments/);
 });
 
 test('themes shortcut is only offered for a valid selected shop domain', () => {
@@ -301,7 +300,7 @@ test('dialog defaults to old detail mode even when slots are provided, with boun
 
 test('setup does not auto-open before an explicit hash or valid stored open position', () => {
   const html = renderToStaticMarkup(<ShopifySetupWalkthrough app={app} status={status()} shopDomain={shopDomain} storeId="wizard-store-a" />);
-  assert.match(html, /Seven pages/);
+  assert.match(html, /<h3>Shopify setup<\/h3><p class="fine-print">7 pages<\/p>/);
   assert.match(html, /href="#shopify-app-setup" aria-haspopup="dialog">Get instructions/);
   assert.doesNotMatch(html, /<dialog|<form/);
 });

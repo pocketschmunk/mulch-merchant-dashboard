@@ -41,7 +41,7 @@ export function StoreOnboardingPanel({ state, next, confirmed, busy = false, err
   onSubmit: (event: FormEvent) => void; onRefresh: () => void;
 }) {
   return <Panel title="Correct an initial store-domain typo">
-    <p className="muted">Only an unused store that has never started Shopify authorization can be corrected. This does not transfer a connected store or verify ownership. Your store ID, paid membership, plan and country stay unchanged.</p>
+    <p className="muted">Only a store that has never started Shopify authorization can be corrected.</p>
     {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
     {!state ? error ? <Notice>Eligibility is unknown. Refresh it before making any correction.</Notice> : <Loading text="Checking server eligibility…" /> : <>
       <div className="data-row"><span>Current declared domain</span><strong>{state.shopDomain}</strong></div>

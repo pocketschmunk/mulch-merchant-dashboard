@@ -88,7 +88,7 @@ test('guide offers exact server-provided application/callback values and a read-
   assert.match(html, /<input[^>]*readOnly=""[^>]*value="https:\/\/mulch-fixture\.onrender\.com"/);
   assert.match(html, /<input[^>]*readOnly=""[^>]*value="https:\/\/mulch-fixture\.onrender\.com\/api\/shopify\/callback"/);
   assert.match(html, /<input[^>]*readOnly=""[^>]*value="merchant-app-fixture\.myshopify\.com"/);
-  assert.match(html, /Select and copy exactly/);
+  assert.doesNotMatch(html, /Select and copy exactly|not login credentials/);
   assert.match(html, /Initial unused-store typo recovery is a separate action/);
   const alternate = renderGuide({ ...status, merchantApp: { ...app, applicationUrl: 'https://trusted-fixture.example.test', callbackUrl: 'https://trusted-fixture.example.test/api/shopify/callback' } });
   assert.ok(alternate.includes('value="https://trusted-fixture.example.test"'));

@@ -22,13 +22,12 @@ export function StorefrontConnectorInstall({ storeId }: { storeId: string }) {
       const link = document.createElement('a'); link.href = url; link.download = file.filename;
       document.body.appendChild(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setMessage('Connector ZIP downloaded for this store. Install its two files in an unpublished theme; downloading does not install or activate checkout.');
+      setMessage('Downloaded.');
     } catch (err) { if (!controller.signal.aborted) setError(describeError(err)); }
     finally { if (!controller.signal.aborted && scope.current === controller) setBusy(false); }
   }
   return <section aria-label="Install the Shopify storefront connector">
-    <h3>Install on your Shopify storefront</h3>
-    <p>Use the merchant store that will process sales, not the Shopify store hosting Mulch’s homepage. Each download is configured for this selected Mulch store only.</p>
+    <h3>Connector ZIP</h3>
     {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
     <button className="button primary" disabled={busy} onClick={() => { void download(); }}>{busy ? 'Preparing connector…' : 'Download this store’s connector (.zip)'}</button>
     <ol>

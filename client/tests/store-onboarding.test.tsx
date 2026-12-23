@@ -21,7 +21,8 @@ test('mount only checks eligibility; SSR never calls API, mutates or invents eli
 });
 test('only eligible unused store exposes confirmed correction, without plan/country/binding inputs', () => {
   const html = panel(); assert.match(html, /old.myshopify.com/); assert.doesNotMatch(saveButton(html), /disabled/);
-  assert.match(html, /paid membership, plan and country stay unchanged/);
+  assert.match(html, /Only a store that has never started Shopify authorization can be corrected/);
+  assert.doesNotMatch(html, /does not transfer|stay unchanged/);
   assert.match(html, /cannot release it/); assert.doesNotMatch(html, /name="plan"|name="country"|entitlementId|apiKey/);
 });
 test('unconfirmed, unchanged, empty, busy or server-locked state cannot present an enabled save', () => {

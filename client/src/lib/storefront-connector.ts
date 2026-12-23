@@ -1,7 +1,21 @@
 import { ApiError, storePath } from './api';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const LOWER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const SHOP_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
 export const CONNECTOR_RENDER_CODE = "{% render 'mulch-shopper-checkout', cart_form_id: 'cart' %}";
+
+export function checkoutLoaderScriptTag(appOrigin: string, storeId: string, shopDomain: string): string {
+  const normalizedStore = typeof storeId === 'string' ? storeId.trim().toLowerCase() : '';
+  if (!LOWER_UUID.test(normalizedStore)) return '';
+  if (typeof shopDomain !== 'string' || shopDomain.length > 128 || !SHOP_DOMAIN.test(shopDomain)) return '';
+  if (typeof appOrigin !== 'string' || appOrigin.length > 2048 || /[\s\u0000-\u001f\u007f\\<>"'`{}]/.test(appOrigin)) return '';
+  let parsed: URL;
+  try { parsed = new URL(appOrigin); } catch { return ''; }
+  if (parsed.protocol !== 'https:' || parsed.origin !== appOrigin || parsed.username ||
+      parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') return '';
+  return `<script src="${parsed.origin}/checkout-loader.js?store=${normalizedStore}&shop=${shopDomain}" defer></script>`;
+}
 
 export async function fetchStorefrontConnector(storeId: string, signal?: AbortSignal, fetcher: typeof fetch = fetch): Promise<{ blob: Blob; filename: string }> {
   if (!UUID.test(storeId)) throw new ApiError(400, 'invalid_store', 'Select a valid Mulch store before downloading its connector.');

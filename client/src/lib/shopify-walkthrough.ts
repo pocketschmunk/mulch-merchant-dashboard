@@ -8,7 +8,7 @@ export interface ShopifyWalkthroughStep {
   /** Optional numbered how-to list rendered under the paragraphs. */
   steps?: string[];
   tip?: string;
-  fields?: ('applicationUrl' | 'callbackUrl' | 'scopes' | 'connectorCode')[];
+  fields?: ('applicationUrl' | 'callbackUrl' | 'scopes' | 'checkoutScript')[];
   action?: 'shopifyAdmin' | 'connection' | 'sync' | 'payments';
   verification?: 'connection' | 'sync';
   screenshot?: { label: string; caption: string };
@@ -146,46 +146,38 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
     ],
     action: 'payments',
   }, {
-    id: 'download-connector', stage: 'Storefront', title: 'Download this store’s connector ZIP',
+    id: 'download-connector', stage: 'Storefront', title: 'Copy this store’s checkout script',
     paragraphs: [
-      app
-        ? 'After this store’s app credentials are active, download its connector ZIP below during initial setup. Open INSTALL.md: Option A deploys extensions/mulch-checkout into your existing merchant-owned app; Option B installs the two manual connector files on an unpublished theme copy.'
-        : 'Download this store’s connector ZIP below during initial setup. Follow the manual alternative in INSTALL.md to install the two connector files on an unpublished theme copy.',
-      ...(app ? [
-        'The merchant-bound embed is included only after the app credentials are active. Install Node.js 22+ and the current Shopify CLI, link the existing app with its public Client ID, then deploy the extension using your authorized Shopify account. Do not create another app or new keys.',
-        'The Client Secret is not a deployment credential and is never included in this guide or ZIP. Shopify CLI deployment requires app and organization permissions for the signed-in Shopify account. Initial app release and extension deployment can require separate releases; Mulch does not deploy the extension automatically or install a central App Store app.',
-      ] : []),
-      'The ZIP is not a full theme and cannot be uploaded as one. Downloading it does not install files, publish a theme or activate payments.',
+      'After Shopify is connected, copy this store’s single-line hosted checkout script below. Each store uses its own store ID and shop domain; do not reuse a script line from another store.',
+      'Copying the script does not edit a theme, publish a theme or activate payments.',
     ],
+    fields: ['checkoutScript'],
   }, {
     id: 'duplicate-theme', stage: 'Storefront', title: 'Duplicate your theme and keep it unpublished',
-    paragraphs: ['In Shopify → Online Store → Themes, duplicate your current theme. Keep the duplicate unpublished and make all connector changes only on that duplicate.'],
+    paragraphs: ['In Shopify → Online Store → Themes, duplicate your current theme. Keep the duplicate unpublished and add the checkout script only on that duplicate.'],
     action: 'shopifyAdmin',
     tip: 'Do not edit the live theme or publish the duplicate during installation.',
     screenshot: { label: 'Unpublished duplicate theme', caption: 'Work on a duplicate, not the published theme.' },
   }, {
-    id: 'copy-connector-files', stage: 'Storefront', title: 'Copy the two connector files unchanged',
+    id: 'copy-connector-files', stage: 'Storefront', title: 'Open Layout → theme.liquid on the duplicate',
     paragraphs: [
-      'For the manual alternative only, open Edit code on the unpublished duplicate. Copy assets/mulch-shopper-checkout.js and snippets/mulch-shopper-checkout.liquid from the selected store’s ZIP into those exact paths.',
-      'Copy both files unchanged, including their store-specific configuration. Follow INSTALL.md; do not substitute files from another store or add a global theme-script injection.',
+      'On the unpublished duplicate, select ⋯ → Edit code, then open Layout → theme.liquid.',
+      'Locate the closing </head> tag in theme.liquid. No extra asset or snippet files are needed.',
     ],
-    screenshot: { label: 'Connector files in Edit code', caption: 'The exact asset and snippet paths are assets/mulch-shopper-checkout.js and snippets/mulch-shopper-checkout.liquid.' },
+    screenshot: { label: 'theme.liquid in Edit code', caption: 'Open Layout → theme.liquid on the unpublished duplicate theme.' },
   }, {
-    id: 'replace-checkout-controls', stage: 'Storefront', title: 'Replace the theme’s checkout controls',
+    id: 'replace-checkout-controls', stage: 'Storefront', title: 'Paste the checkout script before </head>',
     paragraphs: [
-      'For the manual alternative only, follow INSTALL.md to replace checkout controls in this duplicate’s cart page, cart drawer and cart notification wherever they are present, using the displayed connector render code.',
-      'The example uses cart_form_id: \'cart\'. The form ID cart is only an example: use the actual cart form ID for each checkout location in your theme. Do not assume every theme uses cart or install this as a global layout injection.',
+      'Paste this store’s single-line checkout script right before </head> in theme.liquid and select Save.',
+      'The hosted loader intercepts Check out buttons across the cart page, cart drawer and cart notification without editing individual cart templates or form IDs.',
     ],
-    fields: ['connectorCode'],
-    tip: 'If your theme’s form or checkout controls are unclear, ask Mulch to review them before proceeding.',
-    screenshot: { label: 'Checkout control replacement', caption: 'Replace controls at the actual cart page, drawer and notification locations using the appropriate form ID.' },
+    tip: 'If your theme uses a non-standard checkout button that is not caught during preview, contact Mulch before publishing.',
+    screenshot: { label: 'Checkout script before </head>', caption: 'Paste the single script line right before </head> in Layout → theme.liquid and select Save.' },
   }, {
-    id: 'remove-alternate-checkouts', stage: 'Storefront', title: 'Remove accelerated and alternate checkout controls',
+    id: 'remove-alternate-checkouts', stage: 'Storefront', title: 'Check that alternate checkouts are blocked',
     paragraphs: [
-      app
-        ? 'For the app embed, enable Cart checkout guard in App embeds on the unpublished duplicate and select Save. For the manual alternative, remove accelerated and alternate checkout controls as instructed in INSTALL.md, including cart page, drawer and notification bypasses.'
-        : 'On the unpublished duplicate, remove accelerated and alternate checkout controls as instructed in INSTALL.md, including any cart page, drawer or notification bypasses.',
-      'There is no Shop Pay or native Shopify checkout fallback. Do not leave alternate checkout buttons that bypass this store’s Mulch connector.',
+      'The hosted checkout script hides accelerated and native Shopify checkout controls inside cart surfaces. Remove any separate dynamic “Buy it now” or third-party express checkout buttons outside the cart.',
+      'There is no Shop Pay or native Shopify checkout fallback. Do not leave alternate checkout buttons that bypass this store’s Mulch checkout.',
     ],
   }, {
     id: 'preview-handoff', stage: 'Storefront', title: 'Check the handoff without a payment',
@@ -203,7 +195,7 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
     id: 'publish-after-approval', stage: 'Review', title: 'Publish only after approval',
     paragraphs: [
       'Keep the duplicate unpublished until store review and payment activation are explicitly approved and the controlled tests and reconciliation have been reviewed.',
-      'Publish only after that explicit review and payment-activation approval. Setup, sync and connector download do not publish a theme or automatically activate customer payments. This guide does not activate payments or override disabled controls.',
+      'Publish only after that explicit review and payment-activation approval. Setup, sync and adding the checkout script do not publish a theme or automatically activate customer payments. This guide does not activate payments or override disabled controls.',
     ],
     tip: 'There is no automatic launch or completion flag. Confirm approval with Mulch before making the duplicate live.',
   });
@@ -253,22 +245,14 @@ export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']
       'Approve Shopify access for this store in this same tab, then return here and select Refresh status below.',
     ],
   }, {
-    id: 'storefront-connector', title: app ? 'Add the storefront embed' : 'Add the storefront connector',
-    steps: app ? [
-      'After this store’s app credentials are active, download the connector ZIP below and open INSTALL.md.',
-      'Install Node.js 22+ and run npm install -g @shopify/cli@latest.',
-      'In an empty folder, run shopify app config link --client-id YOUR_CLIENT_ID using the same app’s public Client ID. Sign in with an authorized Shopify account and select the existing Mulch Dashboard Sync app.',
-      'Copy extensions/mulch-checkout from the ZIP next to shopify.app.toml. Run shopify app deploy and confirm the extension release in Shopify.',
+    id: 'storefront-connector', title: 'Add the checkout script',
+    steps: [
+      'Copy the checkout script below.',
       'Open Online Store → Themes and duplicate your live theme. Keep the copy unpublished.',
-      'On the unpublished copy, select ⋯ → Edit → Theme settings (paintbrush icon) → App embeds. Enable “Cart checkout guard” and select Save.',
-      'Select Preview, add a supported product to the cart and click the Mulch checkout button. Do not enter payment details or submit a payment.',
-      'If “Cart checkout guard” is missing, reload the editor and check the extension deployment and unpublished copy.',
-    ] : [
-      'Download this store’s connector ZIP below and open the manual alternative in INSTALL.md.',
-      'Open Online Store → Themes and duplicate your live theme. Keep the copy unpublished.',
-      'Follow INSTALL.md and the manual installation controls below to add the connector to that unpublished copy.',
-      'Preview the copy and check that a supported cart reaches Mulch checkout. Do not enter payment details or submit a payment.',
+      'On the copy, select ⋯ → Edit code → Layout → theme.liquid. Paste the script right before </head> and select Save.',
+      'Select Preview, add a supported product to the cart and click Check out. Do not enter payment details or submit a payment.',
     ],
+    fields: ['checkoutScript'],
   });
   const groups: (Omit<ShopifyWizardPage, 'tasks' | 'fields'> & { taskIds: string[] })[] = [{
     id: 'configure-app', stage: 'Configure app', title: app ? 'Configure your app and storefront' : 'Connect Shopify and your storefront',

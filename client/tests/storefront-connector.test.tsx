@@ -2,7 +2,7 @@ import * as React from 'react';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { CONNECTOR_RENDER_CODE, fetchStorefrontConnector } from '../src/lib/storefront-connector';
+import { checkoutLoaderScriptTag, CONNECTOR_RENDER_CODE, fetchStorefrontConnector } from '../src/lib/storefront-connector';
 import { StorefrontConnectorInstall } from '../src/pages/StorefrontConnector';
 
 const storeId = '123e4567-e89b-42d3-a456-426614174000';
@@ -28,12 +28,30 @@ test('authentication, payment access, missing store, unexpected MIME, short and 
   }
   await assert.rejects(fetchStorefrontConnector(storeId, undefined, async () => { throw new Error('PRIVATE_PROVIDER_DATA'); }), /Check your connection/);
 });
-test('installation screen distinguishes downloading from installation, publication and payment activation', () => {
-  const html = renderToStaticMarkup(<StorefrontConnectorInstall storeId={storeId} />);
-  assert.match(html, /Download this store’s connector/); assert.match(html, /keep the duplicate unpublished/);
-  assert.match(html, /not a complete theme/); assert.match(html, /cart drawer and cart notification/);
-  assert.match(html, /actual form ID/); assert.match(html, /no Shop Pay or native checkout fallback/);
+test('checkoutLoaderScriptTag validates store UUID, shop domain and bare HTTPS origin', () => {
+  assert.equal(
+    checkoutLoaderScriptTag('https://mulch.example.test', storeId, 'demo-shop.myshopify.com'),
+    `<script src="https://mulch.example.test/checkout-loader.js?store=${storeId}&shop=demo-shop.myshopify.com" defer></script>`,
+  );
+  for (const [origin, id, shop] of [
+    ['http://mulch.example.test', storeId, 'demo-shop.myshopify.com'],
+    ['https://mulch.example.test/path', storeId, 'demo-shop.myshopify.com'],
+    ['https://mulch.example.test', 'not-a-uuid', 'demo-shop.myshopify.com'],
+    ['https://mulch.example.test', storeId, 'evil.example.com'],
+    ['https://mulch.example.test', storeId, 'DEMO.myshopify.com'],
+  ]) {
+    assert.equal(checkoutLoaderScriptTag(origin, id, shop), '');
+  }
+});
+test('installation screen shows single-line hosted checkout script and distinguishes script install from publication and payment activation', () => {
+  const html = renderToStaticMarkup(<StorefrontConnectorInstall storeId={storeId} shopDomain="demo-shop.myshopify.com" appOrigin="https://mulch.example.test" />);
+  assert.match(html, /Copy checkout script/);
+  assert.match(html, /checkout-loader\.js\?store=123e4567-e89b-42d3-a456-426614174000&amp;shop=demo-shop\.myshopify\.com/);
+  assert.match(html, /Keep the copy unpublished/);
+  assert.match(html, /theme\.liquid/);
+  assert.match(html, /&lt;\/head&gt;/);
+  assert.match(html, /no Shop Pay or native checkout fallback/);
   assert.match(html, /does not publish a theme/); assert.match(html, /enable live payments/);
-  assert.doesNotMatch(html, /<iframe|<input[^>]*password|\/checkout\?/);
+  assert.doesNotMatch(html, /Download this store’s connector|assets\/|snippets\/|<iframe|<input[^>]*password|\/checkout\?/);
   assert.equal(CONNECTOR_RENDER_CODE, "{% render 'mulch-shopper-checkout', cart_form_id: 'cart' %}");
 });

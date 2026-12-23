@@ -168,33 +168,30 @@ test('wizard keeps exactly one connection form and remains mounted with visible 
 after(() => { dom.window.close(); });
 
 
-test('combined app stage keeps embed setup adjacent to OAuth and all remaining actions inside the same dialog', async () => {
+test('combined app stage keeps checkout script setup adjacent to OAuth and all remaining actions inside the same dialog', async () => {
   const { ShopifyPanel } = await import('../src/pages/Shopify');
-  const { StorefrontConnectorInstall } = await import('../src/pages/StorefrontConnector');
   const linked: ShopifyStatus = { ...status, connected: true, status: 'connected', scopes: [...status.merchantApp.scopes],
     merchantApp: { ...status.merchantApp, saved: true, clientId: 'fixture-public-client-id' } };
   const actions = { refresh: 0, sync: 0, payments: 0, review: 0 };
   const close = await mounted(<ShopifyPanel shopDomain={store.shopDomain} storeId={store.id}
     view={{ status: linked, products: null, orders: null, productsError: '', ordersError: '' }}
     onRefresh={() => { actions.refresh++; }} onSync={() => { actions.sync++; }}
-    embedContent={<StorefrontConnectorInstall storeId={store.id} mode="embed" />}
-    storefrontContent={<div id="fixture-manual-alternative">Manual connector instructions</div>}
     paymentsContent={<button onClick={() => { actions.payments++; }}>Fixture payment consent</button>}
     reviewContent={<button onClick={() => { actions.review++; }}>Fixture store review</button>} />,
     '/dashboard/settings/shopify#shopify-app-setup');
   try {
     const dialog = win.document.querySelector('dialog'); assert.ok(dialog);
-    // A verified connection alone must not skip unverified embed installation.
+    // A verified connection alone must not skip unverified checkout script installation.
     assert.match(dialog.textContent!, /Page 1 of 5/);
     assert.deepEqual(Array.from(dialog.querySelectorAll('[data-wizard-section]')).map(node => node.getAttribute('data-wizard-section')),
       ['app-configuration', 'shopify-connection', 'storefront-connector']);
     assert.equal(win.document.querySelectorAll('#shopify-connection').length, 1);
     assert.ok(dialog.querySelector('[data-wizard-section="shopify-connection"] #shopify-connection'));
     const embed = dialog.querySelector('[data-wizard-section="storefront-connector"]'); assert.ok(embed);
-    assert.match(embed.textContent!, /Download this store’s app embed/);
+    assert.match(embed.textContent!, /Copy Checkout script/);
+    assert.match(embed.textContent!, new RegExp(`checkout-loader\\.js\\?store=${store.id}&shop=${store.shopDomain}`));
     assert.equal(embed.querySelector('fieldset')?.disabled, false);
-    assert.equal(embed.querySelector('details')?.open, false);
-    assert.ok(embed.querySelector('#fixture-manual-alternative'));
+    assert.equal(embed.querySelector('details'), null);
     assert.match(embed.querySelector('a')?.href ?? '', /\/admin\/online_store\/themes$/);
     assert.doesNotMatch(embed.querySelector('a')?.href ?? '', /themes\/current\/editor/);
     await click('Refresh status', dialog); assert.equal(actions.refresh, 1);
@@ -221,12 +218,10 @@ test('combined app stage keeps embed setup adjacent to OAuth and all remaining a
   } finally { await close(); }
 });
 
-test('unconnected app stage exposes a single credential form but blocks premature embed download', async () => {
+test('unconnected app stage exposes a single credential form but blocks premature checkout script copy', async () => {
   const { ShopifyPanel } = await import('../src/pages/Shopify');
-  const { StorefrontConnectorInstall } = await import('../src/pages/StorefrontConnector');
   const close = await mounted(<ShopifyPanel shopDomain={store.shopDomain} storeId={store.id}
-    view={{ status, products: null, orders: null, productsError: '', ordersError: '' }}
-    embedContent={<StorefrontConnectorInstall storeId={store.id} mode="embed" />} />,
+    view={{ status, products: null, orders: null, productsError: '', ordersError: '' }} />,
     '/dashboard/settings/shopify');
   try {
     const dialog = win.document.querySelector('dialog'); assert.ok(dialog);
@@ -234,7 +229,7 @@ test('unconnected app stage exposes a single credential form but blocks prematur
     assert.equal(win.document.querySelectorAll('#shopify-connection').length, 1);
     assert.ok(dialog.querySelector('#shopify-connection input[type="password"]'));
     assert.equal(dialog.querySelector<HTMLFieldSetElement>('[data-wizard-section="storefront-connector"] fieldset')?.disabled, true);
-    assert.doesNotMatch(dialog.textContent!, /Setup complete|Payments active|Server confirms.*embed/);
+    assert.doesNotMatch(dialog.textContent!, /Setup complete|Payments active|Server confirms.*embed|connector ZIP/);
     assert.equal(win.document.querySelector('a[href="/dashboard/settings/payments"]'), null);
   } finally { await close(); }
 });

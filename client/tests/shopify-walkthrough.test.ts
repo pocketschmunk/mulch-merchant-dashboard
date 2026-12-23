@@ -62,7 +62,7 @@ test('retains all eleven old onboarding meanings in order', () => {
     ['fee-policy', /Record fee-policy consent/],
     ['connect-payments', /identity, business and bank details in Whop/],
     ['review-store', /supported products and variants, tax and shipping/],
-    ['download-connector', /download its connector ZIP below during initial setup/],
+    ['download-connector', /single-line hosted checkout script below/],
     ['preview-handoff', /without submitting a payment/],
     ['authorized-payment-tests', /reconcile the payment, fees and Shopify order records/],
     ['publish-after-approval', /store review and payment activation are explicitly approved/],
@@ -221,16 +221,15 @@ test('legacy mode skips all merchant-specific app and credential pages but keeps
   assert.equal(legacy.length, 15);
   assert.ok(legacy.every(step => step.stage !== 'App'));
   assert.doesNotMatch(text(legacy), /Dev Dashboard|Settings > Credentials|Enter app credentials|Create app|Mulch Dashboard Sync/);
-  assert.deepEqual(legacy.filter(step => step.fields).map(step => step.fields), [['connectorCode']]);
+  assert.deepEqual(legacy.filter(step => step.fields).map(step => step.fields), [['checkoutScript']]);
   assert.equal(byId('connect-shopify', legacy).verification, 'connection');
   assert.equal(byId('sync-snapshots', legacy).verification, 'sync');
   assert.deepEqual(legacy.slice(3).map(step => step.id), steps.slice(9).map(step => step.id));
-  const contextual = new Set(['download-connector', 'remove-alternate-checkouts']);
-  assert.deepEqual(legacy.slice(3).filter(step => !contextual.has(step.id)), steps.slice(9).filter(step => !contextual.has(step.id)));
-  assert.match(text([byId('download-connector', legacy)]), /manual alternative in INSTALL.md/);
-  assert.doesNotMatch(text([byId('download-connector', legacy)]), /app credentials|extensions\/mulch-checkout/);
-  assert.match(text([byId('remove-alternate-checkouts', legacy)]), /remove accelerated and alternate checkout controls/);
-  assert.doesNotMatch(text([byId('remove-alternate-checkouts', legacy)]), /App embeds|Cart checkout guard/);
+  assert.deepEqual(legacy.slice(3), steps.slice(9));
+  assert.match(text([byId('download-connector', legacy)]), /single-line hosted checkout script/);
+  assert.doesNotMatch(text([byId('download-connector', legacy)]), /app credentials|extensions\/mulch-checkout|ZIP|INSTALL\.md/);
+  assert.match(text([byId('remove-alternate-checkouts', legacy)]), /hides accelerated and native Shopify checkout controls/);
+  assert.doesNotMatch(text([byId('remove-alternate-checkouts', legacy)]), /App embeds|Cart checkout guard|INSTALL\.md/);
   assert.doesNotMatch(JSON.stringify(legacy), /https?:\/\/|\/api\//);
 });
 
@@ -243,25 +242,23 @@ test('payments preserves consent, actual country, hosted verification and same-a
   assert.ok(steps.filter(step => step.stage === 'Payments').every(step => step.action === 'payments' && !step.verification));
 });
 
-test('manual store-specific ZIP installation has exact unchanged asset and snippet paths', () => {
+test('hosted single-line script installation uses theme.liquid before </head> with no ZIP, CLI or multi-file embed', () => {
   const copy = text(steps.filter(step => step.stage === 'Storefront'));
-  for (const phrase of ['INSTALL.md', 'ZIP is not a full theme and cannot be uploaded as one',
+  for (const phrase of ['single-line hosted checkout script', 'own store ID and shop domain',
     'duplicate your current theme', 'Keep the duplicate unpublished', 'Edit code',
-    'assets/mulch-shopper-checkout.js', 'snippets/mulch-shopper-checkout.liquid',
-    'Copy both files unchanged', 'store-specific configuration']) assert.ok(copy.includes(phrase), phrase);
-  assert.deepEqual(byId('replace-checkout-controls').fields, ['connectorCode']);
-  assert.equal(steps.filter(step => step.fields?.includes('connectorCode')).length, 1);
+    'Layout → theme.liquid', 'right before </head>', 'No extra asset or snippet files are needed']) assert.ok(copy.includes(phrase), phrase);
+  assert.doesNotMatch(copy, /INSTALL\.md|ZIP|assets\/mulch-shopper-checkout|snippets\/mulch-shopper-checkout|shopify app deploy|Node\.js|cart_form_id/);
+  assert.deepEqual(byId('download-connector').fields, ['checkoutScript']);
+  assert.equal(steps.filter(step => step.fields?.includes('checkoutScript')).length, 1);
 });
 
-test('checkout controls cover cart page, drawer and notification; cart form ID is only an example', () => {
+test('checkout controls cover cart page, drawer and notification without cart template edits or fallback', () => {
   const copy = text([byId('replace-checkout-controls'), byId('remove-alternate-checkouts')]);
   assert.match(copy, /cart page, cart drawer and cart notification/);
-  assert.match(copy, /cart_form_id: 'cart'/);
-  assert.match(copy, /form ID cart is only an example/);
-  assert.match(copy, /actual cart form ID for each checkout location/);
-  assert.match(copy, /remove accelerated and alternate checkout controls/i);
+  assert.match(copy, /without editing individual cart templates or form IDs/);
+  assert.match(copy, /hides accelerated and native Shopify checkout controls/i);
   assert.match(copy, /no Shop Pay or native Shopify checkout fallback/);
-  assert.doesNotMatch(JSON.stringify(steps), /layout\/theme\.liquid|<script|asset_url|script_tag/);
+  assert.doesNotMatch(JSON.stringify(steps), /cart_form_id|asset_url|script_tag/);
 });
 
 test('screenshot metadata is descriptive only and cannot serve as payment or connection evidence', () => {

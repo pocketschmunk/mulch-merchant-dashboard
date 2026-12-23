@@ -12,6 +12,7 @@ import type { ShopifyStatus } from '../src/types';
 const app: NonNullable<ShopifyStatus['merchantApp']> = { enabled: true, ready: true, saved: false,
   applicationUrl: 'https://wizard.example.test', callbackUrl: 'https://wizard.example.test/api/shopify/callback', scopes: ['read_products', 'read_orders'] };
 const shopDomain = 'wizard-fixture.myshopify.com';
+const storeId = '123e4567-e89b-42d3-a456-426614174000';
 const status = (overrides: Partial<ShopifyStatus> = {}): ShopifyStatus => ({ configured: true, connected: true,
   status: 'connected', shopDomain, apiVersion: '2026-10', scopes: [...app.scopes], merchantApp: { ...app }, orderWindowDays: 60,
   sync: { state: 'idle', lastSyncedAt: null, products: 0, orders: 0 }, ...overrides });
@@ -27,7 +28,7 @@ const text = (html: string) => html.replace(/<[^>]*>/g, '').replaceAll('&#x27;',
 function render(index: number, current: ShopifyStatus | null = status(), controls: ShopifyWizardControls = {}) {
   const currentApp = current?.merchantApp ?? null;
   return renderToStaticMarkup(<ShopifyWalkthroughDialog app={currentApp} status={current} shopDomain={shopDomain}
-    steps={shopifyWalkthroughSteps(currentApp)} pages={shopifyWizardPages(currentApp)} index={index}
+    storeId={storeId} steps={shopifyWalkthroughSteps(currentApp)} pages={shopifyWizardPages(currentApp)} index={index}
     onClose={() => {}} onStep={() => {}} onAction={() => {}} {...controls} />);
 }
 function withoutDetails(html: string) {
@@ -72,25 +73,23 @@ test('five stable primary pages group all 21 legacy task IDs exactly once', () =
   assert.doesNotMatch(JSON.stringify(pages), /https?:\/\/|clientSecret|encryptedSecret|completedTasks/);
 });
 
-test('first page orders app configuration and early Level 1 request, connection, then merchant storefront deployment', () => {
+test('first page orders app configuration and early Level 1 request, connection, then single-line checkout script', () => {
   assert.deepEqual(pages[0].steps, []);
   assert.deepEqual(pages[0].sections?.map(section => section.id), ['app-configuration', 'shopify-connection', 'storefront-connector']);
   const [configuration, connection, storefront] = pages[0].sections!;
   assert.deepEqual(configuration.fields, ['applicationUrl', 'callbackUrl', 'scopes']);
   assert.equal(connection.fields, undefined);
-  assert.equal(storefront.fields, undefined);
+  assert.deepEqual(storefront.fields, ['checkoutScript']);
   assert.match(configuration.steps.join(' '), /Settings → Customer data use.*Level 1: Customer data and Request access/);
   assert.match(configuration.steps.join(' '), /Leave the Level 2 fields \(name, email, phone, address\) unticked/);
   assert.match(connection.steps.join(' '), /same app.*Settings → Credentials.*distinct Client ID and Client Secret/);
   assert.match(connection.steps.join(' '), /Shopify access for this store in this same tab.*Refresh status below/);
   const instructions = storefront.steps.join(' ');
-  assert.match(storefront.steps[0], /After this store’s app credentials are active, download the connector ZIP below/);
-  assert.ok(instructions.indexOf('download the connector ZIP') < instructions.indexOf('npm install -g @shopify/cli@latest'));
-  for (const phrase of ['Node.js 22+', 'shopify app config link --client-id YOUR_CLIENT_ID', 'same app’s public Client ID',
-    'authorized Shopify account', 'existing Mulch Dashboard Sync app', 'extensions/mulch-checkout', 'shopify.app.toml',
-    'shopify app deploy', 'duplicate your live theme', 'Keep the copy unpublished', '“Cart checkout guard”', 'select Save',
+  assert.match(storefront.steps[0], /Copy the checkout script below/);
+  for (const phrase of ['Copy the checkout script below', 'duplicate your live theme', 'Keep the copy unpublished',
+    'Edit code → Layout → theme.liquid', 'right before </head>', 'select Save',
     'Do not enter payment details or submit a payment']) assert.ok(instructions.includes(phrase), phrase);
-  assert.doesNotMatch(instructions, /Client Secret|App Store|automatically|single release|assets\/|snippets\/|render ['"]|Liquid/);
+  assert.doesNotMatch(instructions, /ZIP|Node\.js|shopify app|CLI|extensions\/|Client Secret|App Store|automatically|assets\/|snippets\/|render ['"]|Cart checkout guard/);
 });
 
 test('new and saved app setup retains the same dedicated merchant app and never serializes public ID or secret values', () => {
@@ -116,7 +115,8 @@ test('null-app legacy mode keeps five pages and all 15 tasks without a Dev Dashb
   assert.equal(new Set(tasks.map(task => task.id)).size, 15);
   assert.deepEqual(tasks.map(task => task.id).sort(), legacySteps.map(task => task.id).sort());
   assert.doesNotMatch(JSON.stringify(legacy.slice(0, 2)), /Dev Dashboard|Settings → Credentials|Settings > Credentials|Create a version|Level 1|YOUR_CLIENT_ID|shopify app deploy/);
-  assert.ok(legacy[0].sections!.every(section => section.fields === undefined));
+  assert.equal(legacy[0].sections![0].fields, undefined);
+  assert.deepEqual(legacy[0].sections![1].fields, ['checkoutScript']);
   const html = render(0, status({ merchantApp: undefined }), { connectionContent: <form id="shopify-connection"><button>Connect Shopify</button></form> });
   assert.match(html, /<form id="shopify-connection"/);
   assert.doesNotMatch(html, /Copy App URL|Copy Callback|Client Secret|Dev Dashboard/);
@@ -244,29 +244,28 @@ test('initial stage renders configuration copies and early request before connec
   for (const label of ['Copy App URL', 'Copy Callback / redirect URL', 'Copy Required access scopes']) {
     assert.equal(copy.split(label).length - 1, 1, label);
   }
+  assert.equal(copy.split('Copy Checkout script').length - 1, 1);
   for (const phrase of ['Embedded app OFF', 'Shopify API 2026-10', 'select Release', 'Level 1: Customer data',
-    'Request access', 'Level 2 fields', 'Refresh status below', 'download the connector ZIP below']) assert.ok(copy.includes(phrase), phrase);
+    'Request access', 'Level 2 fields', 'Refresh status below', 'Copy the checkout script below']) assert.ok(copy.includes(phrase), phrase);
   assert.ok(copy.indexOf('Request access') < copy.indexOf('Settings → Credentials'));
-  assert.ok(copy.indexOf('Refresh status below') < copy.indexOf('download the connector ZIP below'));
-  assert.doesNotMatch(primary, /<pre>|Liquid render code|assets\/mulch-shopper-checkout|snippets\/mulch-shopper-checkout/);
+  assert.ok(copy.indexOf('Refresh status below') < copy.indexOf('Copy the checkout script below'));
+  assert.match(primary, /checkout-loader\.js\?store=123e4567-e89b-42d3-a456-426614174000&amp;shop=wizard-fixture\.myshopify\.com/);
+  assert.doesNotMatch(primary, /Liquid render code|connector ZIP|assets\/mulch-shopper-checkout|snippets\/mulch-shopper-checkout|shopify app deploy/);
 });
 
-test('connection, embed download, manual alternative, payments and review controls render only in their intended stage', () => {
+test('connection, checkout script, payments and review controls render only in their intended stage', () => {
   const controls: ShopifyWizardControls = {
     connectionContent: <form id="shopify-connection"><input name="fixture-public-id" /><button>Connect Shopify</button></form>,
-    embedContent: <div id="embed-slot"><button>Download connector ZIP fixture</button></div>,
-    storefrontContent: <div id="storefront-slot">Manual installation controls</div>,
     paymentsContent: <div id="payment-slot">Payment setup controls</div>, reviewContent: <div id="review-slot">Review controls</div>,
     onRefresh() {},
   };
   for (let index = 0; index < pages.length; index++) {
     const html = render(index, status(), controls), primary = withoutDetails(html);
     assert.equal((html.match(/id="shopify-connection"/g) ?? []).length, index === 0 ? 1 : 0);
-    assert.equal((html.match(/id="embed-slot"/g) ?? []).length, index === 0 ? 1 : 0);
-    assert.equal(html.includes('id="storefront-slot"'), index === 0);
+    assert.equal((primary.match(/Copy Checkout script/g) ?? []).length, index === 0 ? 1 : 0);
     assert.equal(html.includes('id="payment-slot"'), index === 2);
     assert.equal(html.includes('id="review-slot"'), index === 3);
-    assert.doesNotMatch(html, />Open connection form<|Open sync controls|>Open Payments settings</);
+    assert.doesNotMatch(html, />Open connection form<|Open sync controls|>Open Payments settings<|Manual theme installation alternative/);
     if (index === 0) {
       const [configuration, connection, storefront] = pages[0].sections!;
       const connectionHeading = html.indexOf(`>${connection.title}<`), storefrontHeading = html.indexOf(`>${storefront.title}<`);
@@ -274,34 +273,31 @@ test('connection, embed download, manual alternative, payments and review contro
       assert.ok(connectionHeading < html.indexOf('id="shopify-connection"'));
       assert.ok(html.indexOf('id="shopify-connection"') < storefrontHeading);
       assert.ok(html.indexOf('>Refresh status<') < storefrontHeading);
-      assert.ok(storefrontHeading < html.indexOf('id="embed-slot"'));
-      assert.match(primary, /id="embed-slot"/);
-      assert.doesNotMatch(primary, /id="storefront-slot"/);
-      assert.ok(html.lastIndexOf('<details', html.indexOf('id="storefront-slot"')) >= storefrontHeading, 'manual alternative is collapsed in storefront section');
+      assert.ok(storefrontHeading < html.indexOf('Copy Checkout script'));
+      assert.match(primary, /Copy Checkout script/);
     } else if (index !== 1) assert.doesNotMatch(html, />Refresh status</);
   }
   for (const index of [2, 3, 4]) assert.doesNotMatch(render(index), />Open Payments settings</);
 });
 
-test('embed download is primary but unavailable before saved credentials and valid authorization or while busy', () => {
-  const controls: ShopifyWizardControls = { embedContent: <button id="embed-download-fixture">Download connector ZIP fixture</button> };
-  const saved = status({ merchantApp: { ...app, saved: true } });
+test('checkout script copy is primary but unavailable before valid authorization or while busy', () => {
+  const connected = status({ merchantApp: { ...app, saved: true } });
   const gate = (current: ShopifyStatus, busy = false) => {
-    const primary = withoutDetails(render(0, current, { ...controls, busy }));
-    const match = primary.match(/<fieldset\b[^>]*>.*?id="embed-download-fixture".*?<\/fieldset>/);
-    assert.ok(match, 'embed download remains in the primary storefront section');
+    const primary = withoutDetails(render(0, current, { busy }));
+    const match = primary.match(/<fieldset\b[^>]*>.*?Copy Checkout script.*?<\/fieldset>/);
+    assert.ok(match, 'checkout script copy remains in the primary storefront section');
     return match[0];
   };
-  assert.doesNotMatch(gate(saved), /^<fieldset[^>]*disabled/);
-  for (const current of [status(), status({ merchantApp: { ...app, saved: true, ready: false } }),
-    { ...saved, configured: false }, { ...saved, connected: false }, { ...saved, status: 'revoked' },
-    { ...saved, shopDomain: 'other-store.myshopify.com' }, { ...saved, scopes: ['read_products'] }]) {
+  assert.doesNotMatch(gate(connected), /^<fieldset[^>]*disabled/);
+  for (const current of [status({ merchantApp: { ...app, saved: true, ready: false } }),
+    { ...connected, configured: false }, { ...connected, connected: false }, { ...connected, status: 'revoked' },
+    { ...connected, shopDomain: 'other-store.myshopify.com' }, { ...connected, scopes: ['read_products'] }]) {
     assert.match(gate(current), /^<fieldset[^>]*disabled=""/);
   }
-  assert.match(gate(saved, true), /^<fieldset[^>]*disabled=""/);
-  const html = render(0, saved, controls);
+  assert.match(gate(connected, true), /^<fieldset[^>]*disabled=""/);
+  const html = render(0, connected);
   assert.doesNotMatch(withoutDetails(html), /Installed|Setup complete|Payments active|type="checkbox"/);
-  assert.equal(shopifyWizardResumeIndex(pages, saved, shopDomain), 0);
+  assert.equal(shopifyWizardResumeIndex(pages, connected, shopDomain), 0);
 });
 
 test('sync uses supplied controls and stays disabled without actual current valid authorization', () => {
@@ -350,21 +346,20 @@ test('primary and contextual copy avoid dashboard bouncing and keep separate app
   assert.match(primaryCopy(4), /Ask Mulch to authorize and run controlled payment testing/);
   assert.match(primaryCopy(4), /store-review and payment-activation approval/);
   assert.doesNotMatch(primaryCopy(4), /Turn on.*payments|Enable.*payments|Open Payments/);
-  assert.match(allReferences, /Client Secret is not a deployment credential/);
-  assert.match(allReferences, /separate releases/);
-  assert.match(allReferences, /Downloading it does not install files, publish a theme or activate payments/);
+  assert.match(allReferences, /Copying the script does not edit a theme, publish a theme or activate payments/);
+  assert.match(allReferences, /No extra asset or snippet files are needed/);
 });
 
-test('storefront section offers themes list shortcut, unpublished duplicate, no-payment preview and collapsed manual code', () => {
+test('storefront section offers themes list shortcut, single-line checkout script, unpublished duplicate and no-payment preview', () => {
   const html = render(0), primary = withoutDetails(html), copy = text(primary);
   assert.match(html, new RegExp(`href="https://${shopDomain}/admin/online_store/themes"`));
   assert.match(html, />Open Online Store → Themes</);
   assert.doesNotMatch(html, /\/themes\/current\/editor/);
-  for (const phrase of ['duplicate your live theme', 'Keep the copy unpublished', '“Cart checkout guard”', 'select Save',
+  for (const phrase of ['Copy the checkout script below', 'duplicate your live theme', 'Keep the copy unpublished',
+    'Edit code → Layout → theme.liquid', 'right before </head>', 'select Save',
     'Do not enter payment details or submit a payment']) assert.ok(copy.includes(phrase), phrase);
-  assert.doesNotMatch(primary, /<pre>|Liquid render code|assets\/|snippets\//);
-  assert.match(html, /<pre><code>/);
-  assert.match(text(html), /ZIP is not a full theme and cannot be uploaded as one/);
+  assert.match(primary, /<pre><code>/);
+  assert.doesNotMatch(primary, /Liquid render code|connector ZIP|assets\/|snippets\/|shopify app deploy|Manual theme installation/);
   assert.doesNotMatch(copy, /Setup complete|Installed|Publish the copy|Turn on customer payments/);
 });
 

@@ -98,7 +98,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
       <p className="fine-print">Before importing orders, this same Shopify app also needs approved Level 1: Customer data access. In the app’s Settings → Customer data use, select Request access and wait for approval; Selected or granted API scopes alone are not approval. The popup walkthrough includes this step. Level 2 name, email, phone and address fields are not needed for this snapshot import.</p>
       {status && !status.connected && !revoked && !redacted && <div className="stack">
         <h3>Welcome — let’s set up your store</h3>
-        <p>Configure your app, connect Shopify and add the storefront embed in the first stage. Continue with imports, payments and store review inside the same walkthrough.</p>
+        <p>Configure your app, connect Shopify and add the checkout script in the first stage. Continue with imports, payments and store review inside the same walkthrough.</p>
         <div className="row wrap"><a className="button primary" href="#shopify-app-setup" aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>Begin setup</a></div>
       </div>}
       {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}

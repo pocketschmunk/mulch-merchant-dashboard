@@ -18,6 +18,7 @@ import { createShopperRoutes } from './shopper-routes.js';
 import { createShopperOrderWriteback } from './shopper-orders.js';
 import { createShopperCompletion } from './shopper-completion.js';
 import { createStorefrontConnectorPackage } from './storefront-connector.js';
+import { buildCheckoutLoader } from './checkout-loader.js';
 import { merchantEmbedBinding } from './shopify-merchant-apps.js';
 import { createShopperOperations } from './shopper-operations.js';
 import { createProductRuntimes, isProductRuntimePublicPath } from './product-runtimes.js';
@@ -143,6 +144,16 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         const handled = await auth.handle(req, res, url, body);
         if (handled === false && !res.writableEnded) fail('not_found', 'API route not found.', 404);
         return;
+      }
+      if (pathname === '/checkout-loader.js') {
+        if (!['GET', 'HEAD'].includes(req.method)) fail('not_found', 'Route not found.', 404);
+        const loader = buildCheckoutLoader(url, env.APP_ORIGIN);
+        res.writeHead(200, {
+          'Content-Type': loader.contentType, 'Content-Length': loader.body.length,
+          'Cache-Control': 'public, max-age=300', 'Cross-Origin-Resource-Policy': 'cross-origin',
+          'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+        });
+        return res.end(req.method === 'HEAD' ? undefined : loader.body);
       }
       if (!pathname.startsWith('/api/')) return await serveStatic(req, res, url, env);
       const session = await auth.session(req);

@@ -7,10 +7,11 @@ import { ShopifyMerchantAppGuide, ShopifyPanel } from '../src/pages/Shopify';
 import { ShopifyWalkthroughDialog } from '../src/components/ShopifySetupWalkthrough';
 import { shopifyWalkthroughSteps } from '../src/lib/shopify-walkthrough';
 import { SHOPIFY_WALKTHROUGH_SCREENSHOTS } from '../src/lib/shopify-walkthrough-images';
-import { CONNECTOR_RENDER_CODE } from '../src/lib/storefront-connector';
+import { checkoutLoaderScriptTag } from '../src/lib/storefront-connector';
 import type { ShopifyStatus } from '../src/types';
 
 const origin = 'https://onboarding-fixture.example.test';
+const storeId = '123e4567-e89b-42d3-a456-426614174000';
 const app: NonNullable<ShopifyStatus['merchantApp']> = { enabled: true, ready: true, saved: false,
   applicationUrl: origin, callbackUrl: `${origin}/api/shopify/callback`, scopes: ['read_products', 'read_orders'] };
 const status: ShopifyStatus = { configured: true, connected: false, status: 'unconnected', shopDomain: 'onboarding-fixture.myshopify.com',
@@ -22,7 +23,7 @@ const dialog = (stepId: string, current = status) => {
   const steps = shopifyWalkthroughSteps(current.merchantApp ?? null), index = steps.findIndex(step => step.id === stepId);
   assert.ok(index >= 0, stepId);
   return renderToStaticMarkup(<ShopifyWalkthroughDialog app={current.merchantApp ?? null} status={current} shopDomain={current.shopDomain}
-    steps={steps} index={index} onClose={() => {}} onStep={() => {}} onAction={() => {}} />);
+    storeId={storeId} steps={steps} index={index} onClose={() => {}} onStep={() => {}} onAction={() => {}} />);
 };
 const textOf = (html: string) => html.replace(/<[^>]*>/g, '');
 
@@ -36,7 +37,7 @@ test('the existing instructions anchor opens a popup instead of rendering the ol
   assert.match(html, /<form id="shopify-connection"/);
   assert.match(html, /disabled=""[^>]*>Connect Shopify/);
   assert.match(html, /disabled=""[^>]*>Sync now/);
-  assert.match(html, /Configure your app, connect Shopify and add the storefront embed in the first stage/);
+  assert.match(html, /Configure your app, connect Shopify and add the checkout script in the first stage/);
   assert.doesNotMatch(html, /href="\/dashboard\/settings\/payments"|Open Payments settings/);
 });
 
@@ -115,19 +116,20 @@ test('a later supplied screenshot supports enlargement and unsafe external image
   } finally { delete SHOPIFY_WALKTHROUGH_SCREENSHOTS['copy-connector-files']; }
 });
 
-test('theme installation uses the real two-file connector and selectable render code, not generic layout injection', () => {
-  const files = textOf(dialog('copy-connector-files'));
-  assert.match(files, /assets\/mulch-shopper-checkout.js/);
-  assert.match(files, /snippets\/mulch-shopper-checkout.liquid/);
-  assert.match(files, /INSTALL.md/);
-  assert.match(files, /unpublished duplicate/);
-  const code = dialog('replace-checkout-controls');
-  assert.match(code, /<pre><code>/);
-  assert.ok(textOf(code).includes(CONNECTOR_RENDER_CODE.replaceAll("'", '&#x27;')));
-  assert.match(code, /Copy Liquid render code/);
-  assert.match(code, /actual cart form ID/);
-  assert.match(code, /cart page, cart drawer and cart notification/);
-  assert.doesNotMatch(code, /theme\.liquid|<script>/);
+test('theme installation uses the single-line hosted checkout script in theme.liquid with no manual file embed', () => {
+  const scriptStep = dialog('download-connector');
+  const expectedTag = checkoutLoaderScriptTag(origin, storeId, status.shopDomain);
+  assert.match(scriptStep, /<pre><code>/);
+  assert.ok(textOf(scriptStep).replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&').replaceAll('&quot;', '"').includes(expectedTag));
+  assert.match(scriptStep, /Copy Checkout script/);
+  const layout = textOf(dialog('copy-connector-files'));
+  assert.match(layout, /Layout → theme\.liquid/);
+  assert.match(layout, /No extra asset or snippet files are needed/);
+  assert.match(layout, /unpublished duplicate/);
+  const paste = textOf(dialog('replace-checkout-controls'));
+  assert.match(paste, /right before &lt;\/head&gt;/);
+  assert.match(paste, /cart page, cart drawer and cart notification/);
+  assert.doesNotMatch(scriptStep + layout + paste, /assets\/mulch-shopper-checkout|snippets\/mulch-shopper-checkout|INSTALL\.md|cart_form_id/);
 });
 
 test('connection and import verification stay based on current server evidence, not reading progress', () => {
@@ -143,7 +145,7 @@ test('the complete content retains separate fee consent, hosted verification, re
   const content = shopifyWalkthroughSteps(app).flatMap(step => [step.title, ...step.paragraphs, step.tip ?? '']).join(' ');
   for (const phrase of ['Record fee-policy consent', 'actual registered country', 'Connect payments', 'identity, business and bank details in Whop',
     'Refresh verification', 'Continue verification', 'same store account, not create another one', 'products and variants, tax and shipping',
-    'ZIP is not a full theme', 'cannot be uploaded as one', 'no Shop Pay or native Shopify checkout fallback', 'without submitting a payment',
+    'single-line hosted checkout script', 'Layout → theme.liquid', 'no Shop Pay or native Shopify checkout fallback', 'without submitting a payment',
     'Only after explicit authorization', 'reconcile the payment, fees and Shopify order records', 'store review and payment activation are explicitly approved']) assert.ok(content.includes(phrase), phrase);
 });
 

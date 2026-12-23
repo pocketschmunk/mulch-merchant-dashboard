@@ -64,6 +64,17 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
       fields: ['scopes'],
       tip: 'Do not add optional, older-order or unrelated write permissions. Releasing a version is not Shopify connection verification.',
     }, {
+      id: 'customer-data-access', stage: 'App', title: 'Request Shopify order-data access',
+      paragraphs: [
+        'In this same app’s Dev Dashboard, open Settings → Customer data use. If your dashboard groups requests under Settings → Access requests, open Protected customer data access → Manage.',
+        'Select Level 1: Customer data. Shopify treats order records as protected customer data even when Mulch imports only order references, sales totals and statuses, without customer names or contact details.',
+        'For this product/order snapshot import, Level 2 fields are not needed: First and last name, Email, Phone number (default and billing), and Address (shipping and billing). Do not request those fields unless a separately reviewed feature explicitly requires them.',
+        'Select Request access. Selected is not approval. Complete any required data-protection details truthfully, save or submit as Shopify directs, and wait until access is granted before syncing orders.',
+        'Keep this same dedicated app and its credentials. A released version and granted API scopes do not replace protected customer data approval. Once approved, continue connection setup below; if already connected, return to Mulch and select Sync now.',
+      ],
+      tip: 'This is a separate Shopify data-access approval, not an additional API scope. This guide does not submit a request, confirm approval or activate payments.',
+      screenshot: { label: 'Shopify customer-data access', caption: 'Keep Level 1: Customer data selected, use Request access, and confirm approval. Selected alone is not granted access; Level 2 fields are not required for this snapshot import.' },
+    }, {
       id: 'app-credentials', stage: 'App',
       title: app.saved ? 'Reuse this app’s saved credentials' : 'Enter this app’s distinct credentials',
       paragraphs: app.saved ? [
@@ -98,6 +109,8 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
     paragraphs: [
       'Select Sync now only after connection is verified. Check the server sync evidence and the imported product and recent-order snapshots below.',
       'A successful current import needs a complete server-reported sync, a last-synced timestamp and no truncated coverage. Partial, running or failed imports are not verified complete snapshots.',
+      'Order imports also require Shopify-approved Level 1: Customer data access for this same app. If Shopify reports that the app is not approved to access the Order object, return to Request Shopify order-data access above; do not create a new app or replace working credentials.',
+      'Products and orders publish together. A failed order import can leave both snapshot counts at zero on a first sync even when Shopify can return products.',
       'These snapshots do not contribute to Mulch-verified collected revenue, paid-order counts or fees. Shopify-reported sales appear separately on Home and Analytics. No order writes, payment activation or fulfillment verification are performed by this snapshot import.',
     ],
     action: 'sync', verification: 'sync',

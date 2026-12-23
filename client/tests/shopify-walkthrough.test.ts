@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import type { ShopifyStatus } from '../src/types';
+import { ShopifyPanel } from '../src/pages/Shopify';
+import { ShopifyWalkthroughDialog } from '../src/components/ShopifySetupWalkthrough';
 import {
   SHOPIFY_WALKTHROUGH_HASH, shopifyWalkthroughSteps, walkthroughStorageKey,
   readWalkthroughProgress, writeWalkthroughProgress, walkthroughVerified,
@@ -36,9 +40,9 @@ function memoryStorage() {
 }
 const key = walkthroughStorageKey('synthetic-store-a', 'walkthrough-fixture.myshopify.com');
 
-test('exports the existing setup hash and at most twenty single-page steps in six ordered stages', () => {
+test('exports the existing setup hash and twenty-one single-page steps in six ordered stages', () => {
   assert.equal(SHOPIFY_WALKTHROUGH_HASH, '#shopify-app-setup');
-  assert.equal(steps.length, 20);
+  assert.equal(steps.length, 21);
   assert.equal(new Set(steps.map(step => step.id)).size, steps.length);
   assert.deepEqual([...new Set(steps.map(step => step.stage))], ['Store', 'App', 'Connection', 'Payments', 'Storefront', 'Review']);
   const stages = ['Store', 'App', 'Connection', 'Payments', 'Storefront', 'Review'];
@@ -91,6 +95,95 @@ test('URL fields are exact server-provided values and release has required scope
   assert.ok(!JSON.stringify(steps).includes(app.callbackUrl));
 });
 
+test('new and saved merchant apps request customer-data access between release and credentials', () => {
+  for (const saved of [false, true]) {
+    const current = shopifyWalkthroughSteps({ ...app, saved });
+    const index = current.findIndex(step => step.id === 'customer-data-access');
+    assert.equal(current.length, 21);
+    assert.equal(current.filter(step => step.id === 'customer-data-access').length, 1);
+    assert.ok(index > 0);
+    assert.equal(current[index - 1].id, 'release-app');
+    assert.equal(current[index + 1].id, 'app-credentials');
+    assert.equal(current[index].stage, 'App');
+    assert.equal(current[index].screenshot?.label, 'Shopify customer-data access');
+    const copy = text([current[index]]);
+    assert.match(copy, /Settings\s*(?:→|>)\s*Customer data use|Settings\s*(?:→|>)\s*Access requests\s*(?:→|>)\s*Protected customer data access\s*(?:→|>)\s*Manage/);
+    assert.match(copy, /Level 1\s*:\s*Customer data/);
+    assert.match(copy, /Request access/);
+    assert.match(copy, /Selected.{0,80}(?:not|does not).{0,40}approv/i);
+    assert.match(copy, /wait.{0,160}grant/i);
+    if (saved) assert.match(copy, /same.{0,80}(?:saved|dedicated) app|saved.{0,80}same app/i);
+  }
+  assert.ok(!shopifyWalkthroughSteps(null).some(step => step.id === 'customer-data-access'));
+});
+
+test('order-data approval keeps snapshot access minimal without new scopes or replacement credentials', () => {
+  for (const saved of [false, true]) {
+    const current = shopifyWalkthroughSteps({ ...app, saved });
+    const step = byId('customer-data-access', current);
+    const copy = text([step]);
+    for (const label of ['Level 2', 'First and last name', 'Email', 'Phone number', 'Address']) {
+      assert.ok(copy.includes(label), label);
+    }
+    assert.match(copy, /Phone number\s*\(default and billing\)/);
+    assert.match(copy, /Address\s*\(shipping and billing\)/);
+    assert.match(copy, /(?:not needed|not required|do not request).{0,180}(?:snapshot|product|order)|(?:snapshot|product|order).{0,180}(?:not needed|not required|do not request)/i);
+    assert.match(copy, /(?:separately|separate).{0,80}review.{0,80}feature|feature.{0,80}(?:separately|separate).{0,80}review/i);
+    assert.match(copy, /not.{0,40}(?:new|additional).{0,20}API scope/i);
+    assert.match(copy, /keep.{0,40}same.{0,30}app|(?:do not|no need to|does not require).{0,50}(?:recreate|re-create|replacement|replace|new app)/i);
+    assert.match(copy, /keep.{0,80}same.{0,80}credentials|(?:do not|no need to|does not require).{0,100}(?:replace|replacement|new).{0,30}credentials/i);
+    assert.equal(step.fields, undefined);
+    assert.deepEqual(byId('release-app', current).fields, ['scopes']);
+    assert.doesNotMatch(copy, /read_customers|write_customers|read_all_orders/);
+  }
+  assert.deepEqual(app.scopes, ['read_products', 'read_orders']);
+});
+
+test('customer-data instructions and reading progress never claim automatic server approval', () => {
+  for (const saved of [false, true]) {
+    const current = shopifyWalkthroughSteps({ ...app, saved });
+    const step = byId('customer-data-access', current);
+    assert.equal(step.verification, undefined);
+    assert.equal(walkthroughVerified(step, null), false);
+    assert.equal(walkthroughVerified(step, status()), false);
+    const storage = memoryStorage();
+    assert.equal(writeWalkthroughProgress(storage, key, step.id, true, current), true);
+    assert.deepEqual(readWalkthroughProgress(storage, key, current), { version: 1, stepId: step.id, open: true });
+    assert.equal(walkthroughVerified(step, status()), false);
+    const html = renderToStaticMarkup(createElement(ShopifyWalkthroughDialog, {
+      app: { ...app, saved }, status: status(), shopDomain: status().shopDomain,
+      steps: current, index: current.findIndex(item => item.id === step.id),
+      onClose() {}, onStep() {}, onAction() {},
+    }));
+    assert.match(html, /Shopify customer-data access/);
+    assert.match(html, /Screenshot coming soon/);
+    assert.doesNotMatch(html, /Server confirms|Not verified by current server status|<img|data:image/);
+  }
+});
+
+test('the import step and sync screen remind merchants to obtain granted customer-data access', () => {
+  for (const saved of [false, true]) {
+    const current = shopifyWalkthroughSteps({ ...app, saved });
+    const copy = text([byId('sync-snapshots', current)]);
+    assert.match(copy, /customer.data/i);
+    assert.match(copy, /(?:grant|approv)/i);
+    assert.match(copy, /Sync now/);
+    assert.match(copy, /Products and orders publish together/i);
+    assert.match(copy, /failed order import.{0,100}both snapshot counts.{0,40}zero/i);
+    assert.match(copy, /do not create a new app or replace working credentials/i);
+    const currentStatus = status({ merchantApp: { ...app, saved } });
+    const html = renderToStaticMarkup(createElement(ShopifyPanel, {
+      shopDomain: currentStatus.shopDomain,
+      view: { status: currentStatus, products: null, orders: null, productsError: '', ordersError: '' },
+    }));
+    const visible = html.replace(/<[^>]*>/g, ' ');
+    assert.match(visible, /customer.data/i);
+    assert.match(visible, /wait for approval|wait.{0,80}grant/i);
+    assert.match(visible, /Selected.{0,80}(?:not|does not).{0,40}approv/i);
+    assert.match(visible, /Sync now/);
+  }
+});
+
 test('paid-order app describes write_orders implication without enabling payments', () => {
   const paid = shopifyWalkthroughSteps({ ...app, scopes: ['read_products', 'read_orders', 'write_orders'] });
   assert.match(text(paid), /write_orders includes read_orders/);
@@ -112,7 +205,7 @@ test('new credentials require actual distinct values from Settings > Credentials
 
 test('saved app updates the same app and omits BOTH fields to reuse without making a replacement', () => {
   const saved = shopifyWalkthroughSteps({ ...app, saved: true, clientId: 'SYNTHETIC_PUBLIC_ID_NOT_FOR_GUIDE' });
-  assert.equal(saved.length, 20);
+  assert.equal(saved.length, 21);
   assert.match(text(saved), /Update this store’s saved Shopify app/);
   assert.match(text(saved), /Update that same app; do not create a replacement app/);
   assert.match(text(saved), /leaving BOTH the Client ID and Client Secret fields blank/);
@@ -131,7 +224,7 @@ test('legacy mode skips all merchant-specific app and credential pages but keeps
   assert.deepEqual(legacy.filter(step => step.fields).map(step => step.fields), [['connectorCode']]);
   assert.equal(byId('connect-shopify', legacy).verification, 'connection');
   assert.equal(byId('sync-snapshots', legacy).verification, 'sync');
-  assert.deepEqual(legacy.slice(3), steps.slice(8));
+  assert.deepEqual(legacy.slice(3), steps.slice(9));
   assert.doesNotMatch(JSON.stringify(legacy), /https?:\/\/|\/api\//);
 });
 
@@ -212,6 +305,22 @@ test('storage round-trip persists exactly version, stepId and open; no app objec
   assert.doesNotMatch(storage.values.get(key)!, /credentials|callback|nonce|url|app|completed|verified/i);
 });
 
+test('inserting customer-data access preserves every existing saved position by step ID', () => {
+  for (const saved of [false, true]) {
+    const current = shopifyWalkthroughSteps({ ...app, saved });
+    const previous = current.filter(step => step.id !== 'customer-data-access');
+    assert.equal(previous.length, 20);
+    assert.equal(current.findIndex(step => step.id === 'app-credentials'), previous.findIndex(step => step.id === 'app-credentials') + 1);
+    for (const step of previous) {
+      for (const open of [false, true]) {
+        const storage = memoryStorage();
+        assert.equal(writeWalkthroughProgress(storage, key, step.id, open, previous), true);
+        assert.deepEqual(readWalkthroughProgress(storage, key, current), { version: 1, stepId: step.id, open });
+      }
+    }
+  }
+});
+
 test('a saved position for another store or domain is not restored', () => {
   const storage = memoryStorage();
   assert.equal(writeWalkthroughProgress(storage, key, 'confirm-store', true, steps), true);
@@ -269,8 +378,10 @@ test('foreign-store metadata and every extra sensitive or completion field are r
 
 test('legacy branch cannot restore a removed merchant-app page', () => {
   const storage = memoryStorage();
-  assert.equal(writeWalkthroughProgress(storage, key, 'app-credentials', true, steps), true);
-  assert.equal(readWalkthroughProgress(storage, key, shopifyWalkthroughSteps(null)), null);
+  for (const stepId of ['app-credentials', 'customer-data-access']) {
+    assert.equal(writeWalkthroughProgress(storage, key, stepId, true, steps), true);
+    assert.equal(readWalkthroughProgress(storage, key, shopifyWalkthroughSteps(null)), null);
+  }
 });
 
 test('restoring progress including the final page never verifies a missing or unconnected status', () => {

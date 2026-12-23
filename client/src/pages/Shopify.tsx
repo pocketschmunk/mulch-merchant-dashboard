@@ -68,6 +68,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
     <Panel title="Shopify Store Sync" action={<button className="button small" disabled={busy} onClick={onRefresh}>Refresh status</button>}>
       <p><strong>{shopDomain}</strong></p>
       <p className="muted">Authorize ownership and explicitly import read-only products and recent orders. Authorization does not activate payments or native Shopify checkout.</p>
+      <p className="fine-print">Before importing orders, this same Shopify app also needs approved Level 1: Customer data access. In the app’s Settings → Customer data use, select Request access and wait for approval; Selected or granted API scopes alone are not approval. The popup walkthrough includes this step. Level 2 name, email, phone and address fields are not needed for this snapshot import.</p>
       {status && !status.connected && !revoked && !redacted && <div className="stack">
         <h3>Welcome — let’s set up your store</h3>
         <p>Begin by confirming your selected Shopify store, then follow the popup walkthrough. You can connect Shopify first and continue payment setup in Payments; nothing goes live automatically.</p>

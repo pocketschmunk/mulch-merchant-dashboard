@@ -20,6 +20,7 @@ The exported registry is typed as `Record<string, { src: string; alt: string }>`
 - `dedicated-app`: the dedicated app in the correct store organization.
 - `app-version`: version creation and Embedded app OFF.
 - `app-urls`: application and redirect URL fields.
+- `customer-data-access`: the same app's Settings → Customer data use screen showing Level 1: Customer data and Request access, followed by granted-access evidence when available. Selected is not approval. Level 2 customer fields are not required for the product/order snapshot import; do not imply that selecting all fields is necessary.
 - `fee-policy`: fee-policy consent in Mulch Payments.
 - `refresh-payments`: verification controls, with personal information hidden.
 - `duplicate-theme`: the unpublished duplicate theme.

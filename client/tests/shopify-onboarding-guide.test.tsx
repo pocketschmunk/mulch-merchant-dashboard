@@ -42,14 +42,14 @@ test('the existing instructions anchor opens a popup instead of rendering the ol
 test('the modal renders one action at a time with accessible structure and reading progress', () => {
   const first = dialog('confirm-store');
   assert.match(first, /<dialog[^>]*aria-modal="true"[^>]*aria-labelledby="shopify-walkthrough-title"/);
-  assert.match(first, /Step 1 of 20/);
+  assert.match(first, /Step 1 of 21/);
   assert.match(first, /aria-label="Walkthrough reading progress"/);
   assert.match(first, /disabled=""[^>]*>Back/);
   assert.match(first, />Next<\/button>/);
   assert.match(first, /aria-label="Close setup walkthrough"/);
   assert.doesNotMatch(first, /Copy the App URL|Copy the two connector files|<ol>/);
   const last = dialog('publish-after-approval');
-  assert.match(last, /Step 20 of 20/);
+  assert.match(last, /Step 21 of 21/);
   assert.match(last, />Close walkthrough<\/button>/);
   assert.doesNotMatch(last, />Next<\/button>|Setup complete|Payments active/);
 });
@@ -84,8 +84,17 @@ test('configuration pages copy the exact server-provided URLs and required scope
   }
 });
 
+test('order-data approval is a distinct instruction, not a claimed server verification', () => {
+  const html = dialog('customer-data-access', { ...status, connected: true, status: 'connected' });
+  for (const phrase of ['Request Shopify order-data access', 'Settings → Customer data use', 'Level 1: Customer data',
+    'Request access', 'Selected is not approval', 'Level 2 fields are not needed', 'wait until access is granted']) assert.ok(textOf(html).includes(phrase), phrase);
+  assert.match(html, /Screenshot coming soon/);
+  assert.doesNotMatch(html, /Server confirms Shopify connection|Server confirms read-only sync|data:image/);
+  assert.match(panel(), /Before importing orders, this same Shopify app also needs approved Level 1: Customer data access/);
+});
+
 test('technical pages contain intentional screenshot placeholders, not missing or fabricated images', () => {
-  for (const id of ['dedicated-app', 'app-version', 'app-urls', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls']) {
+  for (const id of ['dedicated-app', 'app-version', 'app-urls', 'customer-data-access', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls']) {
     const html = dialog(id);
     assert.match(html, /Screenshot coming soon/);
     assert.match(html, /role="img" aria-label="Screenshot placeholder:/);

@@ -26,6 +26,7 @@ export const ORDERS_QUERY = `query MulchOrders($after: String, $query: String!) 
     pageInfo { hasNextPage endCursor }
   }
 }`;
+export const ORDER_DATA_ACCESS_MESSAGE = 'In the same Shopify Dev Dashboard app, request Level 1 Customer data access using Request access. Wait until Shopify approves access; Selected is not approved. Then run Sync now. Keep the existing app and credentials.';
 const MESSAGES = Object.freeze({
   shopify_provider_unavailable: 'Shopify could not complete this operation. Previous completed snapshots were preserved.',
   shopify_reauthorization_required: 'Shopify authorization must be renewed before syncing.',
@@ -34,8 +35,9 @@ const MESSAGES = Object.freeze({
   shopify_identity_invalid: 'Shopify did not verify the exact bound shop identity.',
   shopify_order_outcome_unknown: 'The Shopify order outcome is unknown. Reconcile the original order reference; do not retry creation.',
   shopify_order_rejected: 'Shopify rejected the order without creating it. The original paid checkout requires review.',
+  shopify_order_data_access_required: ORDER_DATA_ACCESS_MESSAGE,
 });
-const PAID_SCOPE_MESSAGE = 'Shopify must grant read_products and write_orders for paid-order recording; write_orders includes read_orders.';
+export const PAID_SCOPE_MESSAGE = 'Shopify must grant read_products and write_orders for paid-order recording; write_orders includes read_orders.';
 export function providerFail(code = 'shopify_provider_unavailable', expected) { fail(code, code === 'shopify_scope_invalid' && expected === PAID_ORDER_SCOPES ? PAID_SCOPE_MESSAGE : MESSAGES[code] || MESSAGES.shopify_provider_unavailable, code === 'shopify_provider_unavailable' ? 503 : 409); }
 export function safeProviderError(error) {
   const code = error instanceof AppError && Object.hasOwn(MESSAGES, error.code) ? error.code : 'shopify_provider_unavailable';
@@ -120,6 +122,14 @@ export function createProvider(config, transport) {
         const status = errors.networkStatusCode;
         if (status === 401 || status === 403) providerFail('shopify_reauthorization_required');
         const gql = Array.isArray(errors) ? errors : errors.graphQLErrors;
+        // Only the bounded Order query's explicit approval rejection qualifies.
+        // Other ACCESS_DENIED errors are not evidence of customer-data approval.
+        if (query === ORDERS_QUERY && Array.isArray(gql) && gql.length > 0 && gql.every(error =>
+          error?.extensions?.code === 'ACCESS_DENIED' && Array.isArray(error.path) && error.path.length === 1 && error.path[0] === 'orders'
+          && typeof error.message === 'string' && error.message.length <= 2048
+          && /^This app is not approved to access the Order object\.(?: |$)/.test(error.message))) {
+          providerFail('shopify_order_data_access_required');
+        }
         const throttled = status === 429 || (Array.isArray(gql) && gql.length > 0 && gql.every(error => error?.extensions?.code === 'THROTTLED'));
         if (throttled && attempt < 2) { await sleep(Math.min(500 * (attempt + 1), remaining(deadline))); continue; }
         providerFail();

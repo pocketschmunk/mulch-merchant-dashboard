@@ -1,7 +1,7 @@
 import { randomUUID, createHmac } from 'node:crypto';
 import { AppError, fail, uuid } from './security.js';
 import { API_VERSION, SCOPES, PAID_ORDER_SCOPES, digest, opaque, validOpaque, exactShop, shopifyConfiguration, requireConfigured, validateOAuth, parseOAuth, encryptToken, decryptToken, signedWebhook } from './shopify-security.js';
-import { createProvider, SHOP_QUERY, tokenPair, grantedScopes, shopIdentity, snapshot, remaining, providerFail, safeProviderError, paidOrderVariables } from './shopify-provider.js';
+import { createProvider, SHOP_QUERY, tokenPair, grantedScopes, shopIdentity, snapshot, remaining, providerFail, safeProviderError, paidOrderVariables, PAID_SCOPE_MESSAGE, ORDER_DATA_ACCESS_MESSAGE } from './shopify-provider.js';
 import { paidOrderBinding, assertPaidOrderBinding } from './shopify-paid-order-access.js';
 import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purgeShopPrivacy } from './shopify-privacy.js';
 import { createMerchantApps, merchantUse } from './shopify-merchant-apps.js';
@@ -14,7 +14,8 @@ const safeMessages = new Set([
   'Shopify authorization must be renewed before syncing.',
   'The bounded Shopify sync deadline was reached. Previous completed snapshots were preserved.',
   'Shopify must grant exactly read_products and read_orders.',
-  'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.',
+  PAID_SCOPE_MESSAGE,
+  ORDER_DATA_ACCESS_MESSAGE,
   'Shopify did not verify the exact bound shop identity.',
   'This snapshot is bounded to 1,000 products and 1,000 orders. More records are available on Shopify.',
   'A previous sync was interrupted. Run another bounded sync.',
@@ -125,7 +126,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
         ON CONFLICT(store_id) DO UPDATE SET generation=mulch_shopify_connections.generation+1,
           status=CASE WHEN mulch_shopify_connections.status='connected' THEN 'connected' ELSE 'authorization_pending' END,updated_at=now()`, [row.id, bound.userId, shop]);
       const created = await connection(client, row.id);
-      if (merchant) clientId = await merchant.prepare(client, created, current, credentials);
+      if (merchant) clientId = await merchant.prepare(client, created, current, credentials, bound);
       await client.query('UPDATE mulch_shopify_oauth_states SET used_at=now() WHERE store_id=$1 AND used_at IS NULL', [row.id]);
       await client.query(`INSERT INTO mulch_shopify_oauth_states(state_hash,user_id,session_hash,store_id,shop_domain,generation,expires_at)
         VALUES($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '10 minutes')`, [digest(state), bound.userId, bound.sessionHash, row.id, shop, created.generation]);
@@ -152,7 +153,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
     [current.store_id, message, current.generation]);
     await client.query('UPDATE mulch_shopify_oauth_states SET used_at=now() WHERE store_id=$1 AND used_at IS NULL', [current.store_id]);
   }
-  async function merchantCallback(req, url, session) {
+  async function merchantCallback(req, url, session, refreshPaidAccess) {
     await requireAvailable();
     if (req.method !== 'GET') fail('shopify_callback_invalid', 'Use the signed Shopify GET callback.', 400);
     const fields = parseOAuth(url, config); const bound = binding(session);
@@ -176,8 +177,12 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
         app = merchant.appConfig(state);
         validateOAuth(url, app);
       });
+      // The HTTP route supplies this trusted billing hook; it cannot select a
+      // secret or consume state. Durable paid ownership is rechecked afterward.
+      if (refreshPaidAccess) await refreshPaidAccess();
+      await tx(client, () => check(true));
       // Autocommit consumption happens only after HMAC + live session binding,
-      // and survives later paid checks, token/identity failure or rollback.
+      // fresh paid ownership, and survives token/identity failure or rollback.
       const used = await client.query(`UPDATE mulch_shopify_oauth_states SET used_at=clock_timestamp()
         WHERE state_hash=$1 AND user_id=$2 AND session_hash=$3 AND shop_domain=$4 AND generation=$5
           AND used_at IS NULL AND expires_at>clock_timestamp() RETURNING state_hash`,
@@ -210,8 +215,8 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       }
     });
   }
-  async function callback(req, url, session) {
-    if (merchant) return merchantCallback(req, url, session);
+  async function callback(req, url, session, refreshPaidAccess) {
+    if (merchant) return merchantCallback(req, url, session, refreshPaidAccess);
     const fields = validateCallback(url);
     if (req.method !== 'GET') fail('shopify_callback_invalid', 'Use the signed Shopify GET callback.', 400);
     const bound = binding(session);

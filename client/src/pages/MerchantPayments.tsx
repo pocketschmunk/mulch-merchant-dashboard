@@ -61,8 +61,8 @@ export function MerchantPaymentsPanel({ status, shopifyReady, country, busy = fa
   </Panel>;
 }
 
-export function MerchantPayments({ store, ownerId, csrf, api, onChanged, readiness }: {
-  store: Store; ownerId: string; csrf: string; api: Requester; onChanged: () => Promise<void>; readiness?: React.ReactNode;
+export function MerchantPayments({ store, ownerId, csrf, api, onChanged, readiness, showOperations = true }: {
+  store: Store; ownerId: string; csrf: string; api: Requester; onChanged: () => Promise<void>; readiness?: React.ReactNode; showOperations?: boolean;
 }) {
   const [status, setStatus] = React.useState<MerchantPaymentsStatus | null>(null);
   const [shopifyReady, setShopifyReady] = React.useState(false);
@@ -117,6 +117,6 @@ export function MerchantPayments({ store, ownerId, csrf, api, onChanged, readine
   return <><MerchantPaymentsPanel status={status} shopifyReady={shopifyReady} country={country} busy={busy}
     error={error} message={message} readiness={readiness} onCountryChange={setCountry} onAction={action => { void act(action); }}
     onReload={() => setRevision(value => value + 1)} />
-    <ShopperReview storeId={store.id} csrf={csrf} api={api} />
-    <ShopperOperations key={store.id} storeId={store.id} api={api} /></>;
+    {showOperations && <><ShopperReview storeId={store.id} csrf={csrf} api={api} />
+      <ShopperOperations key={store.id} storeId={store.id} api={api} /></>}</>;
 }

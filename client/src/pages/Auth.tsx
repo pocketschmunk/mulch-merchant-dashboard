@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
 import { navigate } from '../lib/navigation';
+import { checkoutPlanQuery, safeCheckoutPlan } from '../lib/onboarding-navigation';
 import { NEW_PASSWORD_GUIDANCE, validateNewPassword } from '../lib/password-policy';
 import { Brand, Field, Notice } from '../components/UI';
 import type { Session } from '../types';
@@ -45,17 +46,27 @@ export async function submitAuthForm<T>(path: string, api: Requester, { name, em
   const body = login ? { email, password } : signup ? { name, email, password } : reset ? { token, password } : verify ? { token } : { email };
   return api<T>(`/api/auth/${endpoint}`, { method: 'POST', body });
 }
-export function AuthPage({ path, api, configured, onLogin, checkoutOrigin }: { path: string; api: Requester; configured: boolean | null; onLogin: (session: Session, checkoutPlan?: CheckoutPlan | null) => Promise<void>; checkoutOrigin?: string | null }) {
+export function AuthPage({ path, api, configured, onLogin, onResetSuccess, checkoutOrigin }: { path: string; api: Requester; configured: boolean | null; onLogin: (session: Session, checkoutPlan?: CheckoutPlan | null) => Promise<void>; onResetSuccess?: () => void; checkoutOrigin?: string | null }) {
   const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [password, setPassword] = useState('');
   const [token, setToken] = useState(() => new URLSearchParams(window.location.search).get('token') ?? '');
-  const [selectedPlan, setSelectedPlan] = useState<CheckoutPlan | null>(() => parseCheckoutPlan(window.location.search));
+  const [selectedPlan, setSelectedPlan] = useState<CheckoutPlan | null>(() => {
+    if (typeof window === 'undefined') return null;
+    let remembered: string | null = null;
+    try { remembered = window.sessionStorage.getItem('mulch-checkout-plan-v1'); } catch { /* optional continuation only */ }
+    return parseCheckoutPlan(window.location.search) ?? safeCheckoutPlan(remembered);
+  });
   const [busy, setBusy] = useState(false); const [message, setMessage] = useState(''); const [error, setError] = useState('');
   const [done, setDone] = useState(false);
   const login = path === '/login', signup = path === '/signup', reset = path === '/reset-password', verify = path === '/verify-email';
   const checkoutSignup = signup && selectedPlan !== null;
   const planSuffix = selectedPlan ? `?plan=${selectedPlan}` : '';
+  useEffect(() => {
+    if (!selectedPlan) return;
+    try { window.sessionStorage.setItem('mulch-checkout-plan-v1', selectedPlan); } catch { /* Optional, allowlisted continuation only. */ }
+  }, [selectedPlan]);
   function switchPlan(nextPlan: CheckoutPlan) {
     setSelectedPlan(nextPlan);
+    try { window.sessionStorage.setItem('mulch-checkout-plan-v1', nextPlan); } catch { /* optional continuation only */ }
     window.history.replaceState(null, '', `${path}?plan=${nextPlan}`);
   }
   async function submit(event: FormEvent) {
@@ -68,7 +79,7 @@ export function AuthPage({ path, api, configured, onLogin, checkoutOrigin }: { p
         const effectiveName = checkoutSignup ? deriveSignupName(email) : name;
         const response = await submitAuthForm<{ message: string }>(path, api, { name: effectiveName, email, password, token });
         setMessage(response.message); setDone(true); setPassword('');
-        if (reset || verify) { setToken(''); window.history.replaceState(null, '', path); }
+        if (reset || verify) { setToken(''); if (reset) onResetSuccess?.(); window.history.replaceState(null, '', `${path}${checkoutPlanQuery(selectedPlan)}`); }
         if (checkoutSignup && selectedPlan) {
           window.location.assign(checkoutRedirectUrl(selectedPlan, checkoutOrigin));
           return;
@@ -98,8 +109,8 @@ export function AuthPage({ path, api, configured, onLogin, checkoutOrigin }: { p
     </form>}
     {done && !login && (checkoutSignup && selectedPlan
       ? <a className="button primary" href={checkoutRedirectUrl(selectedPlan, checkoutOrigin)}>Continue to Whop checkout →</a>
-      : <button className="button primary" onClick={() => navigate('/login')}>Return to sign in</button>)}
-    <div className="auth-links">{login ? <><button className="link" onClick={() => navigate(`/signup${planSuffix}`)}>Create account</button><button className="link" onClick={() => navigate('/forgot-password')}>Forgot password?</button></> : <button className="link" onClick={() => navigate(`/login${planSuffix}`)}>{checkoutSignup ? 'Already have an account? Sign in' : 'Back to sign in'}</button>}<button className="link" onClick={() => navigate('/verify-email')}>Verify email</button></div>
+      : <button className="button primary" onClick={() => navigate(`/login${planSuffix}`)}>Return to sign in</button>)}
+    <div className="auth-links">{login ? <><button className="link" onClick={() => navigate(`/signup${planSuffix}`)}>Create account</button><button className="link" onClick={() => navigate(`/forgot-password${planSuffix}`)}>Forgot password?</button></> : <button className="link" onClick={() => navigate(`/login${planSuffix}`)}>{checkoutSignup ? 'Already have an account? Sign in' : 'Back to sign in'}</button>}<button className="link" onClick={() => navigate(`/verify-email${planSuffix}`)}>Verify email</button></div>
     {(login || verify || signup) && <details className="resend"><summary>Need another verification email?</summary><Field label="Account email"><input type="email" value={email} onChange={event => setEmail(event.target.value)} autoComplete="email" /></Field><button className="button" disabled={busy || !email || configured === false} onClick={resend}>Resend verification</button></details>}
     <small className="muted">Mulch membership billing is separate from your customers’ checkout payments.</small>
   </div></main></div>;

@@ -97,9 +97,18 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         await shopify.validateCallback(url);
         const session = await auth.session(req);
         if (!session?.user) fail('unauthenticated', 'Return to Mulch and sign in before authorizing this store.', 401);
-        const access = await entitlements.refresh(session.user);
-        if (access?.hasAccess !== true) fail('subscription_required', 'An active paid membership is required before claiming a Shopify store.', 402);
-        await shopify.callback(req, url, session);
+        const refreshPaidAccess = async () => {
+          const access = await entitlements.refresh(session.user);
+          if (access?.hasAccess !== true) fail('subscription_required', 'An active paid membership is required before claiming a Shopify store.', 402);
+        };
+        if (env.SHOPIFY_MERCHANT_APPS_ENABLED === 'yes') {
+          // The merchant secret is selected and HMAC verified inside callback.
+          // Refresh only then, but still before state consumption/code exchange.
+          await shopify.callback(req, url, session, refreshPaidAccess);
+        } else {
+          await refreshPaidAccess();
+          await shopify.callback(req, url, session);
+        }
         res.writeHead(303, { Location: '/dashboard/settings/shopify', 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
         return res.end();
       }

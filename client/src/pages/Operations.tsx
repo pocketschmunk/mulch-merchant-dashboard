@@ -77,7 +77,7 @@ export function SetupChecksPanel({ checks, error = '', busy = false, refresh }: 
     }) : !error && <Loading text="Loading this store’s saved setup evidence…" />}
   </Panel>;
 }
-export function Connections({ bootstrap, csrf, api, onChanged }: { bootstrap: Bootstrap; csrf: string; api: Requester; type: 'payments'; onChanged: () => Promise<void> }) {
+export function Connections({ bootstrap, csrf, api, onChanged, compact = false }: { bootstrap: Bootstrap; csrf: string; api: Requester; type: 'payments'; onChanged: () => Promise<void>; compact?: boolean }) {
   const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [message, setMessage] = useState(''); const [accepted, setAccepted] = useState(false);
   const store = bootstrap.store;
   async function consent() {
@@ -86,7 +86,7 @@ export function Connections({ bootstrap, csrf, api, onChanged }: { bootstrap: Bo
     catch (err) { setError(describeError(err)); } finally { setBusy(false); }
   }
   return <div className="stack">
-    <MerchantPayments store={store} ownerId={bootstrap.user.id} csrf={csrf} api={api} onChanged={onChanged} readiness={<Readiness store={store} />} />
+    {!compact && <MerchantPayments store={store} ownerId={bootstrap.user.id} csrf={csrf} api={api} onChanged={onChanged} readiness={<Readiness store={store} />} />}
     <Panel title="Mulch per-sale policy">
       {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
       <p>2.8% below $50,000; 1.5% from $50,000; 0.5% from $250,000 lifetime Mulch-processed customer-payment gross, tax-inclusive before processor deductions. The whole threshold-crossing payment uses the lower rate; earned rates never increase. Processing fees are separate.</p>
@@ -94,5 +94,6 @@ export function Connections({ bootstrap, csrf, api, onChanged }: { bootstrap: Bo
       {!store.readiness.consent ? <><label className="check-field"><input type="checkbox" checked={accepted} onChange={event => setAccepted(event.target.checked)} />I accept the Mulch fee policy above for this store.</label><button className="button" disabled={!accepted || busy} onClick={consent}>Record fee-policy consent</button></> : <Badge tone="good">Fee policy accepted</Badge>}
       <p className="muted">Consent does not activate payments. Live collection still requires server-verified account, paid plan and store review.</p>
     </Panel>
+    {compact && <MerchantPayments store={store} ownerId={bootstrap.user.id} csrf={csrf} api={api} onChanged={onChanged} showOperations={false} />}
   </div>;
 }

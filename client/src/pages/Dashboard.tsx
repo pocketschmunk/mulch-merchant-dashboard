@@ -17,6 +17,8 @@ import { CustomerPortalAccessLinks } from './CustomerPortal';
 import { CustomerTracking } from './CustomerTracking';
 import { CheckoutDomains } from './CheckoutDomains';
 import { CustomerSubscriptionPublisher, CustomerSubscriptionRecords, CustomerUpsellPublisher, CustomerRefundReconciliation } from './CustomerRuntimeOperations';
+import { ShopperReview } from './ShopperReview';
+import { StorefrontConnectorInstall } from './StorefrontConnector';
 export const configKindsByRoute: Record<string, ResourceKind[]> = {
   'subscriptions/setup': ['subscription-rule'], 'subscriptions/portal': ['portal', 'cancel-flow'],
   'checkout/design': ['checkout-design'], 'checkout/thank-you': ['thank-you'],
@@ -46,7 +48,10 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
     case 'analytics/orders': return <div className="stack"><ShopifySales key={storeId} store={bootstrap.store} csrf={csrf} api={api} showOrders /><Notice>Shopify-reported orders above remain separate from Mulch-verified payment records below. Matching references are not added together or treated as proof of Mulch capture, fee collection or fulfillment. Refunds remain owner-issued after a customer contacts support.</Notice><Records storeId={storeId} api={api} endpoint="orders" title="Mulch-verified payments" description="Confirmed fee-ledger payment records will appear here when available." /></div>;
     case 'analytics/abandoned': return <Records storeId={storeId} api={api} endpoint="abandoned" title="Abandoned checkouts" description="Recorded checkout sessions without confirmed payment appear here." />;
     case 'subscriptions/subscribers': return <CustomerSubscriptionRecords key={storeId} storeId={storeId} api={api} />;
-    case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api} />;
+    case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api}
+      paymentsContent={<Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" compact onChanged={onChanged} />}
+      reviewContent={<div className="stack"><ResourceManager kind="shipping" storeId={storeId} csrf={csrf} api={api} premium={premium} designs={bootstrap.resources['checkout-design'] ?? []} onChanged={onChanged} /><ShopperReview storeId={storeId} csrf={csrf} api={api} showConnector={false} /></div>}
+      storefrontContent={<StorefrontConnectorInstall storeId={storeId} />} />;
     case 'settings/payments': return <div className="stack"><Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" onChanged={onChanged} /><CustomerRefundReconciliation key={`refunds-${storeId}`} storeId={storeId} csrf={csrf} api={api} /></div>;
     case 'settings/setup-check': return <SetupCheck storeId={storeId} api={api} />;
     case 'settings/billing': return <MerchantBillingPage key={storeId} store={stores.find(item => item.id === storeId) ?? bootstrap.store} api={api} refreshAccess={refreshAccess} />;

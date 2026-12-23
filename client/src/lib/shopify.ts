@@ -24,7 +24,9 @@ export function shopifyAuthorizationCredentials(status: ShopifyStatus | null, sh
   }
   if (!status.configured || status.status === 'redacted') throw new Error('Shopify authorization is unavailable for this store.');
   // An absent/disabled extension keeps the existing TEST connector body unchanged.
-  return status.merchantApp?.enabled === true ? shopifyCredentialPair(fields, status.merchantApp.saved) : undefined;
+  // Pending status permits only a request to reuse the draft. The server still
+  // requires exact owner/store/domain, live initiating session and intact expiry.
+  return status.merchantApp?.enabled === true ? shopifyCredentialPair(fields, status.merchantApp.saved || status.status === 'authorization_pending') : undefined;
 }
 
 export function canConnectShopify(status: ShopifyStatus | null, shopDomain: string, fields: ShopifyAppCredentials, busy = false): boolean {

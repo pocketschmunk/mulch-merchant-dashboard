@@ -198,3 +198,43 @@ test('unconfigured product/order lists return explicit 503 without any model or 
   for (const list of [adapter.products, adapter.orders]) await assert.rejects(list(row), error => error.code === 'shopify_not_configured' && error.status === 503);
   assert.equal(calls, 0);
 });
+
+test('only explicit bounded Order approval denial returns the fixed customer-data recovery instruction', async () => {
+  const { ORDER_DATA_ACCESS_MESSAGE } = await import('../src/shopify-provider.js');
+  const denial = { path: ['orders'], extensions: { code: 'ACCESS_DENIED' }, message: 'This app is not approved to access the Order object. See private-provider-detail@example.test and private-token.' };
+  const config = shopifyConfiguration(env());
+  for (const wrap of [errors => errors, errors => ({ graphQLErrors: errors })]) {
+    const provider = createProvider(config, { graphql: async () => ({ errors: wrap([denial]), data: { orders: { nodes: [] } } }) });
+    await assert.rejects(provider.read(TEST_SHOP, 'fixture-access', ORDERS_QUERY, {}, Date.now() + 1000), error => {
+      assert.equal(error.code, 'shopify_order_data_access_required'); assert.equal(error.message, ORDER_DATA_ACCESS_MESSAGE);
+      assert.match(error.message, /same Shopify Dev Dashboard app/); assert.match(error.message, /Level 1 Customer data/);
+      assert.match(error.message, /Request access/); assert.match(error.message, /Selected is not approved/); assert.match(error.message, /Sync now/);
+      assert.doesNotMatch(error.message, /private|token|@/); return true;
+    });
+  }
+  for (const errors of [[{ ...denial, message: 'Access denied for orders field.' }], [{ ...denial, path: ['products'] }], [{ ...denial, extensions: { code: 'INTERNAL_ERROR' } }], [denial, { message: 'private outage' }]]) {
+    const provider = createProvider(config, { graphql: async () => ({ errors }) });
+    await assert.rejects(provider.read(TEST_SHOP, 'fixture-access', ORDERS_QUERY, {}, Date.now() + 1000), error => error.code === 'shopify_provider_unavailable' && !error.message.includes('private'));
+  }
+  const unrelated = createProvider(config, { graphql: async () => ({ errors: [denial] }) });
+  await assert.rejects(unrelated.read(TEST_SHOP, 'fixture-access', PRODUCTS_QUERY, {}, Date.now() + 1000), error => error.code === 'shopify_provider_unavailable');
+});
+
+test('persisted paid scope and Order approval messages remain public-safe while arbitrary diagnostics stay hidden', async () => {
+  const { PAID_SCOPE_MESSAGE, ORDER_DATA_ACCESS_MESSAGE, grantedScopes, safeProviderError } = await import('../src/shopify-provider.js');
+  const { PAID_ORDER_SCOPES } = await import('../src/shopify-security.js');
+  let scopeError;
+  try { grantedScopes(['read_products'], PAID_ORDER_SCOPES); } catch (error) { scopeError = safeProviderError(error); }
+  assert.equal(scopeError.message, PAID_SCOPE_MESSAGE);
+  assert.deepEqual(grantedScopes(['read_products', 'write_orders'], PAID_ORDER_SCOPES), ['read_products', 'write_orders']);
+  assert.throws(() => grantedScopes(['read_products', 'write_orders']), error => error.code === 'shopify_scope_invalid');
+  const row = { id: randomUUID(), owner_id: randomUUID(), shop_domain: TEST_SHOP };
+  const current = { status: 'reauthorization_required', sync_state: 'error', sync_message: scopeError.message };
+  const adapter = createShopify({ env: { ...env(), MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED: 'true' }, models: { storeRow: async () => row },
+    pool: { query: async () => ({ rows: [current] }), connect() { throw new Error('Status must not call provider'); } } });
+  assert.equal((await adapter.status(row)).sync.message, PAID_SCOPE_MESSAGE);
+  current.sync_message = ORDER_DATA_ACCESS_MESSAGE;
+  assert.equal((await adapter.status(row)).sync.message, ORDER_DATA_ACCESS_MESSAGE);
+  current.sync_message = 'raw private provider diagnostic';
+  assert.equal((await adapter.status(row)).sync.message, undefined);
+});

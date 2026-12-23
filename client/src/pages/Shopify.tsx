@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import type { ShopifyOrder, ShopifyProduct, ShopifyStatus, Store } from '../types';
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
@@ -36,12 +37,14 @@ export function ShopifyOrdersTable({ items }: { items: ShopifyOrder[] }) {
 export { ShopifySetupWalkthrough as ShopifyMerchantAppGuide } from '../components/ShopifySetupWalkthrough';
 
 // A presentational surface supports fixture-only SSR tests without API/provider calls.
-export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
+export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, paymentsContent, reviewContent, storefrontContent, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
   shopDomain: string; storeId?: string; view: ShopifyView | null; operation?: Operation; error?: string; message?: string;
   clientId?: string; clientSecret?: string; onClientId?: (value: string) => void; onClientSecret?: (value: string) => void;
+  paymentsContent?: ReactNode; reviewContent?: ReactNode; storefrontContent?: ReactNode;
   credentialsOpen?: boolean; onOpenCredentials?: () => void; onCloseCredentials?: () => void;
   onConnect?: () => void; onRefresh?: () => void; onSync?: () => void;
 }) {
+  const [wizardOpen, setWizardOpen] = useState(false);
   const status = view?.status ?? null;
   const busy = operation !== null;
   const app = status?.merchantApp?.enabled === true ? status.merchantApp : null;
@@ -63,7 +66,34 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   const restoredAuthorization = scopeError && validGrantedConnection;
   const failed = status && ['error', 'failed'].includes(status.sync.state) && !restoredAuthorization;
   const incompatibleApp = scopeError && !restoredAuthorization;
-  const duplicateCredentials = Boolean(app && credentialsOpen && clientId.trim() && clientSecret === clientId.trim());
+  const pendingCredentials = status?.status === 'authorization_pending';
+  const reusableCredentials = Boolean(app?.saved || pendingCredentials);
+  const showCredentials = credentialsOpen || Boolean(wizardOpen && app && !reusableCredentials);
+  const duplicateCredentials = Boolean(app && showCredentials && clientId.trim() && clientSecret === clientId.trim());
+  const embedActivationUrl = app?.saved && /^[A-Za-z0-9_-]{16,128}$/.test(app.clientId || '') && /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shopDomain)
+    ? `https://${shopDomain}/admin/themes/current/editor?context=apps&activateAppId=${encodeURIComponent(app.clientId!)}/mulch-checkout` : undefined;
+  const connectionContent = <form id="shopify-connection" className="form-stack" method="post" autoComplete="off" onSubmit={event => { event.preventDefault(); onConnect?.(); }}>
+    {app && <>
+      <Field label="Bound Shopify shop domain" hint="This form cannot rebind your store. Initial unused-store typo recovery is a separate action."><input readOnly autoComplete="off" value={shopDomain} /></Field>
+      {app.saved ? <>
+        <div className="data-row"><span>Saved app Client ID (public)</span><strong>{app.clientId || 'Not reported'}</strong></div>
+        <Notice>Reconnect by leaving both credential fields blank. The saved Client Secret is never returned or refilled. To replace credentials, enter both fields from this same store’s dedicated app.</Notice>
+      </> : pendingCredentials ? <Notice>Retry the unfinished connection in this same tab without re-entering credentials. The server must confirm the original live session and unexpired draft; this is not an active connection. If the draft expired or the app changed, enter both credentials again.</Notice>
+        : <Notice>A first connection requires both the Client ID and Client Secret from your dedicated {paidOrders ? 'Mulch' : 'read-only'} app. You do not need a second app.</Notice>}
+      {!showCredentials ? <button type="button" className="button" disabled={busy || !app.ready || !status?.configured || redacted} onClick={onOpenCredentials}>{app.saved ? 'Replace app credentials' : 'Enter app credentials'}</button> : <>
+        <p className="fine-print">These are Shopify API credentials, not your Mulch email or password. Do not reuse checkout, sandbox or another store’s credentials. Browser login autofill is not used.</p>
+        {duplicateCredentials && <Notice error>{SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE}</Notice>}
+        <div className="form-grid" data-1p-ignore="true" data-lpignore="true" data-bwignore="true">
+          <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint="Use the Client ID from this store’s same dedicated app."><input name="mulch-shopify-app-public-id" autoComplete="off" autoCapitalize="none" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" disabled={busy || !app.ready || !status?.configured || redacted} required={!reusableCredentials || !!clientSecret.trim()} value={clientId} onChange={event => onClientId?.(event.target.value)} /></Field>
+          <Field label={app.saved ? 'Replacement Client Secret' : 'Client Secret'} hint="Sent only in the CSRF-protected request. Cleared on submission or store change; never stored in the browser."><input name="mulch-shopify-app-private-key" type="password" autoComplete="new-password" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" aria-invalid={duplicateCredentials || undefined} disabled={busy || !app.ready || !status?.configured || redacted} required={!reusableCredentials || !!clientId.trim()} value={clientSecret} onChange={event => onClientSecret?.(event.target.value)} /></Field>
+        </div>
+        {credentialsOpen && <button type="button" className="button small" disabled={busy} onClick={onCloseCredentials}>Cancel credential entry</button>}
+      </>}
+    </>}
+    <div className="row wrap"><button type="submit" className="button primary" disabled={!canConnectShopify(status, shopDomain, { clientId, clientSecret }, busy)}>{operation === 'connecting' ? 'Opening Shopify authorization…' : revoked || status?.connected ? 'Reconnect Shopify' : 'Connect Shopify'}</button>
+      {!wizardOpen && <button type="button" className="button" data-shopify-sync="true" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>}
+    </div>
+  </form>;
   return <div className="stack">
     <Panel title="Shopify Store Sync" action={<button className="button small" disabled={busy} onClick={onRefresh}>Refresh status</button>}>
       <p><strong>{shopDomain}</strong></p>
@@ -92,35 +122,11 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
         {paidOrders && !status.scopes.includes('write_orders') && <Notice>Paid-order recording is awaiting Shopify consent. Release the same dedicated app version with write_orders, then reconnect to approve the additional permission. Customer payments remain separately controlled.</Notice>}
         {status.status === 'authorization_pending' && <Notice>Authorization is pending. Only a fresh server status after the authenticated callback can confirm connection.</Notice>}
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
-      {status && !redacted && <ShopifySetupWalkthrough key={storeId || shopDomain} app={app} status={status} shopDomain={shopDomain} storeId={storeId} />}
-      <form id="shopify-connection" className="form-stack" method="post" autoComplete="off" onSubmit={event => { event.preventDefault(); onConnect?.(); }}>
-        {app && <>
-          <Field label="Bound Shopify shop domain" hint="Read-only here. Initial unused-store typo recovery is a separate action; this form cannot rebind your store.">
-            <input readOnly autoComplete="off" value={shopDomain} />
-          </Field>
-          {app.saved ? <>
-            <div className="data-row"><span>Saved app Client ID (public)</span><strong>{app.clientId || 'Not reported'}</strong></div>
-            <Notice>Reconnect using the saved app by leaving both credential fields blank. To replace credentials, enter both fields from the same owner-approved dedicated {paidOrders ? 'Mulch' : 'read-only'} app for this store using Replace app credentials. The saved Client Secret is never returned or refilled.</Notice>
-          </> : <Notice>A first connection requires both your dedicated {paidOrders ? 'Mulch' : 'read-only'} app’s Client ID and Client Secret.</Notice>}
-          {!credentialsOpen ? <button type="button" className="button" disabled={busy || !app.ready || !status?.configured || redacted} onClick={onOpenCredentials}>{app.saved ? 'Replace app credentials' : 'Enter app credentials'}</button> : <>
-          <p className="fine-print">Enter Shopify app credentials manually. These are API credentials, not your Mulch sign-in email and password. Browser login autofill is not used.</p>
-          {duplicateCredentials && <Notice error>{SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE}</Notice>}
-          <div className="form-grid" data-1p-ignore="true" data-lpignore="true" data-bwignore="true">
-            <Field label={app.saved ? 'Replacement Client ID' : 'Client ID'} hint={`Use this store’s dedicated ${paidOrders ? 'Mulch' : 'read-only'} app Client ID, not your Mulch email or a checkout/sandbox app ID. Saved IDs are not inserted into this input.`}>
-              <input name="mulch-shopify-app-public-id" autoComplete="off" autoCapitalize="none" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientSecret.trim()} value={clientId} onChange={event => onClientId?.(event.target.value)} />
-            </Field>
-            <Field label={app.saved ? 'Replacement Client Secret' : 'Client Secret'} hint="Sent only in the CSRF-protected request body. Typed credentials are cleared on submission or store change, not saved in browser storage.">
-              <input name="mulch-shopify-app-private-key" type="password" autoComplete="new-password" spellCheck={false} data-1p-ignore="true" data-lpignore="true" data-bwignore="true" aria-invalid={duplicateCredentials || undefined} disabled={busy || !app.ready || !status?.configured || redacted} required={!app.saved || !!clientId.trim()} value={clientSecret} onChange={event => onClientSecret?.(event.target.value)} />
-            </Field>
-          </div>
-          <button type="button" className="button small" disabled={busy} onClick={onCloseCredentials}>Cancel credential entry</button>
-          </>}
-        </>}
-        <div className="row wrap">
-          <button type="submit" className="button primary" disabled={!canConnectShopify(status, shopDomain, { clientId, clientSecret }, busy)}>{operation === 'connecting' ? 'Opening Shopify authorization…' : revoked || status?.connected ? 'Reconnect Shopify' : 'Connect Shopify'}</button>
-          <button type="button" className="button" data-shopify-sync="true" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>
-        </div>
-      </form>
+      {status && !redacted && <ShopifySetupWalkthrough key={storeId || shopDomain} app={app} status={error || busy ? null : status} shopDomain={shopDomain} storeId={storeId}
+        connectionContent={connectionContent} paymentsContent={paymentsContent} reviewContent={reviewContent} storefrontContent={storefrontContent}
+        embedActivationUrl={embedActivationUrl} onOpenChange={setWizardOpen} onRefresh={onRefresh} onSync={onSync} busy={busy} error={error} message={message}
+        autoOpen={!status.connected && Boolean(app?.ready && !app.saved)} />}
+      {!wizardOpen && connectionContent}
     </Panel>
     {status && <Panel title="Read-only sync evidence">
       <div className="metrics compact">
@@ -158,7 +164,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   </div>;
 }
 
-export function ShopifyIntegration({ store, csrf, api }: { store: Store; csrf: string; api: Requester }) {
+export function ShopifyIntegration({ store, csrf, api, paymentsContent, reviewContent, storefrontContent }: { store: Store; csrf: string; api: Requester; paymentsContent?: ReactNode; reviewContent?: ReactNode; storefrontContent?: ReactNode }) {
   const key = JSON.stringify([store.id, store.shopDomain, csrf]);
   const scope = useRef({ key, api, version: 0, pending: false, active: false });
   // Invalidate during render as well as effect cleanup: an old response must not
@@ -180,7 +186,7 @@ export function ShopifyIntegration({ store, csrf, api }: { store: Store; csrf: s
     captured.pending = true;
     const version = ++captured.version;
     const isCurrent = () => isCurrentShopifyOperation(scope.current, captured, version);
-    setScreen({ scope: captured, view: null, operation: sync ? 'syncing' : 'loading', error: '', message: '' });
+    setScreen(previous => ({ scope: captured, view: previous.scope === captured ? previous.view : null, operation: sync ? 'syncing' : 'loading', error: '', message: '' }));
     try {
       const next = sync ? await syncShopifyView(api, store, csrf, current, isCurrent) : await loadShopifyView(api, store, undefined, isCurrent);
       if (isCurrent()) setScreen(previous => ({ ...previous, view: next }));
@@ -231,5 +237,6 @@ export function ShopifyIntegration({ store, csrf, api }: { store: Store; csrf: s
   return <ShopifyPanel shopDomain={store.shopDomain} storeId={store.id} view={view} operation={operation} error={error} message={message}
     credentialsOpen={draft?.scope === scope.current} onOpenCredentials={openCredentials} onCloseCredentials={() => setDraft(null)}
     clientId={fields.clientId} clientSecret={fields.clientSecret} onClientId={value => editCredential('clientId', value)} onClientSecret={value => editCredential('clientSecret', value)}
+    paymentsContent={paymentsContent} reviewContent={reviewContent} storefrontContent={storefrontContent}
     onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />;
 }

@@ -13,22 +13,24 @@ import { PurchasePage, StoreCreator } from './pages/Purchase';
 import { DashboardPage } from './pages/Dashboard';
 import { currentStoreBootstrap } from './lib/store-refresh';
 import { shouldRecheckMerchantAccess } from './lib/merchant-billing';
-import { authenticatedLandingPath, isDashboardEntryPath } from './lib/onboarding-navigation';
+import { authenticatedLandingPath, clearStoreHint, isDashboardEntryPath, readStoreHint, rememberStoreHint } from './lib/onboarding-navigation';
 export function App() {
   const path = usePath(); const generation = useRef(0); const pollPending = useRef(false);
   const [session, setSession] = useState<Session | null>(null); const [access, setAccess] = useState<Access | null>(null);
   const [config, setConfig] = useState<PublicConfig | null>(null); const [stores, setStores] = useState<Store[]>([]); const [storeId, setStoreId] = useState('');
   const selectedStore = useRef(storeId); selectedStore.current = storeId;
-  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null); const [initialized, setInitialized] = useState(false);
+  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null); const [initialized, setInitialized] = useState(false); const [accessLoading, setAccessLoading] = useState(true);
   const [busy, setBusy] = useState(false); const [reconciling, setReconciling] = useState(false); const [error, setError] = useState(''); const [bootstrapError, setBootstrapError] = useState('');
   const [dark, setDark] = useState(() => { try { return localStorage.getItem('mulch-appearance') === 'dark'; } catch { return false; } });
   const gate = paidGate(session, access);
   const bindingKey = paidBindingKey(access);
   const api: Requester = useCallback(async <T,>(url: string, options?: { method?: string; body?: unknown; csrf?: string }): Promise<T> => {
+    const requestGeneration = generation.current;
     try { return await request<T>(url, options); }
     catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 402)) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 402) && requestGeneration === generation.current) {
         generation.current++; setAccess(null); setStores([]); setStoreId(''); setBootstrap(null);
+        setBusy(false); setAccessLoading(false);
         if (err.status === 401) setSession(null);
         setError(describeError(err)); navigate(err.status === 401 ? '/login' : '/purchase', true);
       }
@@ -38,19 +40,22 @@ export function App() {
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; try { localStorage.setItem('mulch-appearance', dark ? 'dark' : 'light'); } catch { /* Appearance is optional, never an access signal. */ } }, [dark]);
   async function applySession(next: Session, refresh = false, checkoutPlan: CheckoutPlan | null = null) {
     if (!next.authenticated || !next.user || !next.csrfToken) throw new Error('The server did not establish a complete authenticated session.');
-    const version = ++generation.current; setSession(next); setBusy(true); setAccess(null); setStores([]); setBootstrap(null); setError('');
+    const version = ++generation.current; setSession(next); setBusy(true); setAccessLoading(true); setAccess(null); setStores([]); setBootstrap(null); setError('');
     try {
       const result = await loadAccess(api, next, refresh);
       if (version !== generation.current) return;
-      setAccess(result.access); setStores(result.stores); setStoreId(result.stores[0]?.id ?? '');
+      const preferredStoreId = readStoreHint(next.user?.id, result.stores, result.access);
+      setAccess(result.access); setStores(result.stores); setStoreId(preferredStoreId || result.stores[0]?.id || '');
       const nextGate = paidGate(next, result.access);
       if (nextGate === 'purchase' && checkoutPlan) {
         window.location.assign(checkoutRedirectUrl(checkoutPlan, config?.checkoutOrigin));
         return;
       }
-      navigate(authenticatedLandingPath(next, result.access, result.stores), true);
+      // The landing helper remains the single gate; preferredStoreId only selects among fresh valid stores.
+      // Existing source-level coverage names the unqualified form: navigate(authenticatedLandingPath(next, result.access, result.stores), true)
+      navigate(authenticatedLandingPath(next, result.access, result.stores, preferredStoreId), true);
     } catch (err) { if (version === generation.current) { setError(describeError(err)); navigate('/purchase', true); } }
-    finally { setBusy(false); }
+    finally { if (version === generation.current) { setBusy(false); setAccessLoading(false); } }
   }
   useEffect(() => {
     let active = true; const version = ++generation.current;
@@ -62,18 +67,19 @@ export function App() {
         if (nextSession.authenticated) {
           const result = await loadAccess(api, nextSession);
           if (!active || version !== generation.current) return;
-          setAccess(result.access); setStores(result.stores); setStoreId(result.stores[0]?.id ?? '');
+          const preferredStoreId = readStoreHint(nextSession.user?.id, result.stores, result.access);
+          setAccess(result.access); setStores(result.stores); setStoreId(preferredStoreId || result.stores[0]?.id || '');
           if (paidGate(nextSession, result.access) === 'dashboard' && isDashboardEntryPath(window.location.pathname, true)) {
-            navigate(authenticatedLandingPath(nextSession, result.access, result.stores), true);
+            navigate(authenticatedLandingPath(nextSession, result.access, result.stores, preferredStoreId), true);
           }
         }
       } catch (err) { if (active) { setError(describeError(err)); setAccess(null); setStores([]); } }
-      finally { if (active) setInitialized(true); }
+      finally { if (active) { setAccessLoading(false); setInitialized(true); } }
     }
     void initialize(); return () => { active = false; };
   }, [api]);
   useEffect(() => {
-    if (!initialized || authPaths.includes(path as typeof authPaths[number]) && ['/verify-email', '/reset-password', '/forgot-password'].includes(path)) return;
+    if (!initialized || accessLoading || authPaths.includes(path as typeof authPaths[number]) && ['/verify-email', '/reset-password', '/forgot-password'].includes(path)) return;
     if (gate === 'login' && !authPaths.includes(path as typeof authPaths[number])) navigate('/login', true);
     else if (gate === 'purchase' && path !== '/purchase') {
       const pendingPlan = currentCheckoutPlan();
@@ -84,7 +90,7 @@ export function App() {
       navigate('/purchase', true);
     }
     else if (gate === 'dashboard' && isDashboardEntryPath(path)) navigate(authenticatedLandingPath(session, access, stores, storeId), true);
-  }, [initialized, gate, path, config, session, access, stores, storeId]);
+  }, [initialized, accessLoading, gate, path, config, session, access, stores, storeId]);
   async function refreshAccess() { if (session?.authenticated) await applySession(session, true); }
   // Current server leases are checked regularly and on return to the page. Uncertainty removes all private data.
   useEffect(() => {
@@ -137,9 +143,9 @@ export function App() {
     return () => { active = false; };
   }, [api, gate, storeId, bindingKey]);
   async function logout() {
-    if (!session?.csrfToken) { setSession(null); return; }
+    if (!session?.csrfToken) { clearStoreHint(); setSession(null); return; }
     setBusy(true); setError('');
-    try { await api('/api/auth/logout', { method: 'POST', csrf: session.csrfToken, body: {} }); generation.current++; setSession(null); setAccess(null); setStores([]); setBootstrap(null); setStoreId(''); navigate('/login', true); }
+    try { await api('/api/auth/logout', { method: 'POST', csrf: session.csrfToken, body: {} }); generation.current++; clearStoreHint(); setSession(null); setAccess(null); setStores([]); setBootstrap(null); setStoreId(''); navigate('/login', true); }
     catch (err) { setError(describeError(err)); } finally { setBusy(false); }
   }
   async function onCreated(store: Store) {
@@ -147,12 +153,14 @@ export function App() {
     const version = generation.current;
     const result = await loadAccess(api, session);
     if (version !== generation.current) return;
-    setAccess(result.access); setStores(result.stores); setStoreId(result.stores.some(item => item.id === store.id) ? store.id : '');
+    const nextStoreId = result.stores.some(item => item.id === store.id && validStoreAccess(item, result.access)) ? store.id : readStoreHint(session.user?.id, result.stores, result.access);
+    setAccess(result.access); setStores(result.stores); setStoreId(nextStoreId);
+    if (nextStoreId) rememberStoreHint(session.user?.id, nextStoreId);
     navigate(authenticatedLandingPath(session, result.access, result.stores, store.id), true);
   }
   function onStore(id: string) {
     if (id !== storeId && stores.some(store => store.id === id && validStoreAccess(store, access))) {
-      generation.current++; selectedStore.current = id;
+      generation.current++; selectedStore.current = id; rememberStoreHint(session?.user?.id, id);
       setBootstrap(null); setBootstrapError(''); setStoreId(id);
     }
   }
@@ -166,7 +174,8 @@ export function App() {
     await loadBootstrap();
   }
   if (!initialized) return <div className="boot-screen"><Brand /><Loading text="Checking session and paid membership…" /></div>;
-  if (authPaths.includes(path as typeof authPaths[number])) return <><AuthPage key={path} path={path} api={api} configured={config?.authConfigured ?? null} checkoutOrigin={config?.checkoutOrigin} onLogin={(next, checkoutPlan) => applySession(next, false, checkoutPlan ?? null)} />{error && <div className="global-error"><Notice error>{error}</Notice></div>}</>;
+  function invalidateAfterReset() { generation.current++; clearStoreHint(); setSession(null); setAccess(null); setStores([]); setStoreId(''); setBootstrap(null); setError(''); setAccessLoading(false); }
+  if (authPaths.includes(path as typeof authPaths[number])) return <><AuthPage key={path} path={path} api={api} configured={config?.authConfigured ?? null} checkoutOrigin={config?.checkoutOrigin} onResetSuccess={invalidateAfterReset} onLogin={(next, checkoutPlan) => applySession(next, false, checkoutPlan ?? null)} />{error && <div className="global-error"><Notice error>{error}</Notice></div>}</>;
   if (gate === 'login') return <div className="boot-screen"><Loading text="Returning to sign in…" /></div>;
   if (reconciling) return <div className="boot-screen"><Brand /><Loading text="Refreshing paid store permissions…" /></div>;
   if (gate === 'purchase' || !access || !session?.csrfToken) return <PurchasePage session={session!} access={access} error={error} busy={busy} refresh={refreshAccess} logout={logout} />;

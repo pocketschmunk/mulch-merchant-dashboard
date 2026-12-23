@@ -202,6 +202,114 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
   return steps;
 }
 
+export interface ShopifyWizardPage extends ShopifyWalkthroughStep {
+  /** Original instructions, not completed tasks or additional setup screens. */
+  tasks: ShopifyWalkthroughStep[];
+}
+
+/** Seven reading pages. The legacy detail source remains authoritative and unchanged. */
+export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']> | null): ShopifyWizardPage[] {
+  const details = shopifyWalkthroughSteps(app);
+  const groups: (Omit<ShopifyWizardPage, 'tasks' | 'fields'> & { taskIds: string[] })[] = [{
+    id: 'configure-app', stage: 'Configure app', title: app
+      ? app.saved ? 'Configure your saved Shopify app' : 'Configure your store’s Shopify app'
+      : 'Confirm your Shopify store',
+    paragraphs: app ? [
+      app.saved
+        ? 'Open the saved Mulch Dashboard Sync app in this store’s Dev Dashboard. Update that same dedicated app; leave other checkout and sandbox apps unchanged.'
+        : 'Create a dedicated Mulch Dashboard Sync app in this store’s Dev Dashboard and organization. Leave other checkout and sandbox apps unchanged.',
+      'Create a version with Embedded app OFF. Copy the exact App URL, callback URL and required scopes below, use Shopify API 2026-10, then release the version.',
+    ] : ['Confirm the selected shop domain. This connection mode uses the existing Shopify connection form; no merchant app or app credentials are required here.'],
+    tip: 'Use the same selected store throughout. Releasing an app version is not connection verification or payment activation.',
+    action: app ? 'shopifyAdmin' : undefined,
+    taskIds: ['confirm-store', 'dedicated-app', 'app-version', 'app-urls', 'release-app'],
+  }, {
+    id: 'connect-shopify', stage: 'Connect Shopify', title: 'Connect Shopify in this tab',
+    paragraphs: [app
+      ? app.saved
+        ? 'Use the form below to reconnect the same app with BOTH credential fields blank. Replace both credentials only with owner approval; the saved secret is never returned or refilled.'
+        : 'Enter BOTH distinct values from this app’s Settings > Credentials in the form below, then select Connect Shopify. These are Shopify API credentials, not your Mulch login.'
+      : 'Use the existing form below to connect this selected Shopify store.',
+    'Approve Shopify OAuth in this tab, return to Mulch, then refresh status. Only current server evidence with the required permissions confirms connection.'],
+    tip: 'Never put credentials in this guide, screenshots or browser storage. Connection does not activate payments.',
+    action: 'connection', verification: 'connection', taskIds: ['app-credentials', 'connect-shopify'],
+  }, {
+    id: 'sync-snapshots', stage: 'Sync snapshots', title: 'Import products and recent orders',
+    paragraphs: [
+      ...(app ? ['Before importing orders, request Level 1: Customer data access in the same app’s Settings → Customer data use. Selected is not approval: wait until Shopify grants access. Level 2 name, email, phone and address fields are not needed for this snapshot import.'] : []),
+      'After connection is verified, select Sync now. Refresh status to check for a complete current import, a last-synced timestamp and no truncated coverage. Partial or failed imports are not complete.',
+    ],
+    tip: 'Snapshots are not verified Mulch payments, fee evidence, store-review approval or payment activation. Keep the same app and credentials if order-data access is pending.',
+    action: 'sync', verification: 'sync', taskIds: ['customer-data-access', 'sync-snapshots'],
+  }, {
+    id: 'connect-payments', stage: 'Connect payments', title: 'Set up payments for this store',
+    paragraphs: [
+      'Review and record fee-policy consent, then use the actual registered country to continue this store’s Whop-hosted payment setup. Enter private identity, business and bank details only in that hosted flow.',
+      'Return and refresh verification. If more information is needed, continue the same account; do not create another one. Consent, a redirect or account connection is not approval to enable customer payments.',
+    ],
+    action: 'payments', taskIds: ['fee-policy', 'connect-payments', 'refresh-payments'],
+  }, {
+    id: 'review-store', stage: 'Review store', title: 'Review the store with Mulch',
+    paragraphs: ['Ask Mulch to review supported products and variants, tax and shipping. Keep customer payments disabled until store review and payment activation are separately approved.'],
+    action: 'payments', taskIds: ['review-store'],
+  }, {
+    id: 'install-storefront', stage: 'Install storefront', title: 'Prepare the storefront connector',
+    paragraphs: [
+      'Preferred route: use an app embed in this same merchant-owned custom app. It needs Mulch-operator-authorized developer deployment; this guide does not deploy or install it. Embedded app OFF above refers to the dashboard app, not a storefront app embed.',
+      'After deployment and installation are confirmed, open the unpublished duplicate theme’s app embed settings, enable the Mulch embed and save. A settings link does not prove the embed is installed or ready. Keep the duplicate unpublished and customer payments disabled.',
+      'If the embed is unavailable, the existing store-specific manual connector ZIP remains an alternative in the task references below. Do not combine routes or leave accelerated or alternate checkout bypasses; there is no Shop Pay or native Shopify checkout fallback.',
+    ],
+    tip: 'No automatic developer deployment, theme publication or payment activation is authorized by this guide.',
+    taskIds: ['download-connector', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls', 'remove-alternate-checkouts'],
+  }, {
+    id: 'publish-after-approval', stage: 'Publish after approval', title: 'Publish only after explicit approval',
+    paragraphs: [
+      'Preview the unpublished duplicate’s handoff without submitting a payment. Arrange controlled payment tests and reconcile payments, fees and Shopify orders only after separate explicit authorization.',
+      'Keep the theme unpublished until Mulch has reviewed the tests and reconciliation and explicitly approved store review and payment activation. Reading this final page does not approve, publish or activate anything.',
+    ],
+    action: 'payments', taskIds: ['preview-handoff', 'authorized-payment-tests', 'publish-after-approval'],
+  }];
+  return groups.map(({ taskIds, ...page }) => {
+    const tasks = taskIds.flatMap(id => details.filter(step => step.id === id));
+    const fields = [...new Set(tasks.flatMap(task => task.fields ?? []))];
+    return { ...page, tasks, ...(fields.length ? { fields } : {}) };
+  });
+}
+
+/** Map either a primary page ID or an old reading position, never a completion flag. */
+export function shopifyWizardPageIndex(pages: ShopifyWizardPage[], stepId: string | null | undefined): number {
+  if (typeof stepId !== 'string') return -1;
+  return pages.findIndex(page => page.id === stepId || page.tasks.some(task => task.id === stepId));
+}
+
+/** Persist an exact restored task ID, or the primary page's legacy storage-compatible ID. */
+export function shopifyWizardStepId(pages: ShopifyWizardPage[], index: number, preferredStepId?: string): string | null {
+  if (!Number.isInteger(index) || index < 0 || index >= pages.length) return null;
+  const page = pages[index];
+  if (page.tasks.some(task => task.id === preferredStepId)) return preferredStepId!;
+  return page.tasks.find(task => task.id === page.id)?.id ?? page.tasks[0]?.id ?? null;
+}
+
+/** Only connection and sync have known server evidence. Later positions remain reading only. */
+export function shopifyWizardResumeIndex(pages: ShopifyWizardPage[], status: ShopifyStatus | null, shopDomain: string, progress: WalkthroughProgress | null = null): number {
+  const connection = pages.find(page => page.verification === 'connection');
+  const sync = pages.find(page => page.verification === 'sync');
+  const bound = status?.shopDomain === shopDomain ? status : null;
+  const pending = connection && walkthroughVerified(connection, bound)
+    ? sync && walkthroughVerified(sync, bound)
+      ? shopifyWizardPageIndex(pages, 'connect-payments')
+      : shopifyWizardPageIndex(pages, 'sync-snapshots')
+    : 0;
+  // Preserve downstream reading positions without treating them as evidence. Verified early
+  // stages can be skipped on return, even when no credentials/progress were saved locally.
+  return Math.max(0, pending, shopifyWizardPageIndex(pages, progress?.stepId));
+}
+
+/** Initial opening only. A later status refresh must not repeat the auto-open request. */
+export function shopifyWizardOpenRequested(progress: WalkthroughProgress | null, requestedByHash: boolean, autoOpen = false): boolean {
+  return requestedByHash === true || progress?.open === true || autoOpen === true && progress === null;
+}
+
 const STORAGE_PREFIX = 'mulch:shopify-walkthrough:v1:';
 const STORE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SHOP_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;

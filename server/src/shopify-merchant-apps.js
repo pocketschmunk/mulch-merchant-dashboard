@@ -31,6 +31,8 @@ export function createMerchantApps(pool, config) {
   }
   async function requireReady() { if (!await ready()) unavailable(); }
   function metadata(current, infrastructureReady) {
+    // First unfinished drafts remain private to their initiating session. Saved
+    // active credentials are not proof of installation or customer-data access.
     const saved = Boolean(infrastructureReady && current?.merchant_secret_ciphertext && current?.merchant_client_id && current.status !== 'redacted');
     return { enabled: true, ready: infrastructureReady, saved,
       ...(saved ? { clientId: current.merchant_client_id } : {}),
@@ -51,7 +53,21 @@ export function createMerchantApps(pool, config) {
     if (clientSecret === credential.client_id) identical();
     return { ...config, clientId: credential.client_id, secret: clientSecret };
   }
-  async function prepare(client, current, previous, input = {}) {
+  async function reusableDraft(client, previous, bound) {
+    if (!bound || previous?.active_merchant_generation || previous?.status !== 'authorization_pending'
+      || previous.owner_id !== bound.userId) return;
+    // Private retry only: an unused live state from this exact initiating session
+    // is required. A saved draft grants neither connection nor native authority.
+    const result = await client.query(`SELECT s.*,a.client_id,a.owner_id,a.secret_ciphertext
+      FROM mulch_shopify_oauth_states s JOIN mulch_shopify_app_credentials a
+        ON a.store_id=s.store_id AND a.generation=s.generation AND a.owner_id=s.user_id AND a.shop_domain=s.shop_domain
+      JOIN mulch_shopify_app_bindings b ON b.client_id=a.client_id AND b.store_id=a.store_id AND b.owner_id=a.owner_id AND b.shop_domain=a.shop_domain
+      WHERE s.store_id=$1 AND s.user_id=$2 AND s.session_hash=$3 AND s.shop_domain=$4 AND s.generation=$5
+        AND s.used_at IS NULL AND s.expires_at>clock_timestamp() AND a.secret_ciphertext IS NOT NULL`,
+    [previous.store_id, bound.userId, bound.sessionHash, previous.shop_domain, previous.generation]);
+    return result.rows.length === 1 ? result.rows[0] : undefined;
+  }
+  async function prepare(client, current, previous, input = {}, bound) {
     const suppliedId = Object.hasOwn(input, 'clientId'); const suppliedSecret = Object.hasOwn(input, 'clientSecret');
     if (suppliedId !== suppliedSecret) invalid();
     let clientId; let clientSecret;
@@ -61,7 +77,9 @@ export function createMerchantApps(pool, config) {
         || typeof clientSecret !== 'string' || !/^[A-Za-z0-9_-]{16,256}$/.test(clientSecret)
         || clientSecret === config.key.toString('base64')) invalid();
     } else {
-      const saved = active(previous); clientId = saved.client_id; clientSecret = secret(saved);
+      const draft = previous?.active_merchant_generation ? undefined : await reusableDraft(client, previous, bound);
+      const saved = draft || active(previous);
+      clientId = saved.client_id; clientSecret = secret(saved);
     }
     if (clientSecret === clientId) identical();
     // The unique public ID wins across concurrent shops/tenants. Never use an

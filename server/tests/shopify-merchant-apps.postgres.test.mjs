@@ -80,6 +80,43 @@ test('merchant-created app connector: isolated PostgreSQL and injected fixture t
       for (const credentials of [{ clientId: appA.clientId }, { clientSecret: appA.clientSecret }, { clientId: appA.clientId, clientSecret: '' }, { clientId: appA.clientId, clientSecret: env.MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY }]) await assert.rejects(begin(a, credentials), error => error.code === 'shopify_app_credentials_invalid');
       assert.equal(await current(a), undefined);
     });
+    await t.test('unfinished first app can retry privately only with its exact live owner/store/session/generation state', async () => {
+      const original = await begin(a, appA); const first = await current(a);
+      const originalCredential = (await pool.query('SELECT * FROM mulch_shopify_app_credentials WHERE store_id=$1 AND generation=$2', [a.id, first.generation])).rows[0];
+      const pendingStatus = await adapter.status(a);
+      assert.equal(pendingStatus.connected, false); assert.equal(pendingStatus.merchantApp.saved, false);
+      assert.doesNotMatch(JSON.stringify(pendingStatus), /secret|ciphertext|fixture-private/);
+      const retry = await begin(a); const second = await current(a);
+      assert.notEqual(retry, original); assert.equal(second.generation, first.generation + 1);
+      assert.equal(second.active_merchant_generation, null); assert.equal(second.access_ciphertext, null);
+      assert.ok((await pool.query('SELECT used_at FROM mulch_shopify_oauth_states WHERE state_hash=$1', [digest(original)])).rows[0].used_at);
+      assert.equal((await pool.query('SELECT secret_ciphertext FROM mulch_shopify_app_credentials WHERE store_id=$1 AND generation=$2', [a.id, first.generation])).rows[0].secret_ciphertext, null);
+      const saved = (await pool.query('SELECT * FROM mulch_shopify_app_credentials WHERE store_id=$1 AND generation=$2', [a.id, second.generation])).rows[0];
+      assert.equal(decryptToken(key, saved.secret_ciphertext, a.shop_domain, a.id, merchantUse(saved, 'client-secret')), appA.clientSecret);
+      assert.notEqual(saved.secret_ciphertext, originalCredential.secret_ciphertext);
+      assert.throws(() => decryptToken(key, saved.secret_ciphertext, a.shop_domain, a.id, merchantUse(originalCredential, 'client-secret')));
+      await assert.rejects(adapter.callback({ method: 'GET' }, signed(a, original, appA), a.session), error => error.code === 'shopify_state_invalid');
+      const foreignSession = { user: { id: a.owner_id }, csrfToken: opaque() };
+      await pool.query("INSERT INTO mulch_auth_sessions(id,user_id,token_hash,csrf_token,expires_at) VALUES($1,$2,$3,$4,now()+interval '1 hour')", [randomUUID(), a.owner_id, digest(opaque()), foreignSession.csrfToken]);
+      await assert.rejects(begin({ ...a, session: foreignSession }), error => error.code === 'shopify_reauthorization_required');
+      await assert.rejects(begin(b), error => error.code === 'shopify_reauthorization_required');
+      await assert.rejects(begin({ ...a, shop_domain: b.shop_domain }), error => error.code === 'shopify_binding_invalid');
+      assert.equal((await current(a)).generation, second.generation);
+      assert.equal((await pool.query('SELECT used_at FROM mulch_shopify_oauth_states WHERE state_hash=$1', [digest(retry)])).rows[0].used_at, null);
+      await pool.query("UPDATE mulch_shopify_oauth_states SET expires_at=now()-interval '1 second' WHERE state_hash=$1", [digest(retry)]);
+      await assert.rejects(begin(a), error => error.code === 'shopify_reauthorization_required');
+      await assert.rejects(adapter.callback({ method: 'GET' }, signed(a, retry, appA), a.session), error => error.code === 'shopify_state_invalid');
+      for (const invalidate of [
+        state => pool.query('UPDATE mulch_shopify_oauth_states SET used_at=now() WHERE state_hash=$1', [digest(state)]),
+        () => pool.query('UPDATE mulch_shopify_connections SET generation=generation+1 WHERE store_id=$1', [a.id]),
+        () => pool.query('UPDATE mulch_shopify_app_credentials SET secret_ciphertext=NULL WHERE store_id=$1', [a.id]),
+      ]) {
+        const state = await begin(a, appA); await invalidate(state);
+        await assert.rejects(begin(a), error => error.code === 'shopify_reauthorization_required');
+        await assert.rejects(adapter.callback({ method: 'GET' }, signed(a, state, appA), a.session), error => error.code === 'shopify_state_invalid');
+      }
+      assert.equal(calls.length, 0);
+    });
     await t.test('state and pending secret bind to exact tenant/session/app/generation; wrong HMAC or session never burns state', async () => {
       const state = await begin(a, appA); const before = calls.length;
       for (const session of [b.session, { ...a.session, csrfToken: opaque() }]) await assert.rejects(adapter.callback({ method: 'GET' }, signed(a, state, appA), session), error => error.code === 'shopify_state_invalid');
@@ -144,6 +181,8 @@ test('merchant-created app connector: isolated PostgreSQL and injected fixture t
       const old = await current(a); let state = await begin(a); const before = calls.length;
       await pool.query('UPDATE mulch_entitlements SET active=false WHERE id=$1', [a.entitlementId]);
       await assert.rejects(adapter.callback({ method: 'GET' }, signed(a, state, appC), a.session), error => error.code === 'not_found'); assert.equal(calls.length, before);
+      assert.equal((await pool.query('SELECT used_at FROM mulch_shopify_oauth_states WHERE state_hash=$1', [digest(state)])).rows[0].used_at, null);
+      assert.equal((await current(a)).access_ciphertext, old.access_ciphertext);
       await pool.query('UPDATE mulch_entitlements SET active=true WHERE id=$1', [a.entitlementId]);
       state = await begin(a); afterExchange = () => pool.query('UPDATE mulch_auth_sessions SET revoked_at=now() WHERE id=$1', [a.sessionId]);
       await assert.rejects(adapter.callback({ method: 'GET' }, signed(a, state, appC), a.session), error => error.code === 'unauthenticated'); afterExchange = undefined;

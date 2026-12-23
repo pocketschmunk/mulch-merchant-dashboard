@@ -1,0 +1,32 @@
+{% comment %}
+  SOURCE TEMPLATE ONLY. prepare-merchant-embed.mjs sets these public constants.
+  No credentials, provider identifiers, prices or customer data belong here.
+  The placeholder template deliberately renders no storefront guard or controls.
+{% endcomment %}
+{% assign mulch_preset_ready = false %}
+{% assign mulch_client_id = '__MULCH_CLIENT_ID__' %}
+{% assign mulch_store_id = '__MULCH_STORE_ID__' %}
+{% assign mulch_app_origin = '__MULCH_APP_ORIGIN__' %}
+{% assign mulch_shop_domain = '__MULCH_SHOP_DOMAIN__' %}
+{% if mulch_preset_ready and shop.permanent_domain == mulch_shop_domain %}
+  <div data-mulch-checkout-embed
+    data-mulch-shop-bound="true"
+    data-mulch-client-id="{{ mulch_client_id | escape }}"
+    data-mulch-store-id="{{ mulch_store_id | escape }}"
+    data-mulch-app-origin="{{ mulch_app_origin | escape }}"
+    data-mulch-shop-domain="{{ mulch_shop_domain | escape }}"
+    data-mulch-current-shop="{{ shop.permanent_domain | escape }}"
+    data-mulch-design-mode="{% if request.design_mode %}true{% else %}false{% endif %}">
+    <p data-mulch-embed-message role="alert">If Mulch checkout is unavailable, please contact the merchant. Do not use another checkout route for this cart.</p>
+    <noscript><p>Mulch checkout requires JavaScript. Please contact the merchant; no alternate checkout or payment was started.</p></noscript>
+  </div>
+{% endif %}
+{% schema %}
+{
+  "name": "Cart checkout guard",
+  "target": "body",
+  "javascript": "mulch-checkout-embed.js",
+  "stylesheet": "mulch-checkout-embed.css",
+  "settings": []
+}
+{% endschema %}

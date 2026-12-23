@@ -8,6 +8,10 @@ const storeId = '01234567-89ab-4cde-8fab-0123456789ab';
 const appOrigin = 'https://mulch.example.com';
 const configuration = { storeId, appOrigin };
 const names = ['assets/mulch-shopper-checkout.js', 'snippets/mulch-shopper-checkout.liquid', 'INSTALL.md'];
+const embedBinding = { clientId: 'abcdEFGH1234567890_wxyz', shopDomain: 'demo-shop.myshopify.com' };
+const embedNames = ['extensions/mulch-checkout/shopify.extension.toml', 'extensions/mulch-checkout/blocks/mulch-checkout.liquid',
+  'extensions/mulch-checkout/assets/mulch-checkout-embed.js', 'extensions/mulch-checkout/assets/mulch-checkout-embed.css'];
+const withEmbed = { ...configuration, embed: embedBinding };
 
 // Independent bit-at-a-time reference, rather than the generator's lookup table.
 function referenceCrc(bytes) {
@@ -19,22 +23,22 @@ function referenceCrc(bytes) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function inspectZip(body) {
+function inspectZip(body, expected = names) {
   assert.ok(Buffer.isBuffer(body));
   assert.ok(body.length <= 256 * 1024);
   const end = body.length - 22;
   assert.equal(body.readUInt32LE(end), 0x06054b50);
   assert.equal(body.readUInt16LE(end + 4), 0);
   assert.equal(body.readUInt16LE(end + 6), 0);
-  assert.equal(body.readUInt16LE(end + 8), 3);
-  assert.equal(body.readUInt16LE(end + 10), 3);
+  assert.equal(body.readUInt16LE(end + 8), expected.length);
+  assert.equal(body.readUInt16LE(end + 10), expected.length);
   assert.equal(body.readUInt16LE(end + 20), 0);
   const centralSize = body.readUInt32LE(end + 12);
   const centralStart = body.readUInt32LE(end + 16);
   assert.equal(centralStart + centralSize, end);
   const entries = new Map();
   let central = centralStart, nextLocal = 0;
-  for (const expectedName of names) {
+  for (const expectedName of expected) {
     assert.equal(body.readUInt32LE(central), 0x02014b50);
     assert.equal(body.readUInt16LE(central + 4), 20);
     assert.equal(body.readUInt16LE(central + 6), 20);
@@ -97,8 +101,9 @@ test('returns a bounded, deterministic STORE-only ZIP with valid local/central r
   assert.deepEqual([...inspectZip(first.body).keys()], names);
 });
 
-test('Python zipfile independently opens all three entries and verifies their CRCs', async () => {
-  const { body } = await createStorefrontConnectorPackage(configuration);
+test('Python zipfile independently opens all entries and verifies their CRCs, with and without the embed', async () => {
+  for (const [input, expected] of [[configuration, names], [withEmbed, [...embedNames, ...names]]]) {
+  const { body } = await createStorefrontConnectorPackage(input);
   const result = spawnSync('python3', ['-c', `
 import io, json, sys, zipfile
 with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
@@ -112,7 +117,8 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
 `], { input: body, maxBuffer: 65536, timeout: 10000 });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr.toString());
-  assert.deepEqual(JSON.parse(result.stdout.toString()), names);
+  assert.deepEqual(JSON.parse(result.stdout.toString()), expected);
+  }
 });
 
 test('packages unchanged JavaScript and exactly JSON-quoted local bindings before the original snippet', async () => {
@@ -183,7 +189,7 @@ test('rejects noncanonical origins, paths, credentials, queries, fragments, and 
   }
 });
 
-test('requires exactly two own data keys and never evaluates supplied accessors', async () => {
+test('requires exactly two or three own data keys and never evaluates supplied accessors', async () => {
   let accessed = false;
   const getter = { appOrigin };
   Object.defineProperty(getter, 'storeId', { enumerable: true, get() { accessed = true; return storeId; } });
@@ -191,6 +197,7 @@ test('requires exactly two own data keys and never evaluates supplied accessors'
   const symbol = { ...configuration, [Symbol('SYNTHETIC_PRIVATE')]: 'extra' };
   for (const invalid of [undefined, null, [], 'input', {}, { storeId }, { appOrigin },
     { ...configuration, themeId: 'SYNTHETIC_PRIVATE' }, { ...configuration, secret: 'SYNTHETIC_PRIVATE' },
+    { ...withEmbed, extra: 'SYNTHETIC_PRIVATE' },
     Object.assign(Object.create(null), configuration), inherited, getter, symbol]) {
     await assert.rejects(createStorefrontConnectorPackage(invalid), safeInvalid);
   }
@@ -227,4 +234,48 @@ test('generation makes no network/provider calls, includes no secrets, and emits
     const source = await readFile(new URL('../src/storefront-connector.js', import.meta.url), 'utf8');
     assert.doesNotMatch(source, /process\.env|fetch\(|from ['"](?:https?|@whop|@shopify|\.\/models|\.\/entitlements)/);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('embed folder is prepared for the saved app: placeholders replaced, preset ready, store-bound, no secrets', async () => {
+  const entries = inspectZip((await createStorefrontConnectorPackage(withEmbed)).body, [...embedNames, ...names]);
+  const liquid = entries.get(embedNames[1]).toString();
+  for (const value of [embedBinding.clientId, storeId, appOrigin, embedBinding.shopDomain]) assert.ok(liquid.includes(value), value);
+  assert.doesNotMatch(liquid, /__MULCH_/);
+  assert.match(liquid, /\{% assign mulch_preset_ready = true %\}/);
+  assert.match(liquid, /shop\.permanent_domain == mulch_shop_domain/);
+  const template = await readFile(new URL('../../shopify-custom-app/extensions/mulch-checkout/blocks/mulch-checkout.liquid', import.meta.url), 'utf8');
+  assert.equal(liquid, template.replace('{% assign mulch_preset_ready = false %}', '{% assign mulch_preset_ready = true %}')
+    .replace('__MULCH_CLIENT_ID__', embedBinding.clientId).replace('__MULCH_STORE_ID__', storeId)
+    .replace('__MULCH_APP_ORIGIN__', appOrigin).replace('__MULCH_SHOP_DOMAIN__', embedBinding.shopDomain));
+  for (const [name, source] of [['shopify.extension.toml', 'shopify-custom-app/extensions/mulch-checkout/shopify.extension.toml'],
+    ['assets/mulch-checkout-embed.js', 'shopify-custom-app/extensions/mulch-checkout/assets/mulch-checkout-embed.js'],
+    ['assets/mulch-checkout-embed.css', 'shopify-custom-app/extensions/mulch-checkout/assets/mulch-checkout-embed.css']]) {
+    assert.deepEqual(entries.get(`extensions/mulch-checkout/${name}`), await readFile(new URL(`../../${source}`, import.meta.url)));
+  }
+  const install = entries.get('INSTALL.md').toString();
+  for (const expected of ['Option A', 'Option B', `shopify app config link --client-id ${embedBinding.clientId}`,
+    'shopify app deploy', 'npm install -g @shopify/cli@latest', 'extensions/mulch-checkout', 'Cart checkout guard',
+    'Mulch never needs access to your app', 'Online Store → Themes', 'Theme settings']) assert.ok(install.includes(expected), expected);
+  assert.match(install, /extensions\/mulch-checkout.*prepared for Client ID abcdEFGH1234567890_wxyz and store demo-shop\.myshopify\.com/);
+});
+
+test('without a saved app the ZIP omits the embed folder and explains how to get it', async () => {
+  const entries = inspectZip((await createStorefrontConnectorPackage(configuration)).body);
+  assert.equal(entries.size, 3);
+  const install = entries.get('INSTALL.md').toString();
+  assert.match(install, /Option A — App embed \(available after you connect Shopify\)/);
+  assert.match(install, /download this ZIP again/);
+  assert.ok(install.includes("{% render 'mulch-shopper-checkout', cart_form_id: 'cart' %}"));
+});
+
+test('rejects token-like, malformed or injected embed bindings without echoing them', async () => {
+  for (const embed of [{ clientId: 'shpat_SYNTHETIC_PRIVATE123456', shopDomain: embedBinding.shopDomain },
+    { clientId: embedBinding.clientId, shopDomain: 'SYNTHETIC_PRIVATE.myshopify.com' },
+    { clientId: embedBinding.clientId, shopDomain: 'Demo.myshopify.com' },
+    { clientId: embedBinding.clientId, shopDomain: embedBinding.shopDomain, extra: 'x' },
+    { clientId: 'short', shopDomain: embedBinding.shopDomain },
+    { clientId: embedBinding.clientId }, 'string', [], Object.assign(Object.create(null), embedBinding),
+    { clientId: embedBinding.clientId, shopDomain: embedBinding.clientId }]) {
+    await assert.rejects(createStorefrontConnectorPackage({ ...configuration, embed }), safeInvalid);
+  }
 });

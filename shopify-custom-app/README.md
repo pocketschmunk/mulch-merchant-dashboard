@@ -1,5 +1,7 @@
 # Merchant-bound theme app embed source
 
+> **Product route: the merchant deploys into their own app.** Each store's connector ZIP (downloaded from the dashboard's Shopify page) already contains a prepared `extensions/mulch-checkout/` folder bound to that store's public Client ID and shop domain. The merchant links their own Dev Dashboard app (`shopify app config link --client-id ...`) and runs `shopify app deploy` themselves. Mulch never needs a developer account or access to the merchant's app. The operator procedure below is a fallback only and must not be used to deploy into a merchant's app without the merchant's explicit authorization.
+
 This is source for **one merchant's existing Dev Dashboard custom app**. It is not a central Mulch app, a Manus-hosted app, an installed extension, or a ZIP deliverable. The generic extension contains blocked placeholders. Prepare it locally against the configuration pulled from that merchant's existing app; never deploy the generic template.
 
 ## Operator steps

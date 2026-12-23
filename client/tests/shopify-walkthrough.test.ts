@@ -62,7 +62,7 @@ test('retains all eleven old onboarding meanings in order', () => {
     ['fee-policy', /Record fee-policy consent/],
     ['connect-payments', /identity, business and bank details in Whop/],
     ['review-store', /supported products and variants, tax and shipping/],
-    ['download-connector', /this store’s connector ZIP from Payments/],
+    ['download-connector', /this store’s connector ZIP from the Shopify settings page/],
     ['preview-handoff', /without submitting a payment/],
     ['authorized-payment-tests', /reconcile the payment, fees and Shopify order records/],
     ['publish-after-approval', /store review and payment activation are explicitly approved/],

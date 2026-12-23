@@ -148,7 +148,7 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
   }, {
     id: 'download-connector', stage: 'Storefront', title: 'Download this store’s connector ZIP',
     paragraphs: [
-      'Download this store’s connector ZIP from Payments for the selected store. Open its INSTALL.md and follow those store-specific manual installation instructions.',
+      'Download this store’s connector ZIP from the Shopify settings page. Open its INSTALL.md: Option A deploys the embed into your own app, Option B installs the two manual connector files.',
       'The ZIP is not a full theme and cannot be uploaded as one. Downloading it does not install files, publish a theme or activate payments.',
     ],
     action: 'payments',
@@ -256,18 +256,19 @@ export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']
     paragraphs: ['Ask Mulch to check your products, variants, tax and shipping with you. Keep customer payments disabled until Mulch approves.'],
     action: 'payments', taskIds: ['review-store'],
   }, {
-    id: 'install-storefront', stage: 'Install storefront', title: 'Add the Mulch checkout embed to your store',
+    id: 'install-storefront', stage: 'Install storefront', title: 'Add the Mulch checkout embed to your own Shopify app',
     paragraphs: [
-      'The embed is a Shopify app embed called “Cart checkout guard” (from the “Mulch cart checkout” extension). It adds the Mulch checkout button to your cart page, cart drawer and cart notification, and hides the Shopify checkout buttons in those carts.',
+      'The embed is an app embed called “Cart checkout guard”. It puts the Mulch checkout button on your cart page, cart drawer and cart notification, and hides the Shopify checkout buttons in those carts. You deploy it into your own Mulch Dashboard Sync app with the Shopify CLI; Mulch never needs access to your app.',
     ],
     steps: [
-      'Mulch adds the embed to your Mulch Dashboard Sync app for you. If you have not heard from us yet, email main@mulchcheckout.com and ask us to add the “Mulch cart checkout” embed to your app.',
-      'In Shopify Admin, open Online Store → Themes. On your live theme, click ⋯ → Duplicate to make a copy.',
-      'On the copy, click ⋯ → Edit.',
-      'In the theme editor, click Theme settings (paintbrush icon, bottom left) → App embeds → turn on “Cart checkout guard” → Save (top right).',
-      'Click Preview on the copy, add a product to the cart and click the Mulch checkout button. The Mulch checkout page should open. Stop there; do not enter payment details.',
+      'Download your store’s connector ZIP from the bottom of this Shopify page. It includes the extensions/mulch-checkout folder with your app’s Client ID and shop domain already filled in (available once your app credentials are saved).',
+      'Install Node.js 18 or later, then run npm install -g @shopify/cli@latest.',
+      'In an empty folder, run shopify app config link --client-id YOUR_CLIENT_ID, pasting the public Client ID shown in the connection form above, and choose your Mulch Dashboard Sync app. Do not create a new app.',
+      'Copy the extensions/mulch-checkout folder from the ZIP next to shopify.app.toml, then run shopify app deploy and confirm the release in Shopify.',
+      'In Shopify Admin, open Online Store → Themes and duplicate your live theme. On the copy, click ⋯ → Edit → Theme settings (paintbrush icon) → App embeds → turn on “Cart checkout guard” → Save.',
+      'Click Preview on the copy, add a product to the cart and click the Mulch checkout button. Mulch checkout should open. Stop there; do not enter payment details.',
     ],
-    tip: 'No “Cart checkout guard” in App embeds? Reload the editor and check you are editing the copy, not the live theme. If it is still missing, Mulch has not added the embed yet; ask us, or use the manual connector ZIP route below.',
+    tip: 'No “Cart checkout guard” in App embeds? The deploy in step 4 has not finished, or you are editing the live theme instead of the copy. Redeploy, reload the editor and look again.',
     taskIds: ['download-connector', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls', 'remove-alternate-checkouts', 'preview-handoff'],
   }, {
     id: 'publish-after-approval', stage: 'Publish after approval', title: 'Publish after Mulch approval',

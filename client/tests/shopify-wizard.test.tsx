@@ -246,33 +246,30 @@ test('protected customer data and hosted private identity remain distinct explic
   assert.doesNotMatch(render(3), /type="password"|Server confirms|type="checkbox"/);
 });
 
-test('storefront embed page keeps every embed instruction, the Themes shortcut and the preview check together', () => {
+test('storefront embed page has the merchant deploy their own app, keeps the preview check and the Themes shortcut together', () => {
   const html = render(5), primary = html.slice(0, html.indexOf('<details')), copy = text(primary);
-  assert.match(copy, /Add the Mulch checkout embed to your store/);
-  assert.match(copy, /Follow each page in order\. Your place is saved in this browser tab/);
-  assert.match(copy, /“Cart checkout guard” \(from the “Mulch cart checkout” extension\)/);
-  assert.match(html, /<ol class="walkthrough-checklist"><li>Mulch adds the embed to your Mulch Dashboard Sync app for you/);
-  assert.match(html, /<a href="mailto:main@mulchcheckout.com">main@mulchcheckout.com<\/a>/);
-  for (const phrase of ['email main@mulchcheckout.com and ask us to add the “Mulch cart checkout” embed to your app',
-    'open Online Store → Themes. On your live theme, click ⋯ → Duplicate to make a copy',
-    'On the copy, click ⋯ → Edit',
-    'Theme settings \(paintbrush icon, bottom left\) → App embeds → turn on “Cart checkout guard” → Save \(top right\)',
+  assert.match(copy, /Add the Mulch checkout embed to your own Shopify app/);
+  assert.match(copy, /“Cart checkout guard”\. It puts the Mulch checkout button on your cart page/);
+  assert.match(copy, /You deploy it into your own Mulch Dashboard Sync app with the Shopify CLI; Mulch never needs access to your app/);
+  assert.match(html, /<ol class="walkthrough-checklist"><li>Download your store’s connector ZIP from the bottom of this Shopify page/);
+  for (const phrase of ['Client ID and shop domain already filled in',
+    'npm install -g @shopify/cli@latest',
+    'shopify app config link --client-id YOUR_CLIENT_ID, pasting the public Client ID shown in the connection form above',
+    'Copy the extensions/mulch-checkout folder from the ZIP next to shopify.app.toml, then run shopify app deploy',
+    'duplicate your live theme. On the copy, click ⋯ → Edit → Theme settings (paintbrush icon) → App embeds → turn on “Cart checkout guard” → Save',
     'Click Preview on the copy, add a product to the cart and click the Mulch checkout button',
-    'No “Cart checkout guard” in App embeds? Reload the editor and check you are editing the copy, not the live theme',
-    'manual connector ZIP route below']) assert.ok(copy.includes(phrase), phrase);
+    'The deploy in step 4 has not finished, or you are editing the live theme instead of the copy']) assert.ok(copy.includes(phrase), phrase);
+  assert.doesNotMatch(copy, /Mulch adds the embed|Mulch-operator|for you\./);
   assert.match(html, new RegExp(`<a class="button primary" href="https://${shopDomain}/admin/online_store/themes" target="_blank" rel="noopener noreferrer">Open Online Store → Themes</a>`));
   assert.match(html, /<button type="button" class="button">Open Shopify Admin<\/button>/);
-  assert.doesNotMatch(primary, /activateAppId|after deployment|does not deploy or install/);
   assert.match(html, /<summary>Manual connector ZIP route \(no embed needed\) \(6\)<\/summary>/);
   assert.doesNotMatch(primary, /<pre>|Download this store’s connector ZIP/);
   assert.match(text(html), /ZIP is not a full theme and cannot be uploaded as one/);
   assert.match(text(html), /assets\/mulch-shopper-checkout.js/);
-  assert.match(text(html), /snippets\/mulch-shopper-checkout.liquid/);
   assert.match(html, /<pre><code>/);
   assert.match(text(html), /without submitting a payment/);
   const publish = text(render(6));
   assert.match(publish, /Mulch runs a controlled test payment with you/);
-  assert.match(publish, /Online Store → Themes → ⋯ on the copy → Publish/);
   assert.doesNotMatch(publish, /Reading this final page/);
 });
 

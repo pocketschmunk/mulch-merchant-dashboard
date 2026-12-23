@@ -18,6 +18,7 @@ import { createShopperRoutes } from './shopper-routes.js';
 import { createShopperOrderWriteback } from './shopper-orders.js';
 import { createShopperCompletion } from './shopper-completion.js';
 import { createStorefrontConnectorPackage } from './storefront-connector.js';
+import { merchantEmbedBinding } from './shopify-merchant-apps.js';
 import { createShopperOperations } from './shopper-operations.js';
 import { createProductRuntimes, isProductRuntimePublicPath } from './product-runtimes.js';
 
@@ -185,7 +186,8 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       if (section === 'storefront-connector') {
         if (req.method !== 'GET' || part || resourceId || action) fail('not_found', 'API route not found.', 404);
         if (url.search) fail('invalid_input', 'Connector downloads accept no query parameters.');
-        const archive = await createStorefrontConnectorPackage({ storeId: row.id, appOrigin: env.APP_ORIGIN });
+        const embed = await merchantEmbedBinding(models.pool, row.id);
+        const archive = await createStorefrontConnectorPackage({ storeId: row.id, appOrigin: env.APP_ORIGIN, embed });
         // File reads do not extend the purchased store's ownership or access lease.
         await models.storeRow(session.user.id, row.id);
         res.writeHead(200, { 'Content-Type': archive.contentType, 'Content-Length': archive.body.length,

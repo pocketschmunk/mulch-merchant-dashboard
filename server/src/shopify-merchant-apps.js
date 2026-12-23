@@ -9,6 +9,23 @@ const identical = () => fail('shopify_app_credentials_invalid', 'The Client Secr
 export function merchantUse(current, use) {
   return `merchant:${JSON.stringify([current.owner_id, current.client_id, current.generation, use])}`;
 }
+
+/**
+ * Public values only (app Client ID and shop domain) for preparing the storefront embed
+ * that the merchant deploys into their own app. Missing infrastructure returns null, so
+ * the connector ZIP simply omits the embed and never fails the download.
+ */
+export async function merchantEmbedBinding(pool, storeId) {
+  if (!pool?.query || typeof storeId !== 'string') return null;
+  try {
+    const result = await pool.query(`SELECT a.client_id, c.shop_domain FROM mulch_shopify_connections c
+      JOIN mulch_shopify_app_credentials a ON a.store_id=c.store_id AND a.generation=c.active_merchant_generation
+        AND a.owner_id=c.owner_id AND a.shop_domain=c.shop_domain
+      WHERE c.store_id=$1 AND c.status<>'redacted' AND a.secret_ciphertext IS NOT NULL LIMIT 1`, [storeId]);
+    const row = result.rows[0];
+    return row ? { clientId: row.client_id, shopDomain: row.shop_domain } : null;
+  } catch { return null; }
+}
 export function createMerchantApps(pool, config) {
   async function ready() {
     if (!config.configured) return false;

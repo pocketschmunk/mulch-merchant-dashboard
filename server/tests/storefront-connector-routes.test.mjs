@@ -13,7 +13,10 @@ async function fixture(t, { paid = true, owned = true, expired = false, revokeAf
   const row = { id: storeId, owner_id: userId, plan: 'standard', shop_domain: 'connector-fixture.myshopify.com',
     verification_expires_at: new Date(Date.now() + (expired ? -60000 : 60000)), paid_until: new Date(Date.now() + 60000) };
   const pool = { connect: forbidden, async query(sql, values) {
-    queries++; assert.match(sql, /SELECT s\.\*/); assert.match(sql, /WHERE s\.owner_id=\$1/);
+    queries++;
+    // Public embed binding for the merchant's own saved app; read-only, never a secret.
+    if (/FROM mulch_shopify_connections c/.test(sql)) return { rows: [{ client_id: 'FixturePublicId_1234567890', shop_domain: row.shop_domain }] };
+    assert.match(sql, /SELECT s\.\*/); assert.match(sql, /WHERE s\.owner_id=\$1/);
     assert.match(sql, /s\.id=\$3/); assert.equal(values[0], userId);
     return { rows: owned && values[2] === storeId && !(revokeAfterRead && queries > 1) ? [row] : [] };
   } };
@@ -43,7 +46,14 @@ test('a paid Standard store owner receives a private exact-store ZIP even while 
   assert.equal(result.headers['cache-control'], 'private, no-store'); assert.equal(result.headers['x-content-type-options'], 'nosniff');
   assert.equal(result.headers['content-disposition'], `attachment; filename="mulch-storefront-connector-${storeId}.zip"`);
   assert.equal(result.body.readUInt32LE(0), 0x04034b50); assert.match(result.body.toString(), new RegExp(storeId));
-  assert.match(result.body.toString(), /https:\/\/connector\.example\.test/); assert.equal(f.queries(), 2);
+  assert.match(result.body.toString(), /https:\/\/connector\.example\.test/);
+  // The merchant's own app embed travels with the ZIP, prepared for their public Client ID and shop.
+  assert.match(result.body.toString(), /extensions\/mulch-checkout\/blocks\/mulch-checkout\.liquid/);
+  assert.match(result.body.toString(), /\{% assign mulch_preset_ready = true %\}/);
+  assert.match(result.body.toString(), /FixturePublicId_1234567890/);
+  assert.match(result.body.toString(), /connector-fixture\.myshopify\.com/);
+  assert.doesNotMatch(result.body.toString(), /__MULCH_/);
+  assert.equal(f.queries(), 3);
 });
 test('anonymous, unpaid, foreign-store and expired-entitlement downloads are rejected', async t => {
   for (const [options, requestOptions, expected] of [[{}, { authenticated: false }, 401], [{ paid: false }, {}, 402], [{ owned: false }, {}, 404], [{ expired: true }, {}, 404]]) {
@@ -63,6 +73,6 @@ test('query overrides, extra route segments, invalid UUIDs and mutations cannot 
 });
 test('owned-store access is rechecked after preparing the ZIP, before sending its bytes', async t => {
   const f = await fixture(t, { revokeAfterRead: true }); const result = await f.send();
-  assert.equal(result.status, 404); assert.equal(f.queries(), 2);
+  assert.equal(result.status, 404); assert.equal(f.queries(), 3);
   assert.equal(result.headers['content-type'], 'application/json; charset=utf-8');
 });

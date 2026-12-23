@@ -36,7 +36,8 @@ test('the existing instructions anchor opens a popup instead of rendering the ol
   assert.match(html, /<form id="shopify-connection"/);
   assert.match(html, /disabled=""[^>]*>Connect Shopify/);
   assert.match(html, /disabled=""[^>]*>Sync now/);
-  assert.match(html, /href="\/dashboard\/settings\/payments">Open Payments settings/);
+  assert.match(html, /Configure your app, connect Shopify and add the storefront embed in the first stage/);
+  assert.doesNotMatch(html, /href="\/dashboard\/settings\/payments"|Open Payments settings/);
 });
 
 test('the modal renders one action at a time with accessible structure and reading progress', () => {

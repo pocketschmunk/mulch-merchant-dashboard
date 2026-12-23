@@ -72,7 +72,7 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
         'Select Level 1: Customer data. Shopify treats order records as protected customer data even when Mulch imports only order references, sales totals and statuses, without customer names or contact details.',
         'For this product/order snapshot import, Level 2 fields are not needed: First and last name, Email, Phone number (default and billing), and Address (shipping and billing). Do not request those fields unless a separately reviewed feature explicitly requires them.',
         'Select Request access. Selected is not approval. Complete any required data-protection details truthfully, save or submit as Shopify directs, and wait until access is granted before syncing orders.',
-        'Keep this same dedicated app and its credentials. A released version and granted API scopes do not replace protected customer data approval. Once approved, continue connection setup below; if already connected, return to Mulch and select Sync now.',
+        'Request access while configuring this app, then continue connection and storefront setup below while approval is pending. Keep this same dedicated app and its credentials. A released version and granted API scopes do not replace protected customer data approval.',
       ],
       tip: 'This is a separate Shopify data-access approval, not an additional API scope. This guide does not submit a request, confirm approval or activate payments.',
       screenshot: { label: 'Shopify customer-data access', caption: 'Keep Level 1: Customer data selected, use Request access, and confirm approval. Selected alone is not granted access; Level 2 fields are not required for this snapshot import.' },
@@ -111,7 +111,7 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
     paragraphs: [
       'Select Sync now only after connection is verified. Check the server sync evidence and the imported product and recent-order snapshots below.',
       'A successful current import needs a complete server-reported sync, a last-synced timestamp and no truncated coverage. Partial, running or failed imports are not verified complete snapshots.',
-      'Order imports also require Shopify-approved Level 1: Customer data access for this same app. If Shopify reports that the app is not approved to access the Order object, return to Request Shopify order-data access above; do not create a new app or replace working credentials.',
+      ...(app ? ['Order imports also require Shopify-approved Level 1: Customer data access for this same app, requested during initial configuration. Wait for that approval before selecting Sync now. If access is still pending, do not create a new app or replace working credentials.'] : []),
       'Products and orders publish together. A failed order import can leave both snapshot counts at zero on a first sync even when Shopify can return products.',
       'These snapshots do not contribute to Mulch-verified collected revenue, paid-order counts or fees. Shopify-reported sales appear separately on Home and Analytics. No order writes, payment activation or fulfillment verification are performed by this snapshot import.',
     ],
@@ -119,21 +119,21 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
     tip: 'Shopify snapshots are not verified Mulch payments, even if Shopify reports a sale. Advancing this page does not run a sync.',
   }, {
     id: 'fee-policy', stage: 'Payments', title: 'Accept the fee policy',
-    paragraphs: ['Open Payments settings for the selected store. Review the Mulch per-sale policy, accept it and select Record fee-policy consent.', 'Consent does not activate payments. Keep any disabled customer-payment controls disabled; this guide does not grant activation permission.'],
+    paragraphs: ['Review the selected store’s Mulch per-sale policy below, accept it and select Record fee-policy consent.', 'Consent does not activate payments. Keep any disabled customer-payment controls disabled; this guide does not grant activation permission.'],
     action: 'payments',
-    screenshot: { label: 'Fee-policy consent in Payments', caption: 'Record fee-policy consent for the selected store; this is not payment activation.' },
+    screenshot: { label: 'Fee-policy consent', caption: 'Record fee-policy consent for the selected store; this is not payment activation.' },
   }, {
     id: 'connect-payments', stage: 'Payments', title: 'Complete the hosted payment setup',
     paragraphs: [
-      'In Payments, select the actual registered country of the person or company being verified and select Connect payments. Do not choose a different country to bypass verification.',
-      'Complete identity, business and bank details in Whop’s hosted setup for this store. Enter sensitive details only in the hosted verification flow, not in this guide.',
+      'Select the actual registered country of the person or company being verified below, then select Connect payments. Do not choose a different country to bypass verification.',
+      'Continue to Whop in this same tab. Complete identity, business and bank details in Whop’s hosted setup for this store. Enter sensitive details only in the hosted verification flow, not in this guide.',
     ],
     action: 'payments',
-    tip: 'Whop setup is separate from Shopify OAuth. Connecting an account is not store-review approval or customer-payment activation.',
+    tip: 'Whop setup is separate from Shopify OAuth. Connecting an account is not store-review approval or payment activation.',
   }, {
     id: 'refresh-payments', stage: 'Payments', title: 'Refresh payment verification',
     paragraphs: [
-      'Return to Mulch Payments and select Refresh verification. Returning alone does not prove approval; check the server-reported verification result.',
+      'After Whop returns to Mulch in this same tab, select Refresh verification below. Returning alone does not prove approval; check the server-reported verification result.',
       'If more information is needed, use Continue verification to resume the same store account, not create another one. Keep customer payments disabled until separately approved.',
     ],
     action: 'payments',
@@ -141,17 +141,22 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
   }, {
     id: 'review-store', stage: 'Payments', title: 'Review products, tax and shipping with Mulch',
     paragraphs: [
-      'Ask Mulch to help review this store’s supported products and variants, tax and shipping settings in Payments.',
+      'Use the shipping settings and real store-review controls below. Ask Mulch to review this store’s supported products and variants, tax and shipping settings.',
       'A saved Shopify connection or completed Whop verification is not store-review approval or payment activation. Do not enable customer payments merely because these setup steps are done.',
     ],
     action: 'payments',
   }, {
     id: 'download-connector', stage: 'Storefront', title: 'Download this store’s connector ZIP',
     paragraphs: [
-      'Download this store’s connector ZIP from the Shopify settings page. Open its INSTALL.md: Option A deploys the embed into your own app, Option B installs the two manual connector files.',
+      app
+        ? 'After this store’s app credentials are active, download its connector ZIP below during initial setup. Open INSTALL.md: Option A deploys extensions/mulch-checkout into your existing merchant-owned app; Option B installs the two manual connector files on an unpublished theme copy.'
+        : 'Download this store’s connector ZIP below during initial setup. Follow the manual alternative in INSTALL.md to install the two connector files on an unpublished theme copy.',
+      ...(app ? [
+        'The merchant-bound embed is included only after the app credentials are active. Install Node.js 22+ and the current Shopify CLI, link the existing app with its public Client ID, then deploy the extension using your authorized Shopify account. Do not create another app or new keys.',
+        'The Client Secret is not a deployment credential and is never included in this guide or ZIP. Shopify CLI deployment requires app and organization permissions for the signed-in Shopify account. Initial app release and extension deployment can require separate releases; Mulch does not deploy the extension automatically or install a central App Store app.',
+      ] : []),
       'The ZIP is not a full theme and cannot be uploaded as one. Downloading it does not install files, publish a theme or activate payments.',
     ],
-    action: 'payments',
   }, {
     id: 'duplicate-theme', stage: 'Storefront', title: 'Duplicate your theme and keep it unpublished',
     paragraphs: ['In Shopify → Online Store → Themes, duplicate your current theme. Keep the duplicate unpublished and make all connector changes only on that duplicate.'],
@@ -161,14 +166,14 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
   }, {
     id: 'copy-connector-files', stage: 'Storefront', title: 'Copy the two connector files unchanged',
     paragraphs: [
-      'Open Edit code on the unpublished duplicate. Manually copy assets/mulch-shopper-checkout.js and snippets/mulch-shopper-checkout.liquid from the selected store’s ZIP into those exact paths.',
+      'For the manual alternative only, open Edit code on the unpublished duplicate. Copy assets/mulch-shopper-checkout.js and snippets/mulch-shopper-checkout.liquid from the selected store’s ZIP into those exact paths.',
       'Copy both files unchanged, including their store-specific configuration. Follow INSTALL.md; do not substitute files from another store or add a global theme-script injection.',
     ],
     screenshot: { label: 'Connector files in Edit code', caption: 'The exact asset and snippet paths are assets/mulch-shopper-checkout.js and snippets/mulch-shopper-checkout.liquid.' },
   }, {
     id: 'replace-checkout-controls', stage: 'Storefront', title: 'Replace the theme’s checkout controls',
     paragraphs: [
-      'Follow INSTALL.md to replace checkout controls in this duplicate’s cart page, cart drawer and cart notification wherever they are present, using the displayed connector render code.',
+      'For the manual alternative only, follow INSTALL.md to replace checkout controls in this duplicate’s cart page, cart drawer and cart notification wherever they are present, using the displayed connector render code.',
       'The example uses cart_form_id: \'cart\'. The form ID cart is only an example: use the actual cart form ID for each checkout location in your theme. Do not assume every theme uses cart or install this as a global layout injection.',
     ],
     fields: ['connectorCode'],
@@ -177,7 +182,9 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
   }, {
     id: 'remove-alternate-checkouts', stage: 'Storefront', title: 'Remove accelerated and alternate checkout controls',
     paragraphs: [
-      'On the unpublished duplicate, remove accelerated and alternate checkout controls as instructed in INSTALL.md, including any cart page, drawer or notification bypasses.',
+      app
+        ? 'For the app embed, enable Cart checkout guard in App embeds on the unpublished duplicate and select Save. For the manual alternative, remove accelerated and alternate checkout controls as instructed in INSTALL.md, including cart page, drawer and notification bypasses.'
+        : 'On the unpublished duplicate, remove accelerated and alternate checkout controls as instructed in INSTALL.md, including any cart page, drawer or notification bypasses.',
       'There is no Shop Pay or native Shopify checkout fallback. Do not leave alternate checkout buttons that bypass this store’s Mulch connector.',
     ],
   }, {
@@ -192,7 +199,6 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
       'Only after explicit authorization, arrange controlled payment testing with Mulch and reconcile the payment, fees and Shopify order records.',
       'Do not treat a redirect, Shopify-reported sale or walkthrough progress as a verified Mulch payment. Payment testing requires separate approval, not merely reaching this page.',
     ],
-    action: 'payments',
   }, {
     id: 'publish-after-approval', stage: 'Review', title: 'Publish only after approval',
     paragraphs: [
@@ -207,92 +213,117 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
 export interface ShopifyWizardPage extends ShopifyWalkthroughStep {
   /** Original instructions, not completed tasks or additional setup screens. */
   tasks: ShopifyWalkthroughStep[];
+  /** Ordered instructions and inline controls within the same primary page. */
+  sections?: {
+    id: 'app-configuration' | 'shopify-connection' | 'storefront-connector';
+    title: string;
+    steps: string[];
+    fields?: ShopifyWalkthroughStep['fields'];
+  }[];
 }
 
-/** Seven reading pages. The legacy detail source remains authoritative and unchanged. */
+/** Five reading pages; keep every legacy task ID exactly once for strict v1 storage. */
 export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']> | null): ShopifyWizardPage[] {
   const details = shopifyWalkthroughSteps(app);
   // Instructions only: imperative steps, no narration, acknowledgments or disclaimers.
-  const groups: (Omit<ShopifyWizardPage, 'tasks' | 'fields'> & { taskIds: string[] })[] = [{
-    id: 'configure-app', stage: 'Configure app', title: app ? 'Configure your Shopify app' : 'Confirm your Shopify store',
-    paragraphs: [],
-    steps: app ? [
+  const sections: NonNullable<ShopifyWizardPage['sections']> = [];
+  if (app) sections.push({
+    id: 'app-configuration', title: 'Configure the app',
+    steps: [
+      'Check that the shop domain above is your store.',
       app.saved
-        ? 'Open the Mulch Dashboard Sync app in Dev Dashboard.'
+        ? 'Open the same Mulch Dashboard Sync app in Dev Dashboard.'
         : 'In Dev Dashboard, select Create app → Start from Dev Dashboard. Name it Mulch Dashboard Sync.',
       'Select Create version and set Embedded app OFF.',
       'Paste the App URL, Callback / redirect URL and access scopes below.',
       'Set Shopify API 2026-10, then select Release.',
-    ] : ['Check that the shop domain above is your store.'],
-    action: app ? 'shopifyAdmin' : undefined,
-    taskIds: ['confirm-store', 'dedicated-app', 'app-version', 'app-urls', 'release-app'],
-  }, {
-    id: 'connect-shopify', stage: 'Connect Shopify', title: 'Connect Shopify',
-    paragraphs: [], steps: [
-      ...(app && !app.saved ? ['In your app, open Settings → Credentials and copy the Client ID and Client Secret.'] : []),
-      app?.saved ? 'Select Connect Shopify below. Leave both credential fields blank.' : 'Paste both into the form below and select Connect Shopify.',
-      'Approve access in Shopify, then return here and select Refresh status.',
+      'In this app, open Settings → Customer data use (or Access requests → Protected customer data access → Manage). Select Level 1: Customer data and Request access.',
+      'Leave the Level 2 fields (name, email, phone, address) unticked. Continue setup below while Shopify reviews the request.',
     ],
-    action: 'connection', verification: 'connection', taskIds: ['app-credentials', 'connect-shopify'],
+    fields: ['applicationUrl', 'callbackUrl', 'scopes'],
+  });
+  sections.push({
+    id: 'shopify-connection', title: 'Connect Shopify',
+    steps: [
+      ...(!app ? ['Check that the shop domain above is your store.'] : []),
+      ...(app && !app.saved ? ['In the same app, open Settings → Credentials. Copy the distinct Client ID and Client Secret into the connection form below.'] : []),
+      app?.saved
+        ? 'Select Connect Shopify or Reconnect Shopify below. Leave both credential fields blank to reuse the saved app.'
+        : 'Select Connect Shopify or Reconnect Shopify in the connection form below.',
+      'Approve Shopify access for this store in this same tab, then return here and select Refresh status below.',
+    ],
+  }, {
+    id: 'storefront-connector', title: app ? 'Add the storefront embed' : 'Add the storefront connector',
+    steps: app ? [
+      'After this store’s app credentials are active, download the connector ZIP below and open INSTALL.md.',
+      'Install Node.js 22+ and run npm install -g @shopify/cli@latest.',
+      'In an empty folder, run shopify app config link --client-id YOUR_CLIENT_ID using the same app’s public Client ID. Sign in with an authorized Shopify account and select the existing Mulch Dashboard Sync app.',
+      'Copy extensions/mulch-checkout from the ZIP next to shopify.app.toml. Run shopify app deploy and confirm the extension release in Shopify.',
+      'Open Online Store → Themes and duplicate your live theme. Keep the copy unpublished.',
+      'On the unpublished copy, select ⋯ → Edit → Theme settings (paintbrush icon) → App embeds. Enable “Cart checkout guard” and select Save.',
+      'Select Preview, add a supported product to the cart and click the Mulch checkout button. Do not enter payment details or submit a payment.',
+      'If “Cart checkout guard” is missing, reload the editor and check the extension deployment and unpublished copy.',
+    ] : [
+      'Download this store’s connector ZIP below and open the manual alternative in INSTALL.md.',
+      'Open Online Store → Themes and duplicate your live theme. Keep the copy unpublished.',
+      'Follow INSTALL.md and the manual installation controls below to add the connector to that unpublished copy.',
+      'Preview the copy and check that a supported cart reaches Mulch checkout. Do not enter payment details or submit a payment.',
+    ],
+  });
+  const groups: (Omit<ShopifyWizardPage, 'tasks' | 'fields'> & { taskIds: string[] })[] = [{
+    id: 'configure-app', stage: 'Configure app', title: app ? 'Configure your app and storefront' : 'Connect Shopify and your storefront',
+    paragraphs: [], steps: [], sections,
+    verification: 'connection',
+    taskIds: ['confirm-store', 'dedicated-app', 'app-version', 'app-urls', 'release-app', 'customer-data-access',
+      'app-credentials', 'connect-shopify', 'download-connector', 'duplicate-theme', 'copy-connector-files',
+      'replace-checkout-controls', 'remove-alternate-checkouts', 'preview-handoff'],
   }, {
     id: 'sync-snapshots', stage: 'Sync snapshots', title: 'Import products and orders',
     paragraphs: [], steps: [
-      ...(app ? [
-        'In Dev Dashboard, open Settings → Customer data use and select Level 1: Customer data.',
-        'Select Request access. Leave the Level 2 fields (name, email, phone, address) unticked.',
-        'After Shopify approves, return here and select Sync now.',
-      ] : ['Select Sync now.']),
+      ...(app ? ['Wait for Shopify to approve the Level 1: Customer data request made during initial setup.'] : []),
+      'After Shopify connection is verified, select Sync now below.',
+      'Check the sync status, last-synced timestamp and imported product and order snapshots below.',
     ],
-    action: 'sync', verification: 'sync', taskIds: ['customer-data-access', 'sync-snapshots'],
+    action: 'sync', verification: 'sync', taskIds: ['sync-snapshots'],
   }, {
     id: 'connect-payments', stage: 'Connect payments', title: 'Set up payments',
     paragraphs: [], steps: [
-      'In Payments, accept the fee policy and select Record fee-policy consent.',
-      'Select Connect payments and choose your registered country.',
-      'Complete Whop’s setup with your identity, business and bank details.',
-      'Return to Payments and select Refresh verification.',
-      'If Whop asks for more, select Continue verification on the same account.',
+      'Accept the fee policy below and select Record fee-policy consent.',
+      'Choose your actual registered country below and select Connect payments.',
+      'Continue to Whop’s hosted setup in this same tab and complete your identity, business and bank details there.',
+      'After Whop returns here, select Refresh verification below.',
+      'If Whop asks for more, select Continue verification below for the same account.',
     ],
-    action: 'payments', taskIds: ['fee-policy', 'connect-payments', 'refresh-payments'],
+    taskIds: ['fee-policy', 'connect-payments', 'refresh-payments'],
   }, {
     id: 'review-store', stage: 'Review store', title: 'Review the store with Mulch',
     paragraphs: [], steps: [
+      'Review the shipping settings and store-review controls below.',
       'Ask Mulch to review your products, variants, tax and shipping.',
       'Keep customer payments disabled until Mulch approves.',
     ],
-    action: 'payments', taskIds: ['review-store'],
-  }, {
-    id: 'install-storefront', stage: 'Install storefront', title: 'Add the Mulch checkout embed',
-    paragraphs: [], steps: [
-      'Download your store’s connector ZIP at the bottom of this page.',
-      'Install Node.js 18+ and run npm install -g @shopify/cli@latest.',
-      'In an empty folder, run shopify app config link --client-id YOUR_CLIENT_ID with your app’s public Client ID from the connection form above, and choose Mulch Dashboard Sync.',
-      'Copy extensions/mulch-checkout from the ZIP next to shopify.app.toml, then run shopify app deploy and confirm the release in Shopify.',
-      'Online Store → Themes: duplicate your live theme.',
-      'On the copy, select ⋯ → Edit → Theme settings (paintbrush icon) → App embeds → turn on “Cart checkout guard” → Save.',
-      'Select Preview, add a product to the cart and click the Mulch checkout button. Do not enter payment details.',
-      'If “Cart checkout guard” is missing, reload the editor and check you are editing the copy, not the live theme.',
-    ],
-    taskIds: ['download-connector', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls', 'remove-alternate-checkouts', 'preview-handoff'],
+    taskIds: ['review-store'],
   }, {
     id: 'publish-after-approval', stage: 'Publish after approval', title: 'Publish after approval',
     paragraphs: [], steps: [
-      'Ask Mulch to run a test payment and reconcile it with your fees and Shopify orders.',
+      'Ask Mulch to authorize and run controlled payment testing, reconcile fees and Shopify orders, and approve launch.',
+      'Keep the copy unpublished until Mulch confirms store-review and payment-activation approval.',
       'After Mulch approves, publish the copy: Online Store → Themes → ⋯ on the copy → Publish.',
-      'Turn on customer payments in Mulch Payments.',
     ],
-    action: 'payments', taskIds: ['authorized-payment-tests', 'publish-after-approval'],
+    taskIds: ['authorized-payment-tests', 'publish-after-approval'],
   }];
   return groups.map(({ taskIds, ...page }) => {
     const tasks = taskIds.flatMap(id => details.filter(step => step.id === id));
-    const fields = [...new Set(tasks.flatMap(task => task.fields ?? []))];
-    return { ...page, tasks, ...(fields.length ? { fields } : {}) };
+    return { ...page, tasks };
   });
 }
 
 /** Map either a primary page ID or an old reading position, never a completion flag. */
 export function shopifyWizardPageIndex(pages: ShopifyWizardPage[], stepId: string | null | undefined): number {
   if (typeof stepId !== 'string') return -1;
+  // The removed primary install page was never accepted by strict legacy storage,
+  // but callers can still map an in-memory old page position to the merged stage.
+  if (stepId === 'install-storefront') return pages.findIndex(page => page.id === 'configure-app');
   return pages.findIndex(page => page.id === stepId || page.tasks.some(task => task.id === stepId));
 }
 
@@ -304,8 +335,12 @@ export function shopifyWizardStepId(pages: ShopifyWizardPage[], index: number, p
   return page.tasks.find(task => task.id === page.id)?.id ?? page.tasks[0]?.id ?? null;
 }
 
-/** Only connection and sync have known server evidence. Later positions remain reading only. */
+/** Preserve exact reading position; connection/sync never prove merchant embed installation. */
 export function shopifyWizardResumeIndex(pages: ShopifyWizardPage[], status: ShopifyStatus | null, shopDomain: string, progress: WalkthroughProgress | null = null): number {
+  const restored = shopifyWizardPageIndex(pages, progress?.stepId);
+  if (restored >= 0) return restored;
+  if (pages.some(page => page.sections?.some(section => section.id === 'app-configuration'))) return 0;
+  // The legacy null-app mode can still skip its known, verified connection/sync.
   const connection = pages.find(page => page.verification === 'connection');
   const sync = pages.find(page => page.verification === 'sync');
   const bound = status?.shopDomain === shopDomain ? status : null;
@@ -314,9 +349,7 @@ export function shopifyWizardResumeIndex(pages: ShopifyWizardPage[], status: Sho
       ? shopifyWizardPageIndex(pages, 'connect-payments')
       : shopifyWizardPageIndex(pages, 'sync-snapshots')
     : 0;
-  // Preserve downstream reading positions without treating them as evidence. Verified early
-  // stages can be skipped on return, even when no credentials/progress were saved locally.
-  return Math.max(0, pending, shopifyWizardPageIndex(pages, progress?.stepId));
+  return Math.max(0, pending);
 }
 
 /** Initial opening only. A later status refresh must not repeat the auto-open request. */

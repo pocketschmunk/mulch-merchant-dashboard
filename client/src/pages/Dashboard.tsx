@@ -51,6 +51,7 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
     case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api}
       paymentsContent={<Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" compact onChanged={onChanged} />}
       reviewContent={<div className="stack"><ResourceManager kind="shipping" storeId={storeId} csrf={csrf} api={api} premium={premium} designs={bootstrap.resources['checkout-design'] ?? []} onChanged={onChanged} /><ShopperReview storeId={storeId} csrf={csrf} api={api} showConnector={false} /></div>}
+      embedContent={<StorefrontConnectorInstall storeId={storeId} mode="embed" />}
       storefrontContent={<StorefrontConnectorInstall storeId={storeId} />} />;
     case 'settings/payments': return <div className="stack"><Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" onChanged={onChanged} /><CustomerRefundReconciliation key={`refunds-${storeId}`} storeId={storeId} csrf={csrf} api={api} /></div>;
     case 'settings/setup-check': return <SetupCheck storeId={storeId} api={api} />;

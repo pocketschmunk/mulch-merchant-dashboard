@@ -156,7 +156,7 @@ test('wizard keeps exactly one connection form and remains mounted with visible 
   const api: Requester = async <T,>(path: string) => { assert.match(path, /shopify\/status$/); return (calls++ === 0 ? status : await pending.promise) as T; };
   const close = await mounted(<ShopifyIntegration store={store} csrf="fixture-csrf" api={api} />, '/dashboard/settings/shopify');
   try {
-    assert.ok(win.document.querySelector('dialog')); await click('Next', win.document.querySelector('dialog')!);
+    assert.ok(win.document.querySelector('dialog')); assert.match(win.document.querySelector('dialog')!.textContent!, /Page 1 of 5/);
     assert.equal(win.document.querySelectorAll('#shopify-connection').length, 1); const dialog = win.document.querySelector('dialog');
     assert.ok(dialog?.querySelector('input[name="mulch-shopify-app-private-key"]'));
     await click('Refresh status', dialog!); assert.equal(win.document.querySelector('dialog'), dialog); assert.equal(win.document.querySelectorAll('#shopify-connection').length, 1);
@@ -166,3 +166,75 @@ test('wizard keeps exactly one connection form and remains mounted with visible 
   } finally { await close(); }
 });
 after(() => { dom.window.close(); });
+
+
+test('combined app stage keeps embed setup adjacent to OAuth and all remaining actions inside the same dialog', async () => {
+  const { ShopifyPanel } = await import('../src/pages/Shopify');
+  const { StorefrontConnectorInstall } = await import('../src/pages/StorefrontConnector');
+  const linked: ShopifyStatus = { ...status, connected: true, status: 'connected', scopes: [...status.merchantApp.scopes],
+    merchantApp: { ...status.merchantApp, saved: true, clientId: 'fixture-public-client-id' } };
+  const actions = { refresh: 0, sync: 0, payments: 0, review: 0 };
+  const close = await mounted(<ShopifyPanel shopDomain={store.shopDomain} storeId={store.id}
+    view={{ status: linked, products: null, orders: null, productsError: '', ordersError: '' }}
+    onRefresh={() => { actions.refresh++; }} onSync={() => { actions.sync++; }}
+    embedContent={<StorefrontConnectorInstall storeId={store.id} mode="embed" />}
+    storefrontContent={<div id="fixture-manual-alternative">Manual connector instructions</div>}
+    paymentsContent={<button onClick={() => { actions.payments++; }}>Fixture payment consent</button>}
+    reviewContent={<button onClick={() => { actions.review++; }}>Fixture store review</button>} />,
+    '/dashboard/settings/shopify#shopify-app-setup');
+  try {
+    const dialog = win.document.querySelector('dialog'); assert.ok(dialog);
+    // A verified connection alone must not skip unverified embed installation.
+    assert.match(dialog.textContent!, /Page 1 of 5/);
+    assert.deepEqual(Array.from(dialog.querySelectorAll('[data-wizard-section]')).map(node => node.getAttribute('data-wizard-section')),
+      ['app-configuration', 'shopify-connection', 'storefront-connector']);
+    assert.equal(win.document.querySelectorAll('#shopify-connection').length, 1);
+    assert.ok(dialog.querySelector('[data-wizard-section="shopify-connection"] #shopify-connection'));
+    const embed = dialog.querySelector('[data-wizard-section="storefront-connector"]'); assert.ok(embed);
+    assert.match(embed.textContent!, /Download this store’s app embed/);
+    assert.equal(embed.querySelector('fieldset')?.disabled, false);
+    assert.equal(embed.querySelector('details')?.open, false);
+    assert.ok(embed.querySelector('#fixture-manual-alternative'));
+    assert.match(embed.querySelector('a')?.href ?? '', /\/admin\/online_store\/themes$/);
+    assert.doesNotMatch(embed.querySelector('a')?.href ?? '', /themes\/current\/editor/);
+    await click('Refresh status', dialog); assert.equal(actions.refresh, 1);
+    assert.equal(win.document.querySelector('dialog'), dialog);
+    await click('Next', dialog); assert.match(dialog.textContent!, /Page 2 of 5/);
+    assert.equal(win.document.querySelectorAll('#shopify-connection').length, 0);
+    await click('Sync now', dialog); assert.equal(actions.sync, 1);
+    await click('Next', dialog); assert.match(dialog.textContent!, /Page 3 of 5/);
+    await click('Fixture payment consent', dialog); assert.equal(actions.payments, 1);
+    await click('Next', dialog); assert.match(dialog.textContent!, /Page 4 of 5/);
+    await click('Fixture store review', dialog); assert.equal(actions.review, 1);
+    await click('Next', dialog); assert.match(dialog.textContent!, /Page 5 of 5/);
+    assert.equal(win.document.querySelector('dialog'), dialog);
+    assert.equal(win.location.pathname, '/dashboard/settings/shopify');
+    assert.doesNotMatch(dialog.textContent!, /Open Payments settings|Setup complete|Payments active/);
+    assert.equal(dialog.querySelector('a[href="/dashboard/settings/payments"]'), null);
+    await click('Close walkthrough', dialog); assert.equal(win.document.querySelector('dialog'), null);
+    const progress = JSON.parse(win.sessionStorage.getItem(`mulch:shopify-walkthrough:v1:${store.id}:${store.shopDomain}`)!);
+    assert.deepEqual(progress, { version: 1, stepId: 'publish-after-approval', open: false });
+    const resume = win.document.querySelector<HTMLElement>('.walkthrough-entry > a'); assert.ok(resume);
+    await act(async () => resume.click()); await settle();
+    assert.match(win.document.querySelector('dialog')!.textContent!, /Page 5 of 5/);
+    assert.equal(win.location.pathname, '/dashboard/settings/shopify');
+  } finally { await close(); }
+});
+
+test('unconnected app stage exposes a single credential form but blocks premature embed download', async () => {
+  const { ShopifyPanel } = await import('../src/pages/Shopify');
+  const { StorefrontConnectorInstall } = await import('../src/pages/StorefrontConnector');
+  const close = await mounted(<ShopifyPanel shopDomain={store.shopDomain} storeId={store.id}
+    view={{ status, products: null, orders: null, productsError: '', ordersError: '' }}
+    embedContent={<StorefrontConnectorInstall storeId={store.id} mode="embed" />} />,
+    '/dashboard/settings/shopify');
+  try {
+    const dialog = win.document.querySelector('dialog'); assert.ok(dialog);
+    assert.match(dialog.textContent!, /Page 1 of 5/);
+    assert.equal(win.document.querySelectorAll('#shopify-connection').length, 1);
+    assert.ok(dialog.querySelector('#shopify-connection input[type="password"]'));
+    assert.equal(dialog.querySelector<HTMLFieldSetElement>('[data-wizard-section="storefront-connector"] fieldset')?.disabled, true);
+    assert.doesNotMatch(dialog.textContent!, /Setup complete|Payments active|Server confirms.*embed/);
+    assert.equal(win.document.querySelector('a[href="/dashboard/settings/payments"]'), null);
+  } finally { await close(); }
+});

@@ -62,7 +62,7 @@ test('retains all eleven old onboarding meanings in order', () => {
     ['fee-policy', /Record fee-policy consent/],
     ['connect-payments', /identity, business and bank details in Whop/],
     ['review-store', /supported products and variants, tax and shipping/],
-    ['download-connector', /this store’s connector ZIP from the Shopify settings page/],
+    ['download-connector', /download its connector ZIP below during initial setup/],
     ['preview-handoff', /without submitting a payment/],
     ['authorized-payment-tests', /reconcile the payment, fees and Shopify order records/],
     ['publish-after-approval', /store review and payment activation are explicitly approved/],
@@ -224,7 +224,13 @@ test('legacy mode skips all merchant-specific app and credential pages but keeps
   assert.deepEqual(legacy.filter(step => step.fields).map(step => step.fields), [['connectorCode']]);
   assert.equal(byId('connect-shopify', legacy).verification, 'connection');
   assert.equal(byId('sync-snapshots', legacy).verification, 'sync');
-  assert.deepEqual(legacy.slice(3), steps.slice(9));
+  assert.deepEqual(legacy.slice(3).map(step => step.id), steps.slice(9).map(step => step.id));
+  const contextual = new Set(['download-connector', 'remove-alternate-checkouts']);
+  assert.deepEqual(legacy.slice(3).filter(step => !contextual.has(step.id)), steps.slice(9).filter(step => !contextual.has(step.id)));
+  assert.match(text([byId('download-connector', legacy)]), /manual alternative in INSTALL.md/);
+  assert.doesNotMatch(text([byId('download-connector', legacy)]), /app credentials|extensions\/mulch-checkout/);
+  assert.match(text([byId('remove-alternate-checkouts', legacy)]), /remove accelerated and alternate checkout controls/);
+  assert.doesNotMatch(text([byId('remove-alternate-checkouts', legacy)]), /App embeds|Cart checkout guard/);
   assert.doesNotMatch(JSON.stringify(legacy), /https?:\/\/|\/api\//);
 });
 

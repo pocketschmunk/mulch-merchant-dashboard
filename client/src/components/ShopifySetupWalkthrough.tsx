@@ -14,6 +14,7 @@ export interface ShopifyWizardControls {
   connectionContent?: ReactNode;
   paymentsContent?: ReactNode;
   reviewContent?: ReactNode;
+  embedContent?: ReactNode;
   storefrontContent?: ReactNode;
   /** Initial store-scoped request only; valid saved progress, including closed, takes precedence. */
   autoOpen?: boolean;
@@ -54,7 +55,7 @@ function ScreenshotSlot({ step }: { step: ShopifyWalkthroughStep }) {
 }
 
 /** Defaults to the original detail dialog for existing consumers and SSR tests. */
-export function ShopifyWalkthroughDialog({ app, status, shopDomain, steps, pages, wizard = false, index, onClose, onStep, onAction, connectionContent, paymentsContent, reviewContent, storefrontContent, onRefresh, onSync, busy = false, error = '', message = '', onStartConnection }: {
+export function ShopifyWalkthroughDialog({ app, status, shopDomain, steps, pages, wizard = false, index, onClose, onStep, onAction, connectionContent, paymentsContent, reviewContent, embedContent, storefrontContent, onRefresh, onSync, busy = false, error = '', message = '', onStartConnection }: {
   app: App | null; status: ShopifyStatus | null; shopDomain: string; steps: ShopifyWalkthroughStep[]; index: number;
   pages?: ShopifyWizardPage[]; wizard?: boolean;
   onClose: () => void; onStep: (index: number) => void; onAction: (action: NonNullable<ShopifyWalkthroughStep['action']>) => void;
@@ -97,8 +98,15 @@ export function ShopifyWalkthroughDialog({ app, status, shopDomain, steps, pages
   const validConnection = walkthroughVerified({ ...step, verification: 'connection' }, boundStatus);
   const validShop = SHOP_DOMAIN.test(shopDomain);
   const hasConnection = connectionContent !== undefined && connectionContent !== null, hasPayments = paymentsContent !== undefined && paymentsContent !== null, hasReview = reviewContent !== undefined && reviewContent !== null;
-  const showAction = step.action && (!isWizard || !(step.id === 'connect-shopify' && (hasConnection || onStartConnection) || step.id === 'sync-snapshots' || step.id === 'connect-payments' && hasPayments || step.id === 'review-store' && hasReview));
-  return <dialog ref={dialog} className="shopify-walkthrough" aria-modal="true" aria-labelledby="shopify-walkthrough-title" aria-describedby="shopify-walkthrough-description" onCancel={event => { event.preventDefault(); onClose(); }} onClick={event => {
+  // Route-changing fallbacks belong to the legacy detail dialog, not the inline wizard.
+  const showAction = step.action && !isWizard;
+  function connectionControls() {
+    return <>{hasConnection ? connectionContent : onStartConnection && <button type="button" className="button primary" disabled={busy} onClick={onStartConnection}>Connect Shopify</button>}{onRefresh && <button type="button" className="button" disabled={busy} onClick={onRefresh}>Refresh status</button>}</>;
+  }
+  function themeLinks() {
+    return validShop && <div className="row wrap walkthrough-shopify-links"><a className="button primary" href={`https://${shopDomain}/admin/online_store/themes`} target="_blank" rel="noopener noreferrer">Open Online Store → Themes</a><button type="button" className="button" onClick={() => onAction('shopifyAdmin')}>Open Shopify Admin</button></div>;
+  }
+  return <dialog ref={dialog} className="shopify-walkthrough" aria-modal="true" aria-labelledby="shopify-walkthrough-title" aria-describedby={isWizard ? undefined : 'shopify-walkthrough-description'} onCancel={event => { event.preventDefault(); onClose(); }} onClick={event => {
     if (event.target !== event.currentTarget) return;
     const bounds = event.currentTarget.getBoundingClientRect();
     if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
@@ -117,22 +125,30 @@ export function ShopifyWalkthroughDialog({ app, status, shopDomain, steps, pages
       <section className="walkthrough-instructions"><h2 id="shopify-walkthrough-title" ref={heading} tabIndex={-1}>{step.title}</h2>{!isWizard && <p id="shopify-walkthrough-description" className="fine-print">Follow this step for the selected store. Back and Next only move through instructions.</p>}{step.paragraphs.map((paragraph, position) => <p key={position}>{paragraph}</p>)}
         {step.steps && <ol className="walkthrough-checklist">{step.steps.map((item, position) => <li key={position}>{withEmailLinks(item)}</li>)}</ol>}
         {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
-        {fields(isWizard && step.id === 'install-storefront' ? undefined : step.fields)}
+        {page?.sections?.map(section => <section key={section.id} data-wizard-section={section.id} aria-label={section.title}>
+          <h3>{section.title}</h3>
+          {section.steps.length > 0 && <ol className="walkthrough-checklist">{section.steps.map((item, position) => <li key={position}>{withEmailLinks(item)}{section.id === 'storefront-connector' && position === 0 && embedContent && <fieldset disabled={busy || !validConnection || !app?.saved} style={{ border: 0, padding: 0, margin: '12px 0 0' }}><legend className="sr-only">Download this store’s app embed</legend>{embedContent}</fieldset>}</li>)}</ol>}
+          {fields(section.fields)}
+          {section.id === 'app-configuration' && validShop && <button type="button" className="button" onClick={() => onAction('shopifyAdmin')}>Open this store’s Shopify Admin</button>}
+          {section.id === 'shopify-connection' && <><Badge tone={validConnection ? 'good' : 'warn'}>{validConnection ? 'Connected' : 'Not connected'}</Badge>{connectionControls()}</>}
+          {section.id === 'storefront-connector' && <>{!validConnection && <p className="fine-print">Connect Shopify above, then download this store’s app embed.</p>}{themeLinks()}{storefrontContent && <details className="walkthrough-manual-alternative"><summary>Manual theme installation alternative</summary>{storefrontContent}</details>}</>}
+        </section>)}
+        {fields(page?.sections || isWizard && step.id === 'install-storefront' ? undefined : step.fields)}
         {copied && <p className="fine-print" role="status">{copied} copied.</p>}{copyError && <Notice error>{copyError}</Notice>}
         {step.tip && <Notice>{step.tip}</Notice>}
-        {step.verification && <div className="walkthrough-verification"><Badge tone={verification ? 'good' : 'warn'}>{(isWizard
+        {step.verification && !page?.sections && <div className="walkthrough-verification"><Badge tone={verification ? 'good' : 'warn'}>{(isWizard
           ? verification ? (step.verification === 'connection' ? 'Connected' : 'Imported') : (step.verification === 'connection' ? 'Not connected' : 'Not imported')
           : verification ? (step.verification === 'connection' ? 'Server confirms Shopify connection' : 'Server confirms read-only sync') : 'Not verified by current server status')}</Badge>{!isWizard && <p className="fine-print">{verification ? 'This evidence is separate from store review and payment activation.' : 'Use the existing controls, then refresh status. Reading this step is not verification.'}</p>}</div>}
-        {isWizard && step.id === 'connect-shopify' && <>{hasConnection ? connectionContent : onStartConnection && <button type="button" className="button primary" disabled={busy} onClick={onStartConnection}>Connect Shopify</button>}{onRefresh && <button type="button" className="button" disabled={busy} onClick={onRefresh}>Refresh status</button>}</>}
+        {isWizard && step.id === 'connect-shopify' && connectionControls()}
         {isWizard && step.id === 'sync-snapshots' && <>
           <div className="row wrap"><button type="button" className="button" disabled={busy || !onRefresh} onClick={onRefresh}>Refresh status</button><button type="button" className="button primary" data-shopify-sync="true" disabled={!onSync || !validConnection || !canSyncShopify(boundStatus, busy)} onClick={onSync}>Sync now</button></div>
           {boundStatus && <div className="readiness-list" aria-label="Current server sync evidence"><div className="data-row"><span>Sync state</span><span>{boundStatus.sync.state}</span></div><div className="data-row"><span>Last synced at</span><span>{boundStatus.sync.lastSyncedAt ?? 'Never synced'}</span></div><div className="data-row"><span>Product snapshots</span><span>{boundStatus.sync.products}</span></div><div className="data-row"><span>Order snapshots</span><span>{boundStatus.sync.orders}</span></div>{boundStatus.sync.truncated === true && <Notice>Coverage is partial; this is not a complete import.</Notice>}{boundStatus.sync.message && <Notice>{boundStatus.sync.message}</Notice>}</div>}
         </>}
         {isWizard && step.id === 'connect-payments' && hasPayments && paymentsContent}
         {isWizard && step.id === 'review-store' && hasReview && reviewContent}
-        {isWizard && step.id === 'install-storefront' && <div className="row wrap walkthrough-shopify-links">{validShop && <><a className="button primary" href={`https://${shopDomain}/admin/online_store/themes`} target="_blank" rel="noopener noreferrer">Open Online Store → Themes</a><button type="button" className="button" onClick={() => onAction('shopifyAdmin')}>Open Shopify Admin</button></>}</div>}
+        {isWizard && step.id === 'install-storefront' && themeLinks()}
         {showAction && (step.action !== 'shopifyAdmin' || validShop) && <button type="button" className="button primary" onClick={() => onAction(step.action!)}>{actionLabels[step.action!]}</button>}
-        {page && <details key={page.id} className="walkthrough-task-references"><summary>{page.id === 'install-storefront' ? 'Connector ZIP (manual install)' : 'Task references'} ({page.tasks.length})</summary>{page.id === 'install-storefront' && storefrontContent}{page.tasks.map(task => <section key={task.id} data-walkthrough-task={task.id}><h3>{task.title}</h3>{task.paragraphs.map((paragraph, position) => <p key={position}>{paragraph}</p>)}{task.tip && <Notice>{task.tip}</Notice>}{task.fields?.includes('connectorCode') && fields(task.fields)}{task.screenshot && <ScreenshotSlot key={task.id} step={task} />}</section>)}</details>}
+        {page && <details key={page.id} className="walkthrough-task-references"><summary>Task references ({page.tasks.length})</summary>{page.tasks.map(task => <section key={task.id} data-walkthrough-task={task.id}><h3>{task.title}</h3>{task.paragraphs.map((paragraph, position) => <p key={position}>{paragraph}</p>)}{task.tip && <Notice>{task.tip}</Notice>}{task.fields?.includes('connectorCode') && fields(task.fields)}{task.screenshot && <ScreenshotSlot key={task.id} step={task} />}</section>)}</details>}
       </section>{!isWizard && <ScreenshotSlot key={step.id} step={step} />}
     </div></div>
     <footer className="walkthrough-footer"><div className="row"><button type="button" className="button" disabled={boundedIndex === 0} onClick={() => move(boundedIndex - 1)}>Back</button>{boundedIndex < activeSteps.length - 1 ? <button type="button" className={isWizard ? 'button' : 'button primary'} onClick={() => move(boundedIndex + 1)}>Next</button> : <button type="button" className="button primary" onClick={onClose}>Close walkthrough</button>}</div></footer>
@@ -190,5 +206,5 @@ export function ShopifySetupWalkthrough({ app, status = null, shopDomain = '', s
     if (value === 'payments') { navigate('/dashboard/settings/payments'); return; }
     requestAnimationFrame(() => { const form = document.getElementById('shopify-connection'); form?.scrollIntoView({ block: 'center', behavior: 'auto' }); const target = value === 'sync' ? form?.querySelector<HTMLButtonElement>('button[data-shopify-sync]') : form?.querySelector<HTMLElement>('button:not(:disabled), input:not([readonly]):not(:disabled)'); target?.focus(); });
   }
-  return <section id="shopify-app-setup" className="walkthrough-entry" aria-label="Shopify setup instructions"><div><h3>Shopify setup</h3><p className="fine-print">7 pages</p></div><a className="button" href={SHOPIFY_WALKTHROUGH_HASH} aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>{current.loaded && current.index > 0 ? 'Resume instructions' : 'Get instructions'}</a>{current.open && <ShopifyWalkthroughDialog key={context} app={app} status={status} shopDomain={shopDomain} steps={steps} pages={pages} index={current.index} onClose={close} onStep={move} onAction={action} {...controls} />}</section>;
+  return <section id="shopify-app-setup" className="walkthrough-entry" aria-label="Shopify setup instructions"><div><h3>Shopify setup</h3><p className="fine-print">{pages.length} pages</p></div><a className="button" href={SHOPIFY_WALKTHROUGH_HASH} aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>{current.loaded && current.index > 0 ? 'Resume instructions' : 'Get instructions'}</a>{current.open && <ShopifyWalkthroughDialog key={context} app={app} status={status} shopDomain={shopDomain} steps={steps} pages={pages} index={current.index} onClose={close} onStep={move} onAction={action} {...controls} />}</section>;
 }

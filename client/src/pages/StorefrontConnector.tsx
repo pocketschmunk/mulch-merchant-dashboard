@@ -3,7 +3,7 @@ import { describeError } from '../lib/api';
 import { CONNECTOR_RENDER_CODE, fetchStorefrontConnector } from '../lib/storefront-connector';
 import { Notice } from '../components/UI';
 
-export function StorefrontConnectorInstall({ storeId }: { storeId: string }) {
+export function StorefrontConnectorInstall({ storeId, mode = 'manual' }: { storeId: string; mode?: 'manual' | 'embed' }) {
   const [busy, setBusy] = React.useState(false), [error, setError] = React.useState(''), [message, setMessage] = React.useState('');
   const scope = React.useRef<AbortController | null>(null);
   React.useEffect(() => {
@@ -26,6 +26,11 @@ export function StorefrontConnectorInstall({ storeId }: { storeId: string }) {
     } catch (err) { if (!controller.signal.aborted) setError(describeError(err)); }
     finally { if (!controller.signal.aborted && scope.current === controller) setBusy(false); }
   }
+  if (mode === 'embed') return <section aria-label="Download this store’s app embed">
+    {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
+    <button type="button" className="button primary" disabled={busy} onClick={() => { void download(); }}>{busy ? 'Preparing connector…' : 'Download this store’s app embed (.zip)'}</button>
+    <p className="fine-print">Unzip and use extensions/mulch-checkout with this same app. Deployment requires your authorized Shopify developer account. Keep the duplicate theme unpublished.</p>
+  </section>;
   return <section aria-label="Install the Shopify storefront connector">
     <h3>Connector ZIP</h3>
     {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}

@@ -3,7 +3,6 @@ import type { ReactNode } from 'react';
 import type { ShopifyOrder, ShopifyProduct, ShopifyStatus, Store } from '../types';
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
-import { navigate } from '../lib/navigation';
 import { canConnectShopify, canSyncShopify, isCurrentShopifyOperation, loadShopifyView, SHOPIFY_DISPLAY_LIMIT, SHOPIFY_DUPLICATE_CREDENTIALS_MESSAGE, shopifyAmount, shopifyAuthorizationCredentials, startShopifyAuthorization, syncShopifyView } from '../lib/shopify';
 import type { ShopifyAppCredentials, ShopifyOperationScope, ShopifyView } from '../lib/shopify';
 import { Badge, Empty, Field, Loading, Metric, Notice, Panel } from '../components/UI';
@@ -37,10 +36,10 @@ export function ShopifyOrdersTable({ items }: { items: ShopifyOrder[] }) {
 export { ShopifySetupWalkthrough as ShopifyMerchantAppGuide } from '../components/ShopifySetupWalkthrough';
 
 // A presentational surface supports fixture-only SSR tests without API/provider calls.
-export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, paymentsContent, reviewContent, storefrontContent, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
+export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, paymentsContent, reviewContent, embedContent, storefrontContent, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
   shopDomain: string; storeId?: string; view: ShopifyView | null; operation?: Operation; error?: string; message?: string;
   clientId?: string; clientSecret?: string; onClientId?: (value: string) => void; onClientSecret?: (value: string) => void;
-  paymentsContent?: ReactNode; reviewContent?: ReactNode; storefrontContent?: ReactNode;
+  paymentsContent?: ReactNode; reviewContent?: ReactNode; embedContent?: ReactNode; storefrontContent?: ReactNode;
   credentialsOpen?: boolean; onOpenCredentials?: () => void; onCloseCredentials?: () => void;
   onConnect?: () => void; onRefresh?: () => void; onSync?: () => void;
 }) {
@@ -99,8 +98,8 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
       <p className="fine-print">Before importing orders, this same Shopify app also needs approved Level 1: Customer data access. In the app’s Settings → Customer data use, select Request access and wait for approval; Selected or granted API scopes alone are not approval. The popup walkthrough includes this step. Level 2 name, email, phone and address fields are not needed for this snapshot import.</p>
       {status && !status.connected && !revoked && !redacted && <div className="stack">
         <h3>Welcome — let’s set up your store</h3>
-        <p>Begin by confirming your selected Shopify store, then follow the popup walkthrough. You can connect Shopify first and continue payment setup in Payments; nothing goes live automatically.</p>
-        <div className="row wrap"><a className="button primary" href="#shopify-app-setup" aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>Begin setup</a><a className="button" href="/dashboard/settings/payments" onClick={event => { event.preventDefault(); navigate('/dashboard/settings/payments'); }}>Open Payments settings</a></div>
+        <p>Configure your app, connect Shopify and add the storefront embed in the first stage. Continue with imports, payments and store review inside the same walkthrough.</p>
+        <div className="row wrap"><a className="button primary" href="#shopify-app-setup" aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>Begin setup</a></div>
       </div>}
       {error && <Notice error>{error}</Notice>}{message && <Notice>{message}</Notice>}
       {status ? <>
@@ -121,7 +120,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
         {status.status === 'authorization_pending' && <Notice>Authorization is pending. Only a fresh server status after the authenticated callback can confirm connection.</Notice>}
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
       {status && !redacted && <ShopifySetupWalkthrough key={storeId || shopDomain} app={app} status={error || busy ? null : status} shopDomain={shopDomain} storeId={storeId}
-        connectionContent={connectionContent} paymentsContent={paymentsContent} reviewContent={reviewContent} storefrontContent={storefrontContent}
+        connectionContent={connectionContent} paymentsContent={paymentsContent} reviewContent={reviewContent} embedContent={embedContent} storefrontContent={storefrontContent}
         onOpenChange={setWizardOpen} onRefresh={onRefresh} onSync={onSync} busy={busy} error={error} message={message}
         autoOpen={!status.connected && Boolean(app?.ready && !app.saved)} />}
       {!wizardOpen && connectionContent}
@@ -162,7 +161,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   </div>;
 }
 
-export function ShopifyIntegration({ store, csrf, api, paymentsContent, reviewContent, storefrontContent }: { store: Store; csrf: string; api: Requester; paymentsContent?: ReactNode; reviewContent?: ReactNode; storefrontContent?: ReactNode }) {
+export function ShopifyIntegration({ store, csrf, api, paymentsContent, reviewContent, embedContent, storefrontContent }: { store: Store; csrf: string; api: Requester; paymentsContent?: ReactNode; reviewContent?: ReactNode; embedContent?: ReactNode; storefrontContent?: ReactNode }) {
   const key = JSON.stringify([store.id, store.shopDomain, csrf]);
   const scope = useRef({ key, api, version: 0, pending: false, active: false });
   // Invalidate during render as well as effect cleanup: an old response must not
@@ -235,6 +234,6 @@ export function ShopifyIntegration({ store, csrf, api, paymentsContent, reviewCo
   return <ShopifyPanel shopDomain={store.shopDomain} storeId={store.id} view={view} operation={operation} error={error} message={message}
     credentialsOpen={draft?.scope === scope.current} onOpenCredentials={openCredentials} onCloseCredentials={() => setDraft(null)}
     clientId={fields.clientId} clientSecret={fields.clientSecret} onClientId={value => editCredential('clientId', value)} onClientSecret={value => editCredential('clientSecret', value)}
-    paymentsContent={paymentsContent} reviewContent={reviewContent} storefrontContent={storefrontContent}
+    paymentsContent={paymentsContent} reviewContent={reviewContent} embedContent={embedContent} storefrontContent={storefrontContent}
     onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />;
 }

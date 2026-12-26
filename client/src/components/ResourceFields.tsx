@@ -1,14 +1,31 @@
+import { useRef } from 'react';
 import type { Resource, ResourceKind } from '../types';
 import { schemas } from '../lib/resourceSchemas';
+import { merchantCountries } from '../lib/merchant-payments';
+import { shippingMinorToUsd, shippingUsdToMinor } from '../lib/shipping-zone-input';
 import { Field, Notice } from './UI';
 interface Zone { country: string; rateMinor: string; freeOverMinor: string }
+type ZoneAmount = 'rateMinor' | 'freeOverMinor';
 export function ResourceFields({ kind, config, onChange, designs }: {
   kind: Exclude<ResourceKind, 'checkout-design'>;
   config: Record<string, unknown>;
   onChange: (config: Record<string, unknown>) => void;
   designs: Resource[];
 }) {
+  // Follow immutable zone objects, not row indexes: removal retains the right text,
+  // while a cloned saved draft/store configuration starts with its stored values.
+  const zoneInputs = useRef(new WeakMap<Zone, Partial<Record<ZoneAmount, string>>>());
   const set = (key: string, value: unknown) => onChange({ ...config, [key]: value });
+  function setZone(index: number, key: keyof Zone, value: string, text?: string) {
+    set('zones', (config.zones as Zone[]).map((zone, at) => {
+      if (at !== index) return zone;
+      const next = { ...zone, [key]: value };
+      const inputs = { ...zoneInputs.current.get(zone) };
+      if (key !== 'country' && text !== undefined) inputs[key] = text;
+      zoneInputs.current.set(next, inputs);
+      return next;
+    }));
+  }
   return <div className="form-grid">
     {schemas[kind].fields.map(field => {
       if (field.type === 'boolean') {
@@ -52,12 +69,31 @@ export function ResourceFields({ kind, config, onChange, designs }: {
     </div>}
     {kind === 'shipping' && <div className="span-all array-editor">
       <h3>Country zones</h3>
-      <p className="muted">Rate and free-over threshold are whole USD cents. Saving does not activate a shipping runtime.</p>
+      <p className="muted">Enter rates and free-over thresholds in USD, for example 0.00. Saving only saves a draft; it does not activate shipping rates.</p>
       {(config.zones as Zone[]).map((zone, index) => <div className="shipping-zone" key={index}>
-        {(['country', 'rateMinor', 'freeOverMinor'] as const).map(key => <Field key={key} label={key === 'country' ? 'Country (ISO)' : key === 'rateMinor' ? 'Rate (cents)' : 'Free over (cents)'}>
-          <input value={zone[key]} maxLength={key === 'country' ? 2 : 16} inputMode={key === 'country' ? 'text' : 'numeric'}
-            onChange={event => set('zones', (config.zones as Zone[]).map((value, at) => at === index ? { ...value, [key]: key === 'country' ? event.target.value.toUpperCase() : event.target.value } : value))} />
-        </Field>)}
+        <Field label="Country">
+          <select required value={zone.country} onChange={event => setZone(index, 'country', event.target.value)}>
+            <option value="">Select a country</option>
+            {zone.country && !merchantCountries.some(country => country.code === zone.country) && <option value={zone.country}>{zone.country} (saved value)</option>}
+            {merchantCountries.map(country => <option key={country.code} value={country.code}>{country.name}</option>)}
+          </select>
+        </Field>
+        {(['rateMinor', 'freeOverMinor'] as const).map(key => {
+          const text = zoneInputs.current.get(zone)?.[key] ?? shippingMinorToUsd(zone[key]);
+          const invalid = typeof zone[key] !== 'string' || !/^\d+$/.test(zone[key]) || shippingUsdToMinor(text) === null;
+          const validation = 'Enter a non-negative USD amount such as 0.00, with at most two decimal places.';
+          return <Field key={key} label={key === 'rateMinor' ? 'Rate (USD)' : 'Free over (USD)'}>
+            <input type="text" inputMode="decimal" placeholder="0.00" required maxLength={32} value={text} aria-invalid={invalid || undefined}
+              ref={input => { input?.setCustomValidity(invalid ? validation : ''); }}
+              onChange={event => {
+                const text = event.target.value;
+                // Empty minor text makes existing validateConfig reject every invalid edit.
+                setZone(index, key, shippingUsdToMinor(text) ?? '', text);
+              }}
+              onBlur={() => { if (!invalid) setZone(index, key, zone[key], shippingMinorToUsd(zone[key])); }} />
+            {invalid && <small className="error">{validation}</small>}
+          </Field>;
+        })}
         <button type="button" className="button small danger" onClick={() => set('zones', (config.zones as Zone[]).filter((_, at) => at !== index))}>Remove zone</button>
       </div>)}
       <button type="button" className="button small" disabled={(config.zones as Zone[]).length >= 100} onClick={() => set('zones', [...config.zones as Zone[], { country: '', rateMinor: '0', freeOverMinor: '0' }])}>Add country zone</button>

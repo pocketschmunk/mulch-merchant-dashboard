@@ -79,7 +79,7 @@ export function validateConfig(kind: Exclude<ResourceKind, 'checkout-design'>, c
   if (kind === 'experiment' && (!config.variantA || !config.variantB || config.variantA === config.variantB)) return 'Select two different owned Mulch checkout designs.';
   if (kind === 'shipping') {
     const zones = config.zones as { country: string; rateMinor: string; freeOverMinor: string }[];
-    if (!Array.isArray(zones) || zones.length > 100 || zones.some(zone => !/^[A-Z]{2}$/.test(zone.country) || !/^\d+$/.test(zone.rateMinor) || !/^\d+$/.test(zone.freeOverMinor))) return 'Shipping zones need a two-letter country and whole non-negative cent amounts.';
+    if (!Array.isArray(zones) || zones.length > 100 || zones.some(zone => !/^[A-Z]{2}$/.test(zone.country) || !/^\d+$/.test(zone.rateMinor) || !/^\d+$/.test(zone.freeOverMinor))) return 'Shipping zones need a selected country and non-negative USD amounts in 0.00 format, with at most two decimal places. Saving only saves a draft.';
     if (new Set(zones.map(zone => zone.country)).size !== zones.length) return 'Use one shipping zone per country.';
   }
   if (kind === 'integration' && config.pixelId && !/^[A-Za-z0-9_-]+$/.test(String(config.pixelId))) return 'Pixel identifiers cannot contain scripts, URLs or credentials.';

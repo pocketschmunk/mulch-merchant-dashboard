@@ -21,7 +21,7 @@ const setupGuidance: Record<ResourceKind, string> = {
   survey: 'Write a question and add answer choices before saving your survey draft.',
   experiment: 'Save two checkout designs first, then choose them as variants. Saving does not allocate traffic or run a test.',
   general: 'Review the currency and timezone, then add support contact details. A custom domain still needs DNS and SSL verification.',
-  shipping: 'Add country zones with rates in whole USD cents. Saving does not activate shipping rates.',
+  shipping: 'Select countries and enter USD rates in 0.00 format. Saving only saves a draft; it does not activate shipping rates.',
   integration: 'Choose a provider and public tracking identifier. Do not enter secrets; saving does not connect a provider or deliver events.',
   'subscription-rule': 'Choose a Shopify product and billing cadence. Saving does not create a provider subscription or charge a customer.',
   portal: 'Review which customer actions you want to support. Saving preferences does not publish or connect a customer portal.',

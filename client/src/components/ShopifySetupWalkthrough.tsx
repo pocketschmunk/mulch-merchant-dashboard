@@ -65,6 +65,7 @@ export function ShopifyWalkthroughDialog({ app, status, shopDomain, storeId = ''
   const isWizard = wizard || pages !== undefined, activeSteps = pages ?? (wizard ? shopifyWizardPages(app) : steps);
   const boundedIndex = Number.isInteger(index) ? Math.max(0, Math.min(index, activeSteps.length - 1)) : 0;
   const step = activeSteps[boundedIndex], page = isWizard ? step as ShopifyWizardPage | undefined : undefined;
+  const storefrontScreenshot = page?.sections?.some(section => section.id === 'storefront-connector') ? page.tasks.find(task => task.id === 'replace-checkout-controls') : undefined;
   const scriptOrigin = app?.applicationUrl || (typeof window !== 'undefined' && window.location.protocol === 'https:' ? window.location.origin : '');
   const checkoutScript = checkoutLoaderScriptTag(scriptOrigin, storeId, shopDomain);
   const copyScope = `${storeId}:${shopDomain}:${step?.id}:${app?.applicationUrl}:${app?.callbackUrl}:${app?.scopes.join(',')}:${checkoutScript}`;
@@ -135,7 +136,7 @@ export function ShopifyWalkthroughDialog({ app, status, shopDomain, storeId = ''
             : fields(section.fields)}
           {section.id === 'app-configuration' && validShop && <button type="button" className="button" onClick={() => onAction('shopifyAdmin')}>Open this store’s Shopify Admin</button>}
           {section.id === 'shopify-connection' && <><Badge tone={validConnection ? 'good' : 'warn'}>{validConnection ? 'Connected' : 'Not connected'}</Badge>{connectionControls()}</>}
-          {section.id === 'storefront-connector' && <>{!validConnection && <p className="fine-print">Connect Shopify above, then copy this store’s checkout script.</p>}{themeLinks()}</>}
+          {section.id === 'storefront-connector' && <>{!validConnection && <p className="fine-print">Connect Shopify above, then copy this store’s checkout script.</p>}{themeLinks()}{storefrontScreenshot && <ScreenshotSlot key={storefrontScreenshot.id} step={storefrontScreenshot} />}</>}
         </section>)}
         {fields(page?.sections || isWizard && step.id === 'install-storefront' ? undefined : step.fields)}
         {copied && <p className="fine-print" role="status">{copied} copied.</p>}{copyError && <Notice error>{copyError}</Notice>}
@@ -152,7 +153,7 @@ export function ShopifyWalkthroughDialog({ app, status, shopDomain, storeId = ''
         {isWizard && step.id === 'review-store' && hasReview && reviewContent}
         {isWizard && step.id === 'install-storefront' && themeLinks()}
         {showAction && (step.action !== 'shopifyAdmin' || validShop) && <button type="button" className="button primary" onClick={() => onAction(step.action!)}>{actionLabels[step.action!]}</button>}
-        {page && <details key={page.id} className="walkthrough-task-references"><summary>Task references ({page.tasks.length})</summary>{page.tasks.map(task => <section key={task.id} data-walkthrough-task={task.id}><h3>{task.title}</h3>{task.paragraphs.map((paragraph, position) => <p key={position}>{paragraph}</p>)}{task.tip && <Notice>{task.tip}</Notice>}{task.fields?.includes('checkoutScript') && fields(task.fields)}{task.screenshot && <ScreenshotSlot key={task.id} step={task} />}</section>)}</details>}
+        {page && <details key={page.id} className="walkthrough-task-references"><summary>Task references ({page.tasks.length})</summary>{page.tasks.map(task => <section key={task.id} data-walkthrough-task={task.id}><h3>{task.title}</h3>{task.paragraphs.map((paragraph, position) => <p key={position}>{paragraph}</p>)}{task.tip && <Notice>{task.tip}</Notice>}{task.fields?.includes('checkoutScript') && fields(task.fields)}{task.screenshot && task.id !== storefrontScreenshot?.id && <ScreenshotSlot key={task.id} step={task} />}</section>)}</details>}
       </section>{!isWizard && <ScreenshotSlot key={step.id} step={step} />}
     </div></div>
     <footer className="walkthrough-footer"><div className="row"><button type="button" className="button" disabled={boundedIndex === 0} onClick={() => move(boundedIndex - 1)}>Back</button>{boundedIndex < activeSteps.length - 1 ? <button type="button" className={isWizard ? 'button' : 'button primary'} onClick={() => move(boundedIndex + 1)}>Next</button> : <button type="button" className="button primary" onClick={onClose}>Close walkthrough</button>}</div></footer>

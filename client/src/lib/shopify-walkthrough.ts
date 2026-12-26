@@ -168,11 +168,11 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
   }, {
     id: 'replace-checkout-controls', stage: 'Storefront', title: 'Paste the checkout script before </head>',
     paragraphs: [
-      'Paste this store’s single-line checkout script right before </head> in theme.liquid and select Save.',
+      'Find the closing </head> tag in theme.liquid. Click at the end of the line directly above it and press Enter to create a new line. Paste this store’s single-line checkout script on that new line, right before </head>, and select Save. Keep the existing code unchanged.',
       'The hosted loader intercepts Check out buttons across the cart page, cart drawer and cart notification without editing individual cart templates or form IDs.',
     ],
     tip: 'If your theme uses a non-standard checkout button that is not caught during preview, contact Mulch before publishing.',
-    screenshot: { label: 'Checkout script before </head>', caption: 'Paste the single script line right before </head> in Layout → theme.liquid and select Save.' },
+    screenshot: { label: 'Checkout script before </head>', caption: 'In this Horizon example, the script is between {{ content_for_header }} and the closing </head> tag. Paste the script copied for your own store, not the URL pictured here, then select Save. Keep the duplicate unpublished.' },
   }, {
     id: 'remove-alternate-checkouts', stage: 'Storefront', title: 'Check that alternate checkouts are blocked',
     paragraphs: [
@@ -249,7 +249,7 @@ export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']
     steps: [
       'Copy the checkout script below.',
       'Open Online Store → Themes and duplicate your live theme. Keep the copy unpublished.',
-      'On the copy, select ⋯ → Edit code → Layout → theme.liquid. Paste the script right before </head> and select Save.',
+      'On the copy, select ⋯ → Edit code → Layout → theme.liquid. Find the closing </head> tag, click at the end of the line directly above it and press Enter to create a new line. Paste the script on that new line, right before </head>, and select Save. Keep the existing code unchanged.',
       'Select Preview, add a supported product to the cart and click Check out. Do not enter payment details or submit a payment.',
     ],
     fields: ['checkoutScript'],

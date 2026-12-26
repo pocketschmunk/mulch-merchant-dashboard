@@ -5,7 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ShopifyMerchantAppGuide, ShopifyPanel } from '../src/pages/Shopify';
 import { ShopifyWalkthroughDialog } from '../src/components/ShopifySetupWalkthrough';
-import { shopifyWalkthroughSteps } from '../src/lib/shopify-walkthrough';
+import { StorefrontConnectorInstall } from '../src/pages/StorefrontConnector';
+import { shopifyWalkthroughSteps, shopifyWizardPages } from '../src/lib/shopify-walkthrough';
 import { SHOPIFY_WALKTHROUGH_SCREENSHOTS } from '../src/lib/shopify-walkthrough-images';
 import { checkoutLoaderScriptTag } from '../src/lib/storefront-connector';
 import type { ShopifyStatus } from '../src/types';
@@ -95,14 +96,14 @@ test('order-data approval is a distinct instruction, not a claimed server verifi
   assert.match(panel(), /Before importing orders, this same Shopify app also needs approved Level 1: Customer data access/);
 });
 
-test('technical pages contain intentional screenshot placeholders, not missing or fabricated images', () => {
-  for (const id of ['dedicated-app', 'app-version', 'app-urls', 'customer-data-access', 'duplicate-theme', 'copy-connector-files', 'replace-checkout-controls']) {
+test('technical pages without supplied images retain intentional screenshot placeholders', () => {
+  for (const id of ['dedicated-app', 'app-version', 'app-urls', 'customer-data-access', 'duplicate-theme', 'copy-connector-files']) {
     const html = dialog(id);
     assert.match(html, /Screenshot coming soon/);
     assert.match(html, /role="img" aria-label="Screenshot placeholder:/);
     assert.doesNotMatch(html, /<img|src="undefined"|data:image/);
   }
-  assert.deepEqual(SHOPIFY_WALKTHROUGH_SCREENSHOTS, {});
+  assert.deepEqual(Object.keys(SHOPIFY_WALKTHROUGH_SCREENSHOTS), ['replace-checkout-controls']);
 });
 
 test('a later supplied screenshot supports enlargement and unsafe external image paths are never used', () => {
@@ -114,6 +115,45 @@ test('a later supplied screenshot supports enlargement and unsafe external image
     SHOPIFY_WALKTHROUGH_SCREENSHOTS['copy-connector-files'] = { src: 'https://untrusted.example.test/image.png', alt: 'Unsafe path' };
     assert.doesNotMatch(dialog('copy-connector-files'), /<img|untrusted\.example/);
   } finally { delete SHOPIFY_WALKTHROUGH_SCREENSHOTS['copy-connector-files']; }
+});
+
+test('the supplied code-only placement image exists and the detail step explains Enter and the correct store script', async () => {
+  const image = SHOPIFY_WALKTHROUGH_SCREENSHOTS['replace-checkout-controls'];
+  assert.equal(image.src, '/onboarding/shopify/checkout-script-placement.webp');
+  const bytes = await readFile(new URL(`../public${image.src}`, import.meta.url));
+  assert.equal(bytes.subarray(0, 4).toString(), 'RIFF');
+  assert.equal(bytes.subarray(8, 12).toString(), 'WEBP');
+  assert.ok(bytes.length > 1000);
+  const html = dialog('replace-checkout-controls');
+  assert.ok(html.includes(`src="${image.src}"`));
+  assert.match(html, /aria-label="Enlarge screenshot"/);
+  assert.match(textOf(html), /press Enter to create a new line/);
+  assert.match(textOf(html), /Keep the existing code unchanged/);
+  assert.match(textOf(html), /script copied for your own store, not the URL pictured here/);
+  assert.doesNotMatch(html, /Screenshot coming soon|Screenshot placeholder:/);
+  const installer = renderToStaticMarkup(<StorefrontConnectorInstall storeId={storeId} shopDomain={status.shopDomain} appOrigin={origin} />);
+  assert.match(textOf(installer), /press Enter to create a new line/);
+  assert.match(textOf(installer), /Keep the existing code unchanged/);
+});
+
+test('the primary wizard shows the placement screenshot directly beside script instructions, not only in references', () => {
+  const pages = shopifyWizardPages(app);
+  for (const connected of [false, true]) {
+    const current = { ...status, connected, status: connected ? 'connected' : 'unconnected' };
+    const html = renderToStaticMarkup(<ShopifyWalkthroughDialog app={app} status={current} shopDomain={current.shopDomain}
+      storeId={storeId} steps={shopifyWalkthroughSteps(app)} pages={pages} index={0}
+      onClose={() => {}} onStep={() => {}} onAction={() => {}} />);
+    const image = SHOPIFY_WALKTHROUGH_SCREENSHOTS['replace-checkout-controls'];
+    const sectionStart = html.indexOf('data-wizard-section="storefront-connector"');
+    const imageAt = html.indexOf(`<img src="${image.src}"`, sectionStart);
+    const referencesAt = html.indexOf('<details');
+    assert.ok(sectionStart >= 0 && imageAt > sectionStart && imageAt < referencesAt);
+    assert.equal(html.split(`<img src="${image.src}"`).length - 1, 1);
+    assert.match(textOf(html.slice(sectionStart, referencesAt)), /press Enter to create a new line/);
+    assert.match(textOf(html.slice(sectionStart, referencesAt)), /script copied for your own store, not the URL pictured here/);
+    assert.ok(textOf(html).replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&').replaceAll('&quot;', '"').includes(checkoutLoaderScriptTag(origin, storeId, status.shopDomain)));
+    assert.equal(html.slice(sectionStart, referencesAt).includes('<fieldset disabled=""'), !connected);
+  }
 });
 
 test('theme installation uses the single-line hosted checkout script in theme.liquid with no manual file embed', () => {
@@ -128,6 +168,7 @@ test('theme installation uses the single-line hosted checkout script in theme.li
   assert.match(layout, /unpublished duplicate/);
   const paste = textOf(dialog('replace-checkout-controls'));
   assert.match(paste, /right before &lt;\/head&gt;/);
+  assert.match(paste, /press Enter to create a new line/);
   assert.match(paste, /cart page, cart drawer and cart notification/);
   assert.doesNotMatch(scriptStep + layout + paste, /assets\/mulch-shopper-checkout|snippets\/mulch-shopper-checkout|INSTALL\.md|cart_form_id/);
 });

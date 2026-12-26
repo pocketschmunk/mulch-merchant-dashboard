@@ -36,7 +36,7 @@ export function StorefrontConnectorInstall({ storeId, shopDomain = '', appOrigin
     <ol>
       <li>Open Online Store → Themes and duplicate your live theme. Keep the copy unpublished.</li>
       <li>On the copy, select ⋯ → Edit code → Layout → <code>theme.liquid</code>.</li>
-      <li>Paste the script line above right before <code>&lt;/head&gt;</code> and select Save.</li>
+      <li>Find the closing <code>&lt;/head&gt;</code> tag, click at the end of the line directly above it and press Enter to create a new line. Paste the script on that new line, right before <code>&lt;/head&gt;</code>, and select Save. Keep the existing code unchanged.</li>
       <li>Select Preview, add a supported product to the cart and click Check out. Do not enter payment details.</li>
     </ol>
     <p className="fine-print">There is no Shop Pay or native checkout fallback. Adding this script does not publish a theme, approve a store review or enable live payments.</p>

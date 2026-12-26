@@ -223,14 +223,21 @@ test('primary dialog has five reading stages and collapsed contextual references
     const html = render(index), references = taskReferences(html);
     assert.match(html, new RegExp(`Page ${index + 1} of 5`));
     assert.match(html, /<progress max="5"/);
-    assert.doesNotMatch(html, /<details[^>]* open|type="checkbox"|Setup complete|<img/);
+    assert.doesNotMatch(html, /<details[^>]* open|type="checkbox"|Setup complete/);
+    if (index === 0) assert.match(withoutDetails(html), /<img src="\/onboarding\/shopify\/checkout-script-placement\.webp"/);
+    else assert.doesNotMatch(html, /<img/);
     for (const task of pages[index].tasks) {
       assert.match(references, new RegExp(`data-walkthrough-task="${task.id}"`));
       for (const paragraph of task.paragraphs) assert.ok(text(references).includes(paragraph), `${task.id}: ${paragraph}`);
       if (task.tip) assert.ok(text(references).includes(task.tip), task.id);
       if (task.screenshot) {
-        assert.ok(text(references).includes(task.screenshot.caption));
-        assert.match(references, /Screenshot coming soon/);
+        if (task.id === 'replace-checkout-controls') {
+          assert.ok(text(withoutDetails(html)).includes(task.screenshot.caption));
+          assert.doesNotMatch(references, /checkout-script-placement\.webp/);
+        } else {
+          assert.ok(text(references).includes(task.screenshot.caption));
+          assert.match(references, /Screenshot coming soon/);
+        }
       }
     }
   }

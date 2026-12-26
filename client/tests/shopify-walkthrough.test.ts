@@ -239,6 +239,12 @@ test('payments preserves consent, actual country, hosted verification and same-a
     'Connect payments', 'identity, business and bank details in Whop’s hosted setup', 'Refresh verification',
     'Continue verification', 'same store account, not create another one', 'Returning alone does not prove approval',
     'not store-review approval or payment activation']) assert.ok(copy.includes(phrase), phrase);
+  assert.match(copy, /Connect payments, or use Continue verification to resume the same store account/);
+  assert.match(copy, /Whop in this same tab using that Mulch link/);
+  assert.match(copy, /mobile phone rather than the desktop browser for identity document and selfie verification/);
+  assert.match(copy, /If Whop provides its own QR code or phone handoff/);
+  assert.match(copy, /verification on your phone, return to the original Mulch browser\/tab and click Refresh verification/);
+  assert.match(copy, /for this store truthfully\. Enter sensitive details only at Whop, not in Mulch or this guide/);
   assert.ok(steps.filter(step => step.stage === 'Payments').every(step => step.action === 'payments' && !step.verification));
 });
 

@@ -33,6 +33,12 @@ test('country selector contains ISO codes without inventing provider-supported r
 test('onboarding explains one store account, verified login email and hosted bank/KYC steps', () => {
   const html = render(status);
   for (const text of ['own Whop account and balance', 'verified Mulch sign-in email', 'in this tab', 'Returning does not prove approval', 'Refresh verification', 'Manage payouts']) assert.ok(html.includes(text), text);
+  assert.match(html, /Whop’s hosted setup from the Mulch Connect payments or Continue verification link/);
+  assert.match(html, /mobile phone rather than the desktop browser for identity document and selfie verification/);
+  assert.match(html, /If Whop provides its own QR code or phone handoff/);
+  assert.match(html, /verification on your phone, return to the original Mulch browser\/tab and click Refresh verification/);
+  assert.match(html, /business and bank details truthfully at Whop, not in Mulch/);
+  assert.match(html, /same store account; do not create another account/);
   assert.doesNotMatch(html, /type="password"|name="apiKey"|name="businessId"|target="_blank"|Disconnect payments/);
 });
 

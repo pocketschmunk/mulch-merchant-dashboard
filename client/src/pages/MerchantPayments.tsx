@@ -42,9 +42,12 @@ export function MerchantPaymentsPanel({ status, shopifyReady, country, busy = fa
       </Field>
       {status.registeredCountry && <p className="muted">This account is bound to {merchantCountryName(status.registeredCountry)}. Account and country replacement are support-only.</p>}
       <ol>
-        <li>Connect payments opens Whop in this tab for identity, business and bank details.</li>
-        <li>Complete Whop’s steps and return to Mulch. Returning does not prove approval.</li>
-        <li>Use Refresh verification to read Whop’s current decision. Continue verification resumes the same store account.</li>
+        <li>Start Whop’s hosted setup from the Mulch Connect payments or Continue verification link in this tab.</li>
+        <li>Use a mobile phone rather than the desktop browser for identity document and selfie verification.</li>
+        <li>If Whop provides its own QR code or phone handoff, use it to continue verification on your phone for the same store account.</li>
+        <li>Complete identity, business and bank details truthfully at Whop, not in Mulch.</li>
+        <li>After completing verification on your phone, return to the original Mulch browser/tab and click Refresh verification to read Whop’s current decision. Returning does not prove approval.</li>
+        <li>Continue verification resumes the same store account; do not create another account.</li>
       </ol>
       <div className="row wrap">
         <button type="button" className="button primary" disabled={busy || !available || !(status.registeredCountry ?? country)} onClick={() => onAction?.('connect')}>

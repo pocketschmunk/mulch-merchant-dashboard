@@ -349,6 +349,13 @@ test('primary and contextual copy avoid dashboard bouncing and keep separate app
     'identity, business and bank details', 'Refresh verification below', 'Continue verification below for the same account',
     'Keep customer payments disabled']) assert.ok(paymentText.includes(phrase), phrase);
   assert.doesNotMatch(render(2), /type="password"|Server confirms|type="checkbox"/);
+  const primaryPaymentText = text(withoutDetails(render(2)));
+  assert.match(primaryPaymentText, /Connect payments, or use Continue verification to resume the same store account/);
+  assert.match(primaryPaymentText, /Whop’s hosted setup in this same tab from that Mulch link/);
+  assert.match(primaryPaymentText, /mobile phone rather than the desktop browser for identity document and selfie verification/);
+  assert.match(primaryPaymentText, /If Whop provides its own QR code or phone handoff/);
+  assert.match(primaryPaymentText, /verification on your phone, return to the original Mulch browser\/tab and click Refresh verification below/);
+  assert.match(primaryPaymentText, /business and bank details truthfully at Whop, not in Mulch/);
   assert.match(primaryCopy(3), /shipping settings and store-review controls below/);
   assert.match(primaryCopy(4), /Ask Mulch to authorize and run controlled payment testing/);
   assert.match(primaryCopy(4), /store-review and payment-activation approval/);

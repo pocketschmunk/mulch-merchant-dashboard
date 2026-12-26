@@ -125,15 +125,16 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
   }, {
     id: 'connect-payments', stage: 'Payments', title: 'Complete the hosted payment setup',
     paragraphs: [
-      'Select the actual registered country of the person or company being verified below, then select Connect payments. Do not choose a different country to bypass verification.',
-      'Continue to Whop in this same tab. Complete identity, business and bank details in Whop’s hosted setup for this store. Enter sensitive details only in the hosted verification flow, not in this guide.',
+      'Select the actual registered country of the person or company being verified below, then select Connect payments, or use Continue verification to resume the same store account. Do not choose a different country to bypass verification.',
+      'Continue to Whop in this same tab using that Mulch link. Complete identity, business and bank details in Whop’s hosted setup for this store truthfully. Enter sensitive details only at Whop, not in Mulch or this guide.',
+      'Use a mobile phone rather than the desktop browser for identity document and selfie verification. If Whop provides its own QR code or phone handoff, use it to continue verification on your phone for the same store account.',
     ],
     action: 'payments',
     tip: 'Whop setup is separate from Shopify OAuth. Connecting an account is not store-review approval or payment activation.',
   }, {
     id: 'refresh-payments', stage: 'Payments', title: 'Refresh payment verification',
     paragraphs: [
-      'After Whop returns to Mulch in this same tab, select Refresh verification below. Returning alone does not prove approval; check the server-reported verification result.',
+      'After completing verification on your phone, return to the original Mulch browser/tab and click Refresh verification below. Returning alone does not prove approval; check the server-reported verification result.',
       'If more information is needed, use Continue verification to resume the same store account, not create another one. Keep customer payments disabled until separately approved.',
     ],
     action: 'payments',
@@ -273,9 +274,11 @@ export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']
     id: 'connect-payments', stage: 'Connect payments', title: 'Set up payments',
     paragraphs: [], steps: [
       'Accept the fee policy below and select Record fee-policy consent.',
-      'Choose your actual registered country below and select Connect payments.',
-      'Continue to Whop’s hosted setup in this same tab and complete your identity, business and bank details there.',
-      'After Whop returns here, select Refresh verification below.',
+      'Choose your actual registered country below and select Connect payments, or use Continue verification to resume the same store account.',
+      'Open Whop’s hosted setup in this same tab from that Mulch link; complete your identity, business and bank details truthfully at Whop, not in Mulch.',
+      'Use a mobile phone rather than the desktop browser for identity document and selfie verification.',
+      'If Whop provides its own QR code or phone handoff, use it to continue verification on your phone for the same store account.',
+      'After completing verification on your phone, return to the original Mulch browser/tab and click Refresh verification below.',
       'If Whop asks for more, select Continue verification below for the same account.',
     ],
     taskIds: ['fee-policy', 'connect-payments', 'refresh-payments'],

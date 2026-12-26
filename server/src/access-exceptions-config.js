@@ -1,9 +1,10 @@
 // Server-only startup configuration for existing, explicitly approved identities.
 // There are no fallback identities or NODE_ENV-based grants. An incomplete or
-// malformed pair disables only that exception until the process is restarted.
+// malformed configuration disables only that exception until process restart.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_EMAIL = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
 const DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const SHOP_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
 
 function identity(userId, rawEmail) {
   if (typeof userId !== 'string' || !UUID.test(userId) ||
@@ -26,6 +27,21 @@ export const OWNER_ADMIN_IDENTITY = identity(
   process.env.MULCH_OWNER_ADMIN_USER_ID, process.env.MULCH_OWNER_ADMIN_EMAIL);
 export const COMPLIMENTARY_IDENTITY = identity(
   process.env.MULCH_COMPLIMENTARY_USER_ID, process.env.MULCH_COMPLIMENTARY_EMAIL);
+
+function testComplimentaryIdentity() {
+  const candidate = identity(process.env.MULCH_TEST_COMPLIMENTARY_USER_ID, process.env.MULCH_TEST_COMPLIMENTARY_EMAIL);
+  const shopDomain = process.env.MULCH_TEST_COMPLIMENTARY_SHOP_DOMAIN;
+  if (!candidate || candidate.userId.length !== 36 || typeof shopDomain !== 'string' ||
+      shopDomain !== shopDomain.trim() || !SHOP_DOMAIN.test(shopDomain)) return null;
+  // A duplicate ID or email must not merge grants or alter either existing grant.
+  if ([OWNER_ADMIN_IDENTITY, COMPLIMENTARY_IDENTITY].some(existing => existing &&
+    (existing.userId === candidate.userId || existing.email === candidate.email))) return null;
+  return Object.freeze({ ...candidate, shopDomain });
+}
+
+export const TEST_COMPLIMENTARY_IDENTITY = testComplimentaryIdentity();
+export const COMPLIMENTARY_IDENTITIES = Object.freeze(
+  [COMPLIMENTARY_IDENTITY, TEST_COMPLIMENTARY_IDENTITY].filter(Boolean));
 
 // Existing consumers embed predicates in larger queries with their own parameter
 // numbering. Quote validated values safely without changing those interfaces.

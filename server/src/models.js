@@ -1,4 +1,4 @@
-import { COMPLIMENTARY_SQL, isComplimentaryStore } from './complimentary-access.js';
+import { COMPLIMENTARY_SQL, isComplimentaryStore, complimentaryStoreDomainAllowed } from './complimentary-access.js';
 import { randomUUID } from 'node:crypto';
 import { domain, country, text, uuid, object, integer, fail } from './security.js';
 import { KINDS, PREMIUM_KINDS, kind, premium, requiresPremium, validateConfig } from './validation.js';
@@ -76,6 +76,7 @@ export class Models {
       if (!entitlement) fail('not_found', 'Purchased entitlement not found.', 404);
       if (entitlement.store_id) fail('entitlement_already_bound', 'This purchased membership already belongs to one store.', 409);
       if (entitlement.complimentary_access !== true && (!entitlement.active || entitlement.status !== 'active' || new Date(entitlement.verification_expires_at).getTime() <= Date.now() || new Date(entitlement.paid_until).getTime() <= Date.now())) fail('subscription_required', 'Refresh a current paid membership before creating a store.', 402);
+      if (entitlement.complimentary_access === true && !complimentaryStoreDomainAllowed(user, shopDomain)) fail('complimentary_store_domain_mismatch', 'This complimentary membership is approved for a different Shopify store.', 403);
       const storeId = randomUUID();
       await client.query('INSERT INTO mulch_app_stores(id,owner_id,name,shop_domain,country) VALUES($1,$2,$3,$4,$5)', [storeId, user.id, name, shopDomain, code]);
       const bound = await client.query(`UPDATE mulch_entitlements e SET store_id=$1,updated_at=now()
@@ -106,6 +107,7 @@ export class Models {
         // A stale authorization must fail its existing exact-domain recheck.
         const row = await this.storeRow(user.id, storeId, client, true);
         if (row.shop_domain !== expected) fail('store_domain_changed', 'The store domain changed. Reload before correcting it.', 409);
+        if (row.complimentary_access === true && !complimentaryStoreDomainAllowed(user, next)) fail('complimentary_store_domain_mismatch', 'This complimentary membership is approved only for its configured Shopify store.', 403);
         const state = await storeOnboardingState(client, row);
         if (!state.canCorrectDomain) fail('store_domain_locked', state.message, state.reason === 'schema_unavailable' ? 503 : 409);
         // Permanent provider-domain bindings remain reserved, even if an older

@@ -152,6 +152,8 @@ test('complimentary synthetic exact identity preserves parameterized, idempotent
     }
     assert.match(sql, /s\.owner_id=e\.user_id/);
     assert.match(sql, /e\.store_id IS NULL OR s\.id IS NOT NULL/);
+    assert.match(sql, /WHERE e\.user_id=\$1 AND /);
+    assert.deepEqual(values, [user.id]);
     return { rows: [{ id: user.id, store_id: null }] };
   } };
   const result = await complimentaryPremiumAccess(pool, user);

@@ -74,6 +74,10 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
 .field { display: flex; flex-direction: column; gap: 7px; font-size: .76rem; font-weight: 600; min-width: 0; }
 .field small { color: var(--muted); font-weight: 400; font-size: .7rem; line-height: 1.6; }
 input:not([type='checkbox']), select, textarea { padding: 10px 11px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); width: 100%; min-width: 0; font-size: .83rem; }
+.login-password-control { position: relative; }
+.login-password-control input { min-height: 44px; padding-inline-end: 74px; }
+.login-password-toggle { position: absolute; inset-inline-end: 4px; top: 4px; bottom: 4px; min-width: 58px; border: 0; border-radius: 4px; padding: 0 9px; background: var(--surface-soft); color: var(--blue); font-size: .75rem; font-weight: 600; }
+.login-password-toggle:hover:not(:disabled) { background: var(--bg); }
 textarea { resize: vertical; }
 input[type='color'] { height: 42px; padding: 4px; }
 input[type='checkbox'] { accent-color: #2854ff; width: 16px; height: 16px; flex-shrink: 0; }

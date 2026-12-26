@@ -48,6 +48,7 @@ export async function submitAuthForm<T>(path: string, api: Requester, { name, em
 }
 export function AuthPage({ path, api, configured, onLogin, onResetSuccess, checkoutOrigin }: { path: string; api: Requester; configured: boolean | null; onLogin: (session: Session, checkoutPlan?: CheckoutPlan | null) => Promise<void>; onResetSuccess?: () => void; checkoutOrigin?: string | null }) {
   const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [password, setPassword] = useState('');
+  const [passwordVisible, setPasswordVisible] = useState(false);
   const [token, setToken] = useState(() => new URLSearchParams(window.location.search).get('token') ?? '');
   const [selectedPlan, setSelectedPlan] = useState<CheckoutPlan | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -60,6 +61,7 @@ export function AuthPage({ path, api, configured, onLogin, onResetSuccess, check
   const login = path === '/login', signup = path === '/signup', reset = path === '/reset-password', verify = path === '/verify-email';
   const checkoutSignup = signup && selectedPlan !== null;
   const planSuffix = selectedPlan ? `?plan=${selectedPlan}` : '';
+  useEffect(() => { setPasswordVisible(false); }, [path]);
   useEffect(() => {
     if (!selectedPlan) return;
     try { window.sessionStorage.setItem('mulch-checkout-plan-v1', selectedPlan); } catch { /* Optional, allowlisted continuation only. */ }
@@ -71,6 +73,7 @@ export function AuthPage({ path, api, configured, onLogin, onResetSuccess, check
   }
   async function submit(event: FormEvent) {
     event.preventDefault(); setError(''); setMessage(''); setBusy(true);
+    setPasswordVisible(false);
     try {
       if (login) {
         const response = await submitAuthForm<Session>(path, api, { name, email, password, token });
@@ -104,8 +107,12 @@ export function AuthPage({ path, api, configured, onLogin, onResetSuccess, check
       {signup && !checkoutSignup && <Field label="Your name"><input autoComplete="name" required maxLength={80} value={name} onChange={event => setName(event.target.value)} /></Field>}
       {(!reset && !verify) && <Field label="Email address"><input type="email" autoComplete="email" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} /></Field>}
       {(reset || verify) && <Field label={reset ? 'Password-reset token' : 'Email-verification token'} hint="The token is submitted only when you press the button below."><input required autoComplete="off" spellCheck={false} value={token} onChange={event => setToken(event.target.value)} /></Field>}
-      {(login || signup || reset) && <Field label="Password" hint={!login ? `${NEW_PASSWORD_GUIDANCE} Use a unique password.` : undefined}><input type="password" required minLength={login ? 1 : undefined} maxLength={login ? 256 : undefined} autoComplete={login ? 'current-password' : 'new-password'} value={password} onChange={event => setPassword(event.target.value)} /></Field>}
-      <button className="button primary" disabled={busy || configured === false}>{busy ? (checkoutSignup ? 'Creating account…' : 'Submitting…') : login ? (selectedPlan ? 'Sign in & continue to checkout' : 'Sign in') : checkoutSignup ? 'Create account & continue to checkout' : signup ? 'Create account & send verification' : reset ? 'Reset password' : verify ? 'Verify email' : 'Send reset instructions'}</button>
+      {login && <div className="field"><label htmlFor="mulch-login-password">Password</label><div className="login-password-control">
+        <input id="mulch-login-password" type={passwordVisible ? 'text' : 'password'} required minLength={1} maxLength={256} autoComplete="current-password" autoCapitalize="none" spellCheck={false} value={password} onChange={event => setPassword(event.target.value)} />
+        <button type="button" className="login-password-toggle" aria-label={passwordVisible ? 'Hide password' : 'Show password'} aria-controls="mulch-login-password" aria-pressed={passwordVisible} disabled={busy} onClick={() => setPasswordVisible(visible => !visible)}>{passwordVisible ? 'Hide' : 'Show'}</button>
+      </div></div>}
+      {(signup || reset) && <Field label="Password" hint={`${NEW_PASSWORD_GUIDANCE} Use a unique password.`}><input type="password" required autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} /></Field>}
+      <button type="submit" className="button primary" disabled={busy || configured === false}>{busy ? (checkoutSignup ? 'Creating account…' : 'Submitting…') : login ? (selectedPlan ? 'Sign in & continue to checkout' : 'Sign in') : checkoutSignup ? 'Create account & continue to checkout' : signup ? 'Create account & send verification' : reset ? 'Reset password' : verify ? 'Verify email' : 'Send reset instructions'}</button>
     </form>}
     {done && !login && (checkoutSignup && selectedPlan
       ? <a className="button primary" href={checkoutRedirectUrl(selectedPlan, checkoutOrigin)}>Continue to Whop checkout →</a>

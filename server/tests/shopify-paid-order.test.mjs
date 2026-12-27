@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import net from 'node:net';
 import { createShopify } from '../src/shopify.js';
 import { createProvider, SHOP_QUERY, PRODUCTS_QUERY, ORDER_CREATE_MUTATION, tokenPair, shopIdentity, grantedScopes, paidOrderVariables } from '../src/shopify-provider.js';
-import { SCOPES, PAID_ORDER_SCOPES, TEST_SHOP, shopifyConfiguration, encryptToken, decryptToken, opaque } from '../src/shopify-security.js';
+import { SCOPES, PAID_ORDER_SCOPES, REQUESTED_SCOPES, REQUESTED_PAID_ORDER_SCOPES, TEST_SHOP, shopifyConfiguration, encryptToken, decryptToken, opaque } from '../src/shopify-security.js';
 import { merchantUse } from '../src/shopify-merchant-apps.js';
 import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
 import { AppError } from '../src/security.js';
@@ -90,16 +90,16 @@ function fixture({ enabled = 'true', merchantApps = false, refresh = false } = {
   return { bound, config, env, state, calls, pool, models, transport, use, shopify, run: work => shopify.withPaidOrderOwnership(bound, work) };
 }
 
-test('only exact true opts into the three scopes; default token and native identity checks remain exact two-read scopes', async () => {
+test('only exact true requests paid writes plus history; readonly native policy still denies writes', async () => {
   for (const enabled of [undefined, '', 'false', 'yes', 'TRUE', true]) {
     const f = fixture({ enabled });
     // An undefined option uses the fixture default; explicitly remove env field.
     const config = shopifyConfiguration({ ...f.env, MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED: enabled });
-    assert.deepEqual(config.scopes, SCOPES); assert.equal(config.orderWriteRequested, false);
+    assert.deepEqual(config.scopes, REQUESTED_SCOPES); assert.equal(config.orderWriteRequested, false);
     const adapter = createShopify({ pool: f.pool, env: { ...f.env, MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED: enabled }, models: f.models, transport: f.transport });
     await rejected(adapter.withPaidOrderOwnership(f.bound, async () => assert.fail()), 'shopify_order_write_disabled'); assert.deepEqual(f.calls.native, []);
   }
-  const f = fixture(); assert.deepEqual(f.config.scopes, PAID_ORDER_SCOPES);
+  const f = fixture(); assert.deepEqual(f.config.scopes, REQUESTED_PAID_ORDER_SCOPES);
   const pair = { access_token: 'synthetic', refresh_token: 'synthetic', expires_in: 3600, refresh_token_expires_in: 86400, scope: PAID_ORDER_SCOPES.join(',') };
   assert.throws(() => tokenPair(pair), { code: 'shopify_scope_invalid' }); assert.deepEqual(tokenPair(pair, PAID_ORDER_SCOPES).scopes, PAID_ORDER_SCOPES);
   for (const scopes of [SCOPES, [...PAID_ORDER_SCOPES, 'write_products'], [...PAID_ORDER_SCOPES, 'write_orders']]) assert.throws(() => grantedScopes(scopes, PAID_ORDER_SCOPES), { code: 'shopify_scope_invalid' });
@@ -123,15 +123,15 @@ test('paid mode accepts only the explicit write grant with optional implied read
     assert.throws(() => shopIdentity(data, TEST_SHOP), { code: 'shopify_scope_invalid' });
   }
   for (const input of [null, [], SCOPES, ['write_orders'], ['read_products'], ['read_orders', 'write_orders'],
-    [...canonical, 'write_orders'], [...canonical, 'write_products'], [...canonical, 'read_all_orders'],
+    [...canonical, 'write_orders'], [...canonical, 'write_products'], [...canonical, 'read_customers'],
     [...canonical, undefined], [...canonical, ''], [...canonical, null], [...canonical, ,]]) {
     assert.throws(() => grantedScopes(input, PAID_ORDER_SCOPES), { code: 'shopify_scope_invalid' });
   }
 });
 
 test('captured-order ownership accepts either native representation without widening the saved or live grant', async () => {
-  for (const saved of [['read_products', 'write_orders'], PAID_ORDER_SCOPES]) {
-    for (const native of [['read_products', 'write_orders'], PAID_ORDER_SCOPES]) {
+  for (const saved of [['read_products', 'write_orders'], PAID_ORDER_SCOPES, ['read_products', 'write_orders', 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
+    for (const native of [['read_products', 'write_orders'], PAID_ORDER_SCOPES, ['read_products', 'write_orders', 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
       const f = fixture({ merchantApps: true }); f.state.current.scopes = [...saved]; f.state.nativeScopes = [...native];
       await f.run(capability => capability.read(PRODUCTS_QUERY, {}));
       assert.deepEqual(f.calls.native, ['identity', 'read']);
@@ -141,8 +141,8 @@ test('captured-order ownership accepts either native representation without wide
 });
 
 test('canonical write grant survives guarded refresh and persists only returned native handles', async () => {
-  for (const saved of [['read_products', 'write_orders'], PAID_ORDER_SCOPES]) {
-    for (const native of [['read_products', 'write_orders'], PAID_ORDER_SCOPES]) {
+  for (const saved of [['read_products', 'write_orders'], PAID_ORDER_SCOPES, ['read_products', 'write_orders', 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
+    for (const native of [['read_products', 'write_orders'], PAID_ORDER_SCOPES, ['read_products', 'write_orders', 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
       const f = fixture({ refresh: true, merchantApps: true }); f.state.current.scopes = [...saved];
       f.state.refreshScopes = ['read_products', 'write_orders']; f.state.nativeScopes = [...native];
       await f.run(capability => capability.read(PRODUCTS_QUERY, {}));
@@ -165,7 +165,7 @@ test('begin returns opt-in indicator only for explicit configured order consent 
     };
     const response = await f.shopify.begin(session, f.state.store);
     assert.equal(response.orderWriteRequested, enabled === 'true' ? true : undefined);
-    assert.equal(new URL(response.url).searchParams.get('scope'), (enabled === 'true' ? PAID_ORDER_SCOPES : SCOPES).join(','));
+    assert.equal(new URL(response.url).searchParams.get('scope'), (enabled === 'true' ? REQUESTED_PAID_ORDER_SCOPES : REQUESTED_SCOPES).join(','));
   }
 });
 

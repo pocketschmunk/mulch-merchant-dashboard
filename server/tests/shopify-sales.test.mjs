@@ -209,7 +209,7 @@ test('only whitelisted status/order/money/merchant metadata are returned; provid
   assert.equal(result.items[0].mulchPaymentVerified, false); assert.equal(result.items[0].shopifyFulfillmentVerified, false);
   assert.deepEqual(result.items[0].totalReceived, money());
   assert.equal(result.merchantApp.clientId, 'public-fixture-client-id');
-  assert.deepEqual(Object.keys(result).sort(), ['apiVersion', 'configured', 'connected', 'coverage', 'items', 'merchantApp', 'orderWindowDays', 'scopes', 'shopDomain', 'shopId', 'source', 'status', 'storeId', 'summary', 'sync'].sort());
+  assert.deepEqual(Object.keys(result).sort(), ['apiVersion', 'configured', 'connected', 'coverage', 'items', 'merchantApp', 'orderWindowDays', 'orderHistory', 'scopes', 'shopDomain', 'shopId', 'source', 'status', 'storeId', 'summary', 'sync'].sort());
   assert.deepEqual(Object.keys(result.items[0]).sort(), ['id', 'name', 'createdAt', 'updatedAt', 'currencyCode', 'displayFinancialStatus', 'displayFulfillmentStatus', 'currentTotalPrice', 'currentSubtotalPrice', 'currentTotalTax', 'source', 'mulchPaymentVerified', 'shopifyFulfillmentVerified', 'test', 'cancelledAt', 'totalReceived', 'totalRefunded', 'currentShippingPrice', 'currentTotalDiscounts'].sort());
   assert.deepEqual(Object.keys(result.sync).sort(), ['state', 'lastSyncedAt', 'products', 'orders', 'truncated'].sort());
   assert.deepEqual(Object.keys(result.merchantApp).sort(), ['enabled', 'ready', 'saved', 'clientId', 'applicationUrl', 'callbackUrl', 'scopes'].sort());
@@ -252,7 +252,7 @@ test('malformed snapshot/status metadata and accessor exceptions use the same no
   for (const value of [null, [], undefined, 'private-invalid-snapshot']) rejects(value);
   for (const changes of [
     { configured: 'true' }, { connected: 1 }, { items: null }, { items: {} }, { orderWindowDays: 90 },
-    { shopId: 'gid://shopify/Order/1' }, { scopes: ['read_products', 'write_orders'] },
+    { shopId: 'gid://shopify/Order/1' }, { scopes: ['read_products', 'write_products'] },
     { sync: { lastSyncedAt: 'private-date', orders: 0 } }, { sync: { orders: -1 } },
     { sync: { products: 1001 } }, { sync: { truncated: 'true' } },
   ]) rejects(snapshot([], changes));

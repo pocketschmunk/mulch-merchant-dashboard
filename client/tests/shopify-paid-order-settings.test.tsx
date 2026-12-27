@@ -32,6 +32,8 @@ const validPaidGrants = [
   ['read_orders', 'write_orders', 'read_products'],
   ['write_orders', 'read_products', 'read_orders'],
   ['write_orders', 'read_orders', 'read_products'],
+  ['read_products', 'write_orders', 'read_all_orders'],
+  ['read_products', 'read_orders', 'write_orders', 'read_all_orders'],
 ];
 
 function assertReportedScopes(html: string, scopes: string[]) {
@@ -71,17 +73,17 @@ test('missing, extra and duplicate paid-order grants do not restore authorizatio
   for (const scopes of [
     [], ['read_products'], ['write_orders'], ['read_products', 'read_orders'],
     ['read_products', 'write_orders', 'write_products'],
-    ['read_products', 'read_orders', 'write_orders', 'read_all_orders'],
+    ['read_products', 'read_orders', 'write_orders', 'read_customers'],
     ['read_products', 'write_orders', 'write_orders'],
     ['read_products', 'read_products', 'write_orders'],
     ['read_products', 'read_orders', 'write_orders', 'read_orders'],
   ]) {
-    for (const message of scopeErrors) {
-      const html = render({ ...status, scopes, sync: { ...status.sync, state: 'error', message } });
-      assert.match(html, /The saved app needs the reviewed paid-order permissions/);
-      assert.match(html, /Shopify sync failed/);
-      assert.ok(html.includes(message));
-      assert.doesNotMatch(html, /Awaiting sync|Connection restored|Read-only authorization is valid/);
+      for (const message of scopeErrors) {
+        const html = render({ ...status, scopes, sync: { ...status.sync, state: 'error', message } });
+      assert.match(html, /The saved app needs the reviewed base paid-order permissions/);
+        assert.match(html, /Shopify sync failed/);
+        assert.ok(html.includes(message));
+        assert.doesNotMatch(html, /Awaiting sync|Connection restored|Read-only authorization is valid/);
     }
   }
 });

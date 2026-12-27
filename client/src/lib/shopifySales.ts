@@ -2,6 +2,7 @@ import type { ShopifyMoney, ShopifyOrder, ShopifyStatus, Store } from '../types'
 import type { Requester } from './api';
 import { describeError, storePath } from './api';
 import { canSyncShopify, shopifyAmount } from './shopify';
+import { parseShopifyScopes } from './shopify-access';
 
 export type ShopifySalesStore = Pick<Store, 'id' | 'shopDomain'>;
 export const SHOPIFY_SALES_REFRESH_MS = 60_000;
@@ -40,7 +41,8 @@ export interface ShopifySalesCurrency {
 export interface ShopifySalesDTO extends ShopifySalesStatus {
   storeId: string;
   source: 'shopify-read-only';
-  coverage: { windowDays: 60; maxOrders: 1000; fullHistory: false; partial: boolean };
+  /** fullHistory describes eligible dates, never proof that every order was imported. */
+  coverage: { windowDays: 60 | null; maxOrders: 1000; fullHistory: boolean; partial: boolean };
   items: ShopifySalesOrder[];
   summary: {
     importedOrders: number;
@@ -72,9 +74,15 @@ export function validateShopifySalesStatus(value: unknown, store: ShopifySalesSt
     invalid('Shopify sales identity did not match the selected store and read-only source. No new snapshot was used.');
   }
   if (typeof value.configured !== 'boolean' || typeof value.connected !== 'boolean' || typeof value.status !== 'string' ||
-      typeof value.apiVersion !== 'string' || value.orderWindowDays !== 60 || !Array.isArray(value.scopes) ||
+      typeof value.apiVersion !== 'string' || !(value.orderWindowDays === 60 || value.orderWindowDays === null) || !Array.isArray(value.scopes) ||
       !value.scopes.every(scope => typeof scope === 'string') || (value.canSync !== undefined && typeof value.canSync !== 'boolean') ||
       (value.shopId !== undefined && typeof value.shopId !== 'string') || !record(value.sync)) invalid();
+  // Top-level scopes are saved native grants, not merchantApp.scopes (requested configuration).
+  // A disconnected historical snapshot can retain its granted window without proving current access.
+  const nativeScopes = parseShopifyScopes(value.scopes);
+  if ((value.connected && !nativeScopes) || (value.orderWindowDays === null && !nativeScopes?.includes('read_all_orders')) ||
+      (value.orderHistory !== undefined && value.orderHistory !== (value.orderWindowDays === null ? 'all-available' : 'last-60-days')) ||
+      (value.orderWriteRequested !== undefined && typeof value.orderWriteRequested !== 'boolean')) invalid();
   const sync = value.sync;
   if (typeof sync.state !== 'string' || !(sync.lastSyncedAt === null || timestamp(sync.lastSyncedAt)) ||
       !count(sync.products) || !count(sync.orders) || !optionalTimestamp(sync.lastSuccessAt) ||
@@ -97,7 +105,8 @@ export function validateShopifySales(value: unknown, store: ShopifySalesStore): 
     invalid('Shopify sales identity did not match the selected store and read-only source. No new snapshot was used.');
   }
   const coverage = value.coverage, summary = value.summary;
-  if (!record(coverage) || coverage.windowDays !== 60 || coverage.maxOrders !== 1000 || coverage.fullHistory !== false ||
+  if (!record(coverage) || coverage.windowDays !== value.orderWindowDays || coverage.maxOrders !== 1000 ||
+      typeof coverage.fullHistory !== 'boolean' || coverage.fullHistory && coverage.windowDays !== null ||
       typeof coverage.partial !== 'boolean' || !Array.isArray(value.items) || value.items.length > 1000 ||
       !record(summary) || !countFields.every(key => count(summary[key])) || !Array.isArray(summary.currencies)) invalid();
   const ids = new Set<string>();

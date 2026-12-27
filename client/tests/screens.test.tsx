@@ -92,7 +92,7 @@ test('Help excludes customer dunning while retaining cancellation, refunds and S
   assert.match(html, /Customer failed-renewal payment recovery and dunning are not offered on either plan/);
   assert.match(html, /cancel future renewals/); assert.match(html, /Refund requests are contact-only/); assert.match(html, /refunds remain owner-issued/);
   assert.match(html, /Mulch SaaS membership billing through Whop remains available separately/);
-  assert.match(html, /Verify your email before signing in/); assert.match(html, /store-created Shopify app/); assert.match(html, /read_products\/read_orders/); assert.match(html, /Never send a secret in chat/);
+  assert.match(html, /Verify your email before signing in/); assert.match(html, /store-created Shopify app/); assert.match(html, /read_products, read_orders, write_orders, read_all_orders/); assert.match(html, /Never send a secret in chat/);
   const premiumGuide = guides.find(guide => guide.title === 'Standard versus Premium');
   assert.ok(premiumGuide); assert.doesNotMatch(premiumGuide.text, /recovery|dunning/i);
   const draftsGuide = guides.find(guide => guide.title === 'Configuration and activation');

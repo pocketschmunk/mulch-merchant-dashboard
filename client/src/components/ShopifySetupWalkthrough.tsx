@@ -8,6 +8,7 @@ import { SHOPIFY_WALKTHROUGH_HASH, readWalkthroughProgress, shopifyWalkthroughSt
 import type { ShopifyWalkthroughStep, ShopifyWizardPage } from '../lib/shopify-walkthrough';
 import { SHOPIFY_WALKTHROUGH_SCREENSHOTS } from '../lib/shopify-walkthrough-images';
 import { Badge, Field, Notice } from './UI';
+import { shopifyOrderAccessDescription } from '../lib/shopify-access';
 
 type App = NonNullable<ShopifyStatus['merchantApp']>;
 export interface ShopifyWizardControls {
@@ -151,6 +152,7 @@ export function ShopifyWalkthroughDialog({ app, status, shopDomain, storeId = ''
         {isWizard && step.id === 'connect-shopify' && connectionControls()}
         {isWizard && step.id === 'sync-snapshots' && <>
           <div className="row wrap"><button type="button" className="button" disabled={busy || !onRefresh} onClick={onRefresh}>Refresh status</button><button type="button" className="button primary" data-shopify-sync="true" disabled={!onSync || !validConnection || !canSyncShopify(boundStatus, busy)} onClick={onSync}>Sync now</button></div>
+          <Notice>Order data access: {shopifyOrderAccessDescription(boundStatus)}</Notice>
           {boundStatus && <div className="readiness-list" aria-label="Current server sync evidence"><div className="data-row"><span>Sync state</span><span>{boundStatus.sync.state}</span></div><div className="data-row"><span>Last synced at</span><span>{boundStatus.sync.lastSyncedAt ?? 'Never synced'}</span></div><div className="data-row"><span>Product snapshots</span><span>{boundStatus.sync.products}</span></div><div className="data-row"><span>Order snapshots</span><span>{boundStatus.sync.orders}</span></div>{boundStatus.sync.truncated === true && <Notice>Coverage is partial; this is not a complete import.</Notice>}{boundStatus.sync.message && <Notice>{boundStatus.sync.message}</Notice>}</div>}
         </>}
         {isWizard && step.id === 'connect-payments' && hasPayments && paymentsContent}

@@ -1,4 +1,5 @@
 import type { ShopifyStatus } from '../types';
+import { SHOPIFY_HISTORY_SETUP, SHOPIFY_PROTECTED_DATA_APPROVAL, SHOPIFY_PROTECTED_DATA_PATH, shopifyProtectedDataSelection, validShopifyGrantedScopes } from './shopify-access';
 
 export interface ShopifyWalkthroughStep {
   id: string;
@@ -57,6 +58,7 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
       id: 'release-app', stage: 'App', title: 'Release the version with the required permissions',
       paragraphs: [
         'Set the required access scopes to the displayed scopes only, with no optional scopes. Use Shopify API 2026-10, then select Release for this version.',
+        SHOPIFY_HISTORY_SETUP,
         ...(app.scopes.includes('write_orders') ? [
           'Shopify may report write_orders without read_orders because write_orders includes read_orders. The additional order permission allows the separate completion controller to record verified external paid checkouts using Shopify inventory policy and leaving fulfillment to Shopify. Granting it does not activate customer payments or prove an order has been recorded.',
         ] : [
@@ -64,18 +66,18 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
         ]),
       ],
       fields: ['scopes'],
-      tip: 'Do not add optional, older-order or unrelated write permissions. Releasing a version is not Shopify connection verification.',
+      tip: 'Use the displayed requested scopes, including read_all_orders when shown. Do not add unrelated permissions. Releasing a version is not Shopify connection verification or historical-access proof.',
     }, {
       id: 'customer-data-access', stage: 'App', title: 'Request Shopify order-data access',
       paragraphs: [
-        'In this same app’s Dev Dashboard, open Settings → Customer data use. If your dashboard groups requests under Settings → Access requests, open Protected customer data access → Manage.',
-        'Select Level 1: Customer data. Shopify treats order records as protected customer data even when Mulch imports only order references, sales totals and statuses, without customer names or contact details.',
-        'For this product/order snapshot import, Level 2 fields are not needed: First and last name, Email, Phone number (default and billing), and Address (shipping and billing). Do not request those fields unless a separately reviewed feature explicitly requires them.',
-        'Select Request access. Selected is not approval. Complete any required data-protection details truthfully, save or submit as Shopify directs, and wait until access is granted before syncing orders.',
+        `In this same app, open ${SHOPIFY_PROTECTED_DATA_PATH}.`,
+        'Shopify treats order records as protected customer data even when Mulch imports only order references, sales totals and statuses, without customer names or contact details.',
+        shopifyProtectedDataSelection(app.scopes.includes('write_orders')),
+        SHOPIFY_PROTECTED_DATA_APPROVAL,
         'Request access while configuring this app, then continue connection and storefront setup below while approval is pending. Keep this same dedicated app and its credentials. A released version and granted API scopes do not replace protected customer data approval.',
       ],
       tip: 'This is a separate Shopify data-access approval, not an additional API scope. This guide does not submit a request, confirm approval or activate payments.',
-      screenshot: { label: 'Shopify customer-data access', caption: 'Keep Level 1: Customer data selected, use Request access, and confirm approval. Selected alone is not granted access; Level 2 fields are not required for this snapshot import.' },
+      screenshot: { label: 'Shopify customer-data access', caption: 'Use Request access for the needed data. Full paid-order writeback needs Customer data, Name, Address and Email, not Phone. Selected alone is not granted access.' },
     }, {
       id: 'app-credentials', stage: 'App',
       title: app.saved ? 'Reuse this app’s saved credentials' : 'Enter this app’s distinct credentials',
@@ -102,16 +104,16 @@ export function shopifyWalkthroughSteps(app: NonNullable<ShopifyStatus['merchant
           ? 'After entering both distinct app credentials in the existing connection form, select Connect Shopify.'
           : 'Use this store’s existing connection form and select Connect Shopify or Reconnect Shopify as shown. This connection mode does not require creating a merchant app or entering app credentials in this guide.',
       'Approve Shopify OAuth for this same store in this tab, then return to Mulch and refresh the server status. A return to Mulch or a URL message alone does not confirm connection.',
-      'Check that the current server evidence reports a configured, connected authorization for this shop with exactly the required granted permissions. If access is pending, revoked, uninstalled, redacted or requires reauthorization, it is not verified.',
+      'Check that the current server evidence reports a configured, connected authorization for this shop with the required base permissions and no unrelated scopes. Missing optional read_all_orders does not invalidate an existing connection. If access is pending, revoked, uninstalled, redacted or requires reauthorization, it is not verified.',
     ],
     action: 'connection', verification: 'connection',
     tip: 'This guide cannot enable a disabled connection button or bypass server checks. Shopify authorization does not activate payments or native Shopify checkout.',
   }, {
     id: 'sync-snapshots', stage: 'Connection', title: 'Import your store data',
     paragraphs: [
-      'Select Sync now only after connection is verified. Check the server sync evidence and the imported product and recent-order snapshots below.',
-      'A successful current import needs a complete server-reported sync, a last-synced timestamp and no truncated coverage. Partial, running or failed imports are not verified complete snapshots.',
-      ...(app ? ['Order imports also require Shopify-approved Level 1: Customer data access for this same app, requested during initial configuration. Wait for that approval before selecting Sync now. If access is still pending, do not create a new app or replace working credentials.'] : []),
+      'Select Sync now only after connection is verified. Check the server sync evidence and the imported product and order snapshots below.',
+      'A successful current bounded import needs a completed server-reported sync, a last-synced timestamp and no truncated coverage. Imports include at most 1,000 orders and may be partial. Even a successful import with read_all_orders is not proof that complete history was imported.',
+      ...(app ? ['Order imports also require approved Customer data access for this same app, requested during initial configuration. Full paid-order writeback additionally needs granted Name, Address and Email fields, not Phone. Wait for that approval before selecting Sync now. If access is still pending, do not create a new app or replace working credentials.'] : []),
       'Products and orders publish together. A failed order import can leave both snapshot counts at zero on a first sync even when Shopify can return products.',
       'These snapshots do not contribute to Mulch-verified collected revenue, paid-order counts or fees. Shopify-reported sales appear separately on Home and Analytics. No order writes, payment activation or fulfillment verification are performed by this snapshot import.',
     ],
@@ -230,8 +232,9 @@ export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']
       'Select Create version and set Embedded app OFF.',
       'Paste the App URL, Callback / redirect URL and access scopes below.',
       'Set Shopify API 2026-10, then select Release.',
-      'In this app, open Settings → Customer data use (or Access requests → Protected customer data access → Manage). Select Level 1: Customer data and Request access.',
-      'Leave the Level 2 fields (name, email, phone, address) unticked. Continue setup below while Shopify reviews the request.',
+      `Open ${SHOPIFY_PROTECTED_DATA_PATH}.`,
+      shopifyProtectedDataSelection(app.scopes.includes('write_orders')),
+      'Select Request access once for the needed data during app setup. Continue connection and storefront setup while the request is pending; wait for granted access before importing orders or full paid-order writeback.',
     ],
     fields: ['applicationUrl', 'callbackUrl', 'scopes'],
   });
@@ -265,9 +268,10 @@ export function shopifyWizardPages(app: NonNullable<ShopifyStatus['merchantApp']
   }, {
     id: 'sync-snapshots', stage: 'Sync snapshots', title: 'Import products and orders',
     paragraphs: [], steps: [
-      ...(app ? ['Wait for Shopify to approve the Level 1: Customer data request made during initial setup.'] : []),
+      ...(app ? ['Wait for Shopify to grant the Customer data access requested during initial setup. Full paid-order writeback also requires approved Name, Address and Email, not Phone.'] : []),
       'After Shopify connection is verified, select Sync now below.',
       'Check the sync status, last-synced timestamp and imported product and order snapshots below.',
+      'Check the actual granted scopes and order-access window below. Imports are bounded to 1,000 orders, may be partial and do not guarantee complete history.',
     ],
     action: 'sync', verification: 'sync', taskIds: ['sync-snapshots'],
   }, {
@@ -393,23 +397,11 @@ export function writeWalkthroughProgress(storage: Pick<Storage, 'setItem'> | nul
   } catch { return false; }
 }
 
-function exactRequiredScopes(scopes: unknown): scopes is string[] {
-  if (!Array.isArray(scopes) || !scopes.every(scope => typeof scope === 'string') || new Set(scopes).size !== scopes.length) return false;
-  return scopes.includes('read_products') &&
-    (scopes.length === 2 && scopes.includes('read_orders') ||
-      scopes.includes('write_orders') && (scopes.length === 2 || scopes.length === 3 && scopes.includes('read_orders')));
-}
-
 function verifiedConnection(status: ShopifyStatus | null): status is ShopifyStatus {
   if (!status || status.configured !== true || status.connected !== true || status.status !== 'connected' ||
       typeof status.shopDomain !== 'string' || status.shopDomain !== status.shopDomain.trim() || !SHOP_DOMAIN.test(status.shopDomain) ||
       status.merchantApp?.enabled === true && status.merchantApp.ready !== true) return false;
-  const required = status.merchantApp?.scopes ?? (status.orderWriteRequested === true
-    ? ['read_products', 'read_orders', 'write_orders'] : ['read_products', 'read_orders']);
-  if (!exactRequiredScopes(required) || !exactRequiredScopes(status.scopes) ||
-      status.orderWriteRequested === true && !required.includes('write_orders')) return false;
-  // write_orders implies read_orders; never accept duplicates or additional scopes.
-  return required.includes('write_orders') === status.scopes.includes('write_orders');
+  return validShopifyGrantedScopes(status);
 }
 
 /** Display evidence only, never access authority. The caller must bind status to its selected store/domain. */

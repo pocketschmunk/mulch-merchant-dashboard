@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { Readable } from 'node:stream';
 import { createShopify } from '../src/shopify.js';
 import { Models } from '../src/models.js';
-import { TEST_SHOP, SCOPES, opaque, digest, decryptToken } from '../src/shopify-security.js';
+import { TEST_SHOP, SCOPES, REQUESTED_SCOPES, opaque, digest, decryptToken } from '../src/shopify-security.js';
 import { decryptPrivacyExport, suppressionHash } from '../src/shopify-privacy.js';
 
 // Never infer permission from a database name. This suite opens no connection
@@ -29,8 +29,9 @@ test('Shopify adapter PostgreSQL: explicitly authorized isolated DB and native m
   let oauthCalls = 0; let refreshCalls = 0; let productCap = false; let productPage = 0; let afterExchange; let duringProducts;
   let nullFinancialStatus = false;
   let graphqlCalls = 0;
+  let historyGrant = false;
   const key = Buffer.from(fixture.MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY, 'base64');
-  const shopData = () => ({ shop: { id: 'gid://shopify/Shop/123', myshopifyDomain: TEST_SHOP }, currentAppInstallation: { accessScopes: (failScope ? ['read_products'] : SCOPES).map(handle => ({ handle })) } });
+  const shopData = () => ({ shop: { id: 'gid://shopify/Shop/123', myshopifyDomain: TEST_SHOP }, currentAppInstallation: { accessScopes: (failScope ? ['read_products'] : historyGrant ? REQUESTED_SCOPES : SCOPES).map(handle => ({ handle })) } });
   const transport = {
     oauth: async (shop, body) => {
       assert.equal(shop, TEST_SHOP); assert.equal(body.client_id, fixture.MULCH_SHOPIFY_CLIENT_ID); oauthCalls++;
@@ -38,7 +39,7 @@ test('Shopify adapter PostgreSQL: explicitly authorized isolated DB and native m
       if (body.grant_type === 'refresh_token') { refreshCalls++; assert.equal(body.refresh_token.startsWith('fixture-refresh-'), true); assert.equal('expiring' in body, false); }
       else { assert.equal(body.expiring, '1'); assert.equal(body.code, 'fixture-code'); }
       if (afterExchange) await afterExchange();
-      return { access_token: `fixture-access-${oauthCalls}`, refresh_token: `fixture-refresh-${oauthCalls}`, expires_in: 3600, refresh_token_expires_in: 7776000, scope: SCOPES.join(',') };
+      return { access_token: `fixture-access-${oauthCalls}`, refresh_token: `fixture-refresh-${oauthCalls}`, expires_in: 3600, refresh_token_expires_in: 7776000, scope: (historyGrant ? REQUESTED_SCOPES : SCOPES).join(',') };
     },
     graphql: async ({ shop, accessToken, query, variables, apiVersion }) => {
       assert.equal(shop, TEST_SHOP); assert.equal(apiVersion, '2026-10'); assert.equal(accessToken.startsWith('fixture-access-'), true);
@@ -167,6 +168,20 @@ test('Shopify adapter PostgreSQL: explicitly authorized isolated DB and native m
       await pool.query("UPDATE mulch_shopify_connections SET access_expires_at=now()-interval '1 second' WHERE store_id=$1", [storeId]);
       assert.equal((await adapter.sync(session, row)).sync.state, 'completed'); assert.equal(refreshCalls, 1);
       assert.notEqual((await pool.query('SELECT refresh_ciphertext FROM mulch_shopify_connections WHERE store_id=$1', [storeId])).rows[0].refresh_ciphertext, old.refresh_ciphertext);
+    });
+    await t.test('legacy OAuth callback and rotating refresh retain actual historical grants, never requested-only history', async () => {
+      try {
+        historyGrant = true; await authorize();
+        const status = await adapter.status(row);
+        assert.deepEqual(status.scopes, REQUESTED_SCOPES); assert.equal(status.orderWindowDays, null);
+        assert.equal(status.orderHistory, 'all-available');
+        await pool.query("UPDATE mulch_shopify_connections SET access_expires_at=now()-interval '1 second' WHERE store_id=$1", [storeId]);
+        const result = await adapter.sync(session, row);
+        assert.equal(result.sync.state, 'completed'); assert.equal(result.orderWindowDays, null);
+        assert.deepEqual(result.scopes, REQUESTED_SCOPES);
+        assert.equal((await adapter.sales(row)).source, 'shopify-read-only');
+      } finally { historyGrant = false; await authorize(); }
+      assert.equal((await adapter.status(row)).orderWindowDays, 60);
     });
     await t.test('concurrent sync/uninstall retries cannot acknowledge or resurrect before tombstone commit', async () => {
       let entered; let resume; const waiting = new Promise(resolve => { entered = resolve; }); const paused = new Promise(resolve => { resume = resolve; });

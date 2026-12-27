@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createShopify } from '../src/shopify.js';
 import { createProvider, SHOP_QUERY } from '../src/shopify-provider.js';
-import { shopifyConfiguration, exactShop, TEST_SHOP, SCOPES, encryptToken, decryptToken } from '../src/shopify-security.js';
+import { shopifyConfiguration, exactShop, TEST_SHOP, SCOPES, REQUESTED_SCOPES, encryptToken, decryptToken } from '../src/shopify-security.js';
 import { createMerchantApps, merchantUse } from '../src/shopify-merchant-apps.js';
 
 const fixture = () => ({ APP_ORIGIN: 'https://merchant.example.test', SHOPIFY_MERCHANT_APPS_ENABLED: 'yes', SHOPIFY_SYNC_ENABLED: 'yes',
@@ -42,7 +42,7 @@ test('missing merchant schema gives safe not-ready dashboard status and explicit
   const adapter = createShopify({ env: fixture(), pool: { query: unavailable, connect() { throw new Error('Must not connect'); } }, models: { storeRow() { throw new Error('Must not query paid model here'); } } });
   const status = await adapter.status(row);
   assert.equal(status.configured, false); assert.equal(status.connected, false); assert.equal(status.status, 'not_configured');
-  assert.deepEqual(status.merchantApp, { enabled: true, ready: false, saved: false, applicationUrl: 'https://merchant.example.test', callbackUrl: 'https://merchant.example.test/api/shopify/callback', scopes: SCOPES });
+  assert.deepEqual(status.merchantApp, { enabled: true, ready: false, saved: false, applicationUrl: 'https://merchant.example.test', callbackUrl: 'https://merchant.example.test/api/shopify/callback', scopes: REQUESTED_SCOPES });
   assert.equal(JSON.stringify(status).includes('detail'), false);
   await assert.rejects(adapter.begin({}, row, {}), error => error.status === 503 && error.code === 'shopify_merchant_apps_unavailable');
   assert.equal(queries, 2);

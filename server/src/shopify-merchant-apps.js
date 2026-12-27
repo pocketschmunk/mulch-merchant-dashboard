@@ -1,5 +1,5 @@
 import { fail } from './security.js';
-import { SCOPES, encryptToken, decryptToken } from './shopify-security.js';
+import { REQUESTED_SCOPES, encryptToken, decryptToken } from './shopify-security.js';
 
 const unavailable = () => fail('shopify_merchant_apps_unavailable', 'Merchant-created Shopify apps require configured infrastructure and the explicit merchant-app schema.', 503);
 const invalid = () => fail('shopify_app_credentials_invalid', 'Supply both a valid Shopify Client ID and Client Secret, or omit both to reconnect the saved app.', 400);
@@ -53,7 +53,7 @@ export function createMerchantApps(pool, config) {
     const saved = Boolean(infrastructureReady && current?.merchant_secret_ciphertext && current?.merchant_client_id && current.status !== 'redacted');
     return { enabled: true, ready: infrastructureReady, saved,
       ...(saved ? { clientId: current.merchant_client_id } : {}),
-      applicationUrl: config.origin || '', callbackUrl: config.callback || '', scopes: [...SCOPES] };
+      applicationUrl: config.origin || '', callbackUrl: config.callback || '', scopes: [...(config.scopes || REQUESTED_SCOPES)] };
   }
   function active(current) {
     if (!current?.active_merchant_generation || !current.merchant_secret_ciphertext || !current.merchant_client_id) {

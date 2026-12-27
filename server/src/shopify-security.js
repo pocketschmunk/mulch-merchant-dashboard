@@ -4,8 +4,12 @@ import { fail } from './security.js';
 export const API_VERSION = '2026-10';
 export const SCOPES = Object.freeze(['read_products', 'read_orders']);
 export const PAID_ORDER_SCOPES = Object.freeze([...SCOPES, 'write_orders']);
+// Requested access is not granted access. Historical reads remain optional for
+// existing installations; read_all_orders extends only the core order scopes.
+export const REQUESTED_SCOPES = Object.freeze([...SCOPES, 'read_all_orders']);
+export const REQUESTED_PAID_ORDER_SCOPES = Object.freeze([...PAID_ORDER_SCOPES, 'read_all_orders']);
 const orderWriteConfiguration = env => ({ orderWriteRequested: env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true',
-  scopes: env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true' ? PAID_ORDER_SCOPES : SCOPES });
+  scopes: env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true' ? REQUESTED_PAID_ORDER_SCOPES : REQUESTED_SCOPES });
 export const TEST_SHOP = 'mulch-integration-test.myshopify.com';
 export const digest = value => createHash('sha256').update(value).digest('hex');
 export const opaque = () => randomBytes(32).toString('base64url');

@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AppError, fail } from './security.js';
-import { API_VERSION, SCOPES, PAID_ORDER_SCOPES, exactShop } from './shopify-security.js';
+import { API_VERSION, SCOPES, PAID_ORDER_SCOPES, REQUESTED_SCOPES, REQUESTED_PAID_ORDER_SCOPES, exactShop } from './shopify-security.js';
 
 export const SHOP_QUERY = `query MulchShopIdentity {
   shop { id myshopifyDomain }
@@ -13,7 +13,7 @@ export const PRODUCTS_QUERY = `query MulchProducts($after: String) {
   }
 }`;
 export const ORDERS_QUERY = `query MulchOrders($after: String, $query: String!) {
-  orders(first: 200, after: $after, query: $query, sortKey: CREATED_AT) {
+  orders(first: 200, after: $after, query: $query, sortKey: CREATED_AT, reverse: true) {
     nodes { id name createdAt updatedAt currencyCode displayFinancialStatus displayFulfillmentStatus test cancelledAt
       currentTotalPriceSet { shopMoney { amount currencyCode } }
       currentSubtotalPriceSet { shopMoney { amount currencyCode } }
@@ -31,14 +31,15 @@ const MESSAGES = Object.freeze({
   shopify_provider_unavailable: 'Shopify could not complete this operation. Previous completed snapshots were preserved.',
   shopify_reauthorization_required: 'Shopify authorization must be renewed before syncing.',
   shopify_sync_deadline: 'The bounded Shopify sync deadline was reached. Previous completed snapshots were preserved.',
-  shopify_scope_invalid: 'Shopify must grant exactly read_products and read_orders.',
+  shopify_scope_invalid: 'Shopify must grant read_products and read_orders, with only optional read_all_orders.',
   shopify_identity_invalid: 'Shopify did not verify the exact bound shop identity.',
   shopify_order_outcome_unknown: 'The Shopify order outcome is unknown. Reconcile the original order reference; do not retry creation.',
   shopify_order_rejected: 'Shopify rejected the order without creating it. The original paid checkout requires review.',
   shopify_order_data_access_required: ORDER_DATA_ACCESS_MESSAGE,
 });
 export const PAID_SCOPE_MESSAGE = 'Shopify must grant read_products and write_orders for paid-order recording; write_orders includes read_orders.';
-export function providerFail(code = 'shopify_provider_unavailable', expected) { fail(code, code === 'shopify_scope_invalid' && expected === PAID_ORDER_SCOPES ? PAID_SCOPE_MESSAGE : MESSAGES[code] || MESSAGES.shopify_provider_unavailable, code === 'shopify_provider_unavailable' ? 503 : 409); }
+const paidProfile = expected => expected === PAID_ORDER_SCOPES || expected === REQUESTED_PAID_ORDER_SCOPES;
+export function providerFail(code = 'shopify_provider_unavailable', expected) { fail(code, code === 'shopify_scope_invalid' && paidProfile(expected) ? PAID_SCOPE_MESSAGE : MESSAGES[code] || MESSAGES.shopify_provider_unavailable, code === 'shopify_provider_unavailable' ? 503 : 409); }
 export function safeProviderError(error) {
   const code = error instanceof AppError && Object.hasOwn(MESSAGES, error.code) ? error.code : 'shopify_provider_unavailable';
   return new AppError(code, code === 'shopify_scope_invalid' && error.message === PAID_SCOPE_MESSAGE ? PAID_SCOPE_MESSAGE : MESSAGES[code], code === 'shopify_provider_unavailable' ? 503 : 409);
@@ -221,14 +222,29 @@ export function paidOrderVariables(value) {
   return copied;
 }
 export function grantedScopes(value, expected = SCOPES) {
-  if (expected !== SCOPES && expected !== PAID_ORDER_SCOPES) providerFail('shopify_scope_invalid');
+  // Only server-owned canonical profiles select policy, never caller arrays.
+  if (![SCOPES, PAID_ORDER_SCOPES, REQUESTED_SCOPES, REQUESTED_PAID_ORDER_SCOPES].includes(expected)) providerFail('shopify_scope_invalid');
+  const allowed = paidProfile(expected) ? REQUESTED_PAID_ORDER_SCOPES : REQUESTED_SCOPES;
   const list = typeof value === 'string' ? value.split(',').map(scope => scope.trim()) : value;
-  if (!Array.isArray(list) || new Set(list).size !== list.length || [...list].some(scope => !expected.includes(scope))) providerFail('shopify_scope_invalid', expected);
+  if (!Array.isArray(list) || new Set(list).size !== list.length || [...list].some(scope => !allowed.includes(scope))) providerFail('shopify_scope_invalid', expected);
   // Shopify write_orders includes read_orders, which may be omitted from the
-  // native grant. Preserve returned handles; never allow another write scope.
-  const required = expected === PAID_ORDER_SCOPES ? ['read_products', 'write_orders'] : SCOPES;
+  // native grant. History never substitutes for either required core handle.
+  const required = paidProfile(expected) ? ['read_products', 'write_orders'] : SCOPES;
   if (required.some(scope => !list.includes(scope))) providerFail('shopify_scope_invalid', expected);
-  return expected.filter(scope => list.includes(scope));
+  return allowed.filter(scope => list.includes(scope));
+}
+export function orderHistoryAccess(scopes) {
+  // Malformed/missing/unrelated stored grants cannot imply historical access.
+  try {
+    const profile = Array.isArray(scopes) && scopes.includes('write_orders') ? PAID_ORDER_SCOPES : SCOPES;
+    const historical = grantedScopes(scopes, profile).includes('read_all_orders');
+    return { orderWindowDays: historical ? null : 60, orderHistory: historical ? 'all-available' : 'last-60-days' };
+  } catch { return { orderWindowDays: 60, orderHistory: 'last-60-days' }; }
+}
+export function verifiedTokenPair(pair, identity) {
+  // Both the offline token response and installation identity must corroborate
+  // the extension. Never synthesize it merely because OAuth requested it.
+  return { ...pair, scopes: pair.scopes.filter(scope => scope !== 'read_all_orders' || identity.scopes.includes(scope)) };
 }
 export function tokenPair(value, expected = SCOPES) {
   const token = item => typeof item === 'string' && /^[\x21-\x7e]{1,4096}$/.test(item);
@@ -287,18 +303,19 @@ export function orderRecord(node) {
 export async function snapshot(provider, connection, token, kind, deadline, startedAt) {
   const isOrders = kind === 'orders';
   const query = isOrders ? ORDERS_QUERY : PRODUCTS_QUERY;
-  const cutoff = new Date(startedAt - 60 * 86400000).toISOString();
+  const historical = isOrders && orderHistoryAccess(connection.scopes).orderWindowDays === null;
+  const cutoff = historical ? null : new Date(startedAt - 60 * 86400000).toISOString();
   const upper = new Date(startedAt).toISOString();
   const records = []; const ids = new Set(); const cursors = new Set(); let after = null;
   for (let page = 0; page < 5; page++) {
     remaining(deadline);
-    const data = await provider.read(connection.shop_domain, token, query, { after, ...(isOrders ? { query: `created_at:>=${cutoff} created_at:<=${upper}` } : {}) }, deadline);
+    const data = await provider.read(connection.shop_domain, token, query, { after, ...(isOrders ? { query: `${cutoff ? `created_at:>=${cutoff} ` : ''}created_at:<=${upper}` } : {}) }, deadline);
     const result = data[kind];
     if (!result || !Array.isArray(result.nodes) || result.nodes.length > 200 || typeof result.pageInfo?.hasNextPage !== 'boolean') providerFail();
     for (const node of result.nodes) {
       const record = isOrders ? orderRecord(node) : productRecord(node);
       if (ids.has(record.id)) providerFail();
-      if (isOrders && (Date.parse(record.createdAt) < Date.parse(cutoff) || Date.parse(record.createdAt) > startedAt)) providerFail();
+      if (isOrders && ((cutoff && Date.parse(record.createdAt) < Date.parse(cutoff)) || Date.parse(record.createdAt) > startedAt)) providerFail();
       ids.add(record.id); records.push(record);
     }
     if (!result.pageInfo.hasNextPage) return { records, truncated: false };

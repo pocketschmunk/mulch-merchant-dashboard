@@ -73,15 +73,16 @@ test('five stable primary pages group all 21 legacy task IDs exactly once', () =
   assert.doesNotMatch(JSON.stringify(pages), /https?:\/\/|clientSecret|encryptedSecret|completedTasks/);
 });
 
-test('first page orders app configuration and early Level 1 request, connection, then single-line checkout script', () => {
+test('first page orders app configuration and early protected-data request, connection, then single-line checkout script', () => {
   assert.deepEqual(pages[0].steps, []);
   assert.deepEqual(pages[0].sections?.map(section => section.id), ['app-configuration', 'shopify-connection', 'storefront-connector']);
   const [configuration, connection, storefront] = pages[0].sections!;
   assert.deepEqual(configuration.fields, ['applicationUrl', 'callbackUrl', 'scopes']);
   assert.equal(connection.fields, undefined);
   assert.deepEqual(storefront.fields, ['checkoutScript']);
-  assert.match(configuration.steps.join(' '), /Settings → Customer data use.*Level 1: Customer data and Request access/);
-  assert.match(configuration.steps.join(' '), /Leave the Level 2 fields \(name, email, phone, address\) unticked/);
+  assert.match(configuration.steps.join(' '), /Dev Dashboard → Apps → same app → Settings → Access requests → Protected customer data access → Manage/);
+  assert.match(configuration.steps.join(' '), /select Customer data.*Select Request access once/);
+  assert.match(configuration.steps.join(' '), /Full paid-order writeback separately needs approved Customer data, Name, Address and Email, not Phone/);
   assert.match(connection.steps.join(' '), /same app.*Settings → Credentials.*distinct Client ID and Client Secret/);
   assert.match(connection.steps.join(' '), /Shopify access for this store in this same tab.*Refresh status below/);
   const instructions = storefront.steps.join(' ');
@@ -252,8 +253,8 @@ test('initial stage renders configuration copies and early request before connec
     assert.equal(copy.split(label).length - 1, 1, label);
   }
   assert.equal(copy.split('Copy Checkout script').length - 1, 1);
-  for (const phrase of ['Embedded app OFF', 'Shopify API 2026-10', 'select Release', 'Level 1: Customer data',
-    'Request access', 'Level 2 fields', 'Refresh status below', 'Copy the checkout script below']) assert.ok(copy.includes(phrase), phrase);
+  for (const phrase of ['Embedded app OFF', 'Shopify API 2026-10', 'select Release', 'select Customer data',
+    'Request access', 'Name, Address and Email, not Phone', 'Refresh status below', 'Copy the checkout script below']) assert.ok(copy.includes(phrase), phrase);
   assert.ok(copy.indexOf('Request access') < copy.indexOf('Settings → Credentials'));
   assert.ok(copy.indexOf('Refresh status below') < copy.indexOf('Copy the checkout script below'));
   assert.match(primary, /checkout-loader\.js\?store=123e4567-e89b-42d3-a456-426614174000&amp;shop=wizard-fixture\.myshopify\.com/);
@@ -341,7 +342,7 @@ test('primary and contextual copy avoid dashboard bouncing and keep separate app
     assert.doesNotMatch(copy, /Open Payments|Return to (?:Mulch )?Payments|In Payments|settings in Payments|Shopify settings page|return to Request Shopify order-data access/i);
   }
   const syncText = text(render(1));
-  for (const phrase of ['Wait for Shopify to approve the Level 1: Customer data request made during initial setup',
+  for (const phrase of ['Wait for Shopify to grant the Customer data access requested during initial setup',
     'select Sync now below', 'Products and orders publish together']) assert.ok(syncText.includes(phrase), phrase);
   assert.doesNotMatch(syncText, /Dev Dashboard|Settings → Customer data use|Request access|Download.*ZIP/);
   const paymentText = text(render(2));

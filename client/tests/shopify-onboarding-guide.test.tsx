@@ -77,7 +77,8 @@ test('configuration pages copy the exact server-provided URLs and required scope
   assert.match(html, />Copy App URL</);
   assert.match(html, />Copy Callback \/ redirect URL</);
   assert.match(dialog('app-version'), /Embedded app OFF/);
-  for (const scopes of [['read_products', 'read_orders'], ['read_products', 'read_orders', 'write_orders']]) {
+  for (const scopes of [['read_products', 'read_orders'], ['read_products', 'read_orders', 'read_all_orders'],
+    ['read_products', 'read_orders', 'write_orders', 'read_all_orders']]) {
     const page = dialog('release-app', { ...status, merchantApp: { ...app, scopes } });
     assert.ok(page.includes(`value="${scopes.join(', ')}"`));
     assert.match(page, /no optional scopes/);
@@ -89,11 +90,12 @@ test('configuration pages copy the exact server-provided URLs and required scope
 
 test('order-data approval is a distinct instruction, not a claimed server verification', () => {
   const html = dialog('customer-data-access', { ...status, connected: true, status: 'connected' });
-  for (const phrase of ['Request Shopify order-data access', 'Settings → Customer data use', 'Level 1: Customer data',
-    'Request access', 'Selected is not approval', 'Level 2 fields are not needed', 'wait until access is granted']) assert.ok(textOf(html).includes(phrase), phrase);
+  for (const phrase of ['Request Shopify order-data access', 'Dev Dashboard → Apps → same app → Settings → Access requests → Protected customer data access → Manage', 'select Customer data',
+    'Request access', 'Selected is not approval', 'Name, Address and Email, not Phone', 'wait until access is granted']) assert.ok(textOf(html).includes(phrase), phrase);
   assert.match(html, /Screenshot coming soon/);
   assert.doesNotMatch(html, /Server confirms Shopify connection|Server confirms read-only sync|data:image/);
-  assert.match(panel(), /Before importing orders, this same Shopify app also needs approved Level 1: Customer data access/);
+  assert.match(panel(), /Before importing orders, this same Shopify app also needs approved Customer data access/);
+  assert.doesNotMatch(html + panel(), /Level 2 fields are not needed|Leave the Level 2 fields/);
 });
 
 test('technical pages without supplied images retain intentional screenshot placeholders', () => {

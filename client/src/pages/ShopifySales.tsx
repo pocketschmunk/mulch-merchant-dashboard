@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Store } from '../types';
 import type { Requester } from '../lib/api';
 import { Badge, Empty, Loading, Metric, Notice, Panel } from '../components/UI';
+import { shopifyOrderAccessDescription } from '../lib/shopify-access';
 import {
   createShopifySalesScope, hasShopifySalesImport, invalidateShopifySalesScope, matchesShopifySalesScope,
   runShopifySales, salesAmount, salesLastSuccess, salesMoney, salesSyncError, shopifySalesPage,
@@ -68,7 +69,7 @@ export function ShopifySalesPanel({ store, sales, busy = false, stopped = false,
     <Panel title="Shopify sales · read-only" action={<button type="button" className="button small" disabled={busy || stopped} onClick={onRefresh}>{busy ? 'Refreshing Shopify sales…' : 'Refresh Shopify sales'}</button>}>
       <p><strong>{store.shopDomain}</strong></p>
       <p className="muted">Reported by Shopify, not settled Whop cash, a Mulch fee or a processor deduction. These read-only imports are separate from the Mulch fee ledger; no records are added to that ledger and no currency is converted to USD.</p>
-      <Notice>Coverage: rolling 60-day order-creation window, up to 1,000 imported orders. Older orders and payments on orders created outside this window are not included. This is not a lifetime sales report.</Notice>
+      <Notice>Order data access: {shopifyOrderAccessDescription(snapshot)} Totals describe only saved imported orders, not a complete lifetime sales report.</Notice>
       {identityMismatch && <Notice error>Shopify sales identity did not match this store. No snapshot is displayed.</Notice>}
       {syncError && <Notice error>{syncError} Previously saved data, if shown, is not evidence that this refresh succeeded.</Notice>}
       {message && !syncError && <Notice>{message}</Notice>}
@@ -79,7 +80,7 @@ export function ShopifySalesPanel({ store, sales, busy = false, stopped = false,
         <div className="data-row"><span>Last successful sync</span>{lastSuccess ? <time dateTime={lastSuccess}>{lastSuccess}</time> : <span>Never successfully imported / Refresh required</span>}</div>
       </div>
       {snapshot && !connected && <Notice error>Shopify is disconnected or authorization is unavailable. Any saved sales are historical snapshots, not a live connection. Connect or reconnect in Shopify settings.</Notice>}
-      {partial && <Notice>Partial coverage: the bounded import may not contain every eligible order within the 60-day window. These totals describe only the saved imported snapshot.</Notice>}
+      {partial && <Notice>Partial coverage: the bounded import may not contain every eligible order within the granted date range. These totals describe only the saved imported snapshot.</Notice>}
       {snapshot?.sync.message && snapshot.sync.message !== syncError && <Notice>{snapshot.sync.message}</Notice>}
       {(!connected || !imported) && <div className="row wrap"><a className="button primary" href="/dashboard/settings/shopify">{connected ? 'Open Shopify connection settings' : 'Connect Shopify'}</a></div>}
       {busy && <Loading text="Loading Shopify server sales evidence…" />}

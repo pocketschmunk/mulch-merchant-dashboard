@@ -107,8 +107,8 @@ test('new and saved merchant apps request customer-data access between release a
     assert.equal(current[index].stage, 'App');
     assert.equal(current[index].screenshot?.label, 'Shopify customer-data access');
     const copy = text([current[index]]);
-    assert.match(copy, /Settings\s*(?:→|>)\s*Customer data use|Settings\s*(?:→|>)\s*Access requests\s*(?:→|>)\s*Protected customer data access\s*(?:→|>)\s*Manage/);
-    assert.match(copy, /Level 1\s*:\s*Customer data/);
+    assert.match(copy, /Dev Dashboard → Apps → same app → Settings → Access requests → Protected customer data access → Manage/);
+    assert.match(copy, /select Customer data/);
     assert.match(copy, /Request access/);
     assert.match(copy, /Selected.{0,80}(?:not|does not).{0,40}approv/i);
     assert.match(copy, /wait.{0,160}grant/i);
@@ -117,18 +117,17 @@ test('new and saved merchant apps request customer-data access between release a
   assert.ok(!shopifyWalkthroughSteps(null).some(step => step.id === 'customer-data-access'));
 });
 
-test('order-data approval keeps snapshot access minimal without new scopes or replacement credentials', () => {
+test('order-data approval distinguishes no-PII snapshots from full paid-writeback fields without replacement credentials', () => {
   for (const saved of [false, true]) {
     const current = shopifyWalkthroughSteps({ ...app, saved });
     const step = byId('customer-data-access', current);
     const copy = text([step]);
-    for (const label of ['Level 2', 'First and last name', 'Email', 'Phone number', 'Address']) {
+    for (const label of ['Customer data', 'Name', 'Email', 'Phone', 'Address']) {
       assert.ok(copy.includes(label), label);
     }
-    assert.match(copy, /Phone number\s*\(default and billing\)/);
-    assert.match(copy, /Address\s*\(shipping and billing\)/);
-    assert.match(copy, /(?:not needed|not required|do not request).{0,180}(?:snapshot|product|order)|(?:snapshot|product|order).{0,180}(?:not needed|not required|do not request)/i);
-    assert.match(copy, /(?:separately|separate).{0,80}review.{0,80}feature|feature.{0,80}(?:separately|separate).{0,80}review/i);
+    assert.match(copy, /no customer names, addresses, emails or phone fields are imported/);
+    assert.match(copy, /Full paid-order writeback separately needs approved Customer data, Name, Address and Email, not Phone/);
+    assert.doesNotMatch(copy, /Level 2 fields are not needed|First and last name|Phone number/);
     assert.match(copy, /not.{0,40}(?:new|additional).{0,20}API scope/i);
     assert.match(copy, /keep.{0,40}same.{0,30}app|(?:do not|no need to|does not require).{0,50}(?:recreate|re-create|replacement|replace|new app)/i);
     assert.match(copy, /keep.{0,80}same.{0,80}credentials|(?:do not|no need to|does not require).{0,100}(?:replace|replacement|new).{0,30}credentials/i);

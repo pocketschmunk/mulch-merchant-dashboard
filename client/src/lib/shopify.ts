@@ -1,6 +1,7 @@
 import type { ShopifyOrder, ShopifyProduct, ShopifySnapshots, ShopifyStatus, Store } from '../types';
 import type { Requester } from './api';
 import { describeError, storePath } from './api';
+import { parseShopifyScopes, validShopifyGrantedScopes } from './shopify-access';
 
 export const SHOPIFY_DISPLAY_LIMIT = 50;
 type ShopifyStore = Pick<Store, 'id' | 'shopDomain'>;
@@ -62,19 +63,20 @@ export function safeShopifyOAuthUrl(value: unknown, shopDomain: string, expected
     if (expected.protocol !== 'https:' || expected.origin !== expectedOrigin || expected.username || expected.password ||
         callback.protocol !== 'https:' || callback.origin !== expected.origin || callback.username || callback.password ||
         callback.pathname !== '/api/shopify/callback' || callback.search || callback.hash) return null;
-    // Exact set, no subsets/duplicates/arbitrary write scopes. A URL/query flag
+    // Strict base set plus optional history, no duplicates/arbitrary scopes. A URL/query flag
     // cannot opt in; only an explicit boolean from the server begin response can.
     const scope = url.searchParams.get('scope');
-    const expectedScopes = orderWriteRequested === true ? ['read_products', 'read_orders', 'write_orders'] : ['read_products', 'read_orders'];
-    const suppliedScopes = scope?.split(',');
-    if (!suppliedScopes || suppliedScopes.length !== expectedScopes.length || new Set(suppliedScopes).size !== expectedScopes.length
-      || expectedScopes.some(item => !suppliedScopes.includes(item))) return null;
+    const suppliedScopes = parseShopifyScopes(scope?.split(','));
+    // Requests include explicit read_orders; native grants are matched separately with write implication.
+    if (!suppliedScopes || !suppliedScopes.includes('read_orders') ||
+      suppliedScopes.includes('write_orders') !== (orderWriteRequested === true)) return null;
     return value; // Continue to the exact trusted server URL; never construct a checkout fallback.
   } catch { return null; }
 }
 
 export function canSyncShopify(status: ShopifyStatus | null, busy = false): boolean {
   return !!status && status.configured && status.connected && status.status === 'connected' && !busy &&
+    validShopifyGrantedScopes(status) &&
     !(status.merchantApp?.enabled === true && !status.merchantApp.ready) &&
     !['running', 'syncing', 'in_progress', 'pending', 'queued'].includes(status.sync.state);
 }

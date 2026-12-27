@@ -44,7 +44,8 @@ export interface Order {
 // Shopify imports are read-only provider snapshots, never fee-ledger payment evidence.
 export interface ShopifyStatus {
   configured: boolean; connected: boolean; status: string; shopDomain: string; shopId?: string;
-  apiVersion: string; scopes: string[]; orderWindowDays: 60;
+  apiVersion: string; scopes: string[]; orderWindowDays: 60 | null;
+  orderHistory?: 'all-available' | 'last-60-days';
   orderWriteRequested?: boolean;
   merchantApp?: {
     enabled: boolean; ready: boolean; saved: boolean; clientId?: string;

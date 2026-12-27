@@ -356,6 +356,33 @@ test('helper prepares exactly four public extension files and preserves linked c
   await absent(path.join(f.options.output, 'shopify.app.toml'));
   assert.deepEqual(await fs.readdir(f.directory), ['extensions', 'shopify.app.toml']);
 });
+test('historical order scope is accepted only as an extension and never rewrites the existing merchant app', async t => {
+  for (const scopes of [
+    'read_products,read_orders,write_orders',
+    'read_products,read_orders,write_orders,read_all_orders',
+    'read_all_orders, write_orders,read_products,read_orders',
+  ]) {
+    const config = linkedConfig({ scopes });
+    const f = await fixture(t, config);
+    verifyAppConfig(config, CLIENT);
+    await prepareMerchantEmbed(f.options);
+    assert.equal(await fs.readFile(f.appConfig, 'utf8'), config);
+    assert.equal(await fs.readFile(path.join(f.existing, 'keep.txt'), 'utf8'), 'KEEP_EXISTING_SOURCE\n');
+    assert.deepEqual(await listFiles(f.options.output), ['assets/mulch-checkout-embed.css', 'assets/mulch-checkout-embed.js', 'blocks/mulch-checkout.liquid', 'shopify.extension.toml']);
+  }
+});
+test('historical scope cannot substitute for core scopes or allow duplicates and unrelated permissions', () => {
+  for (const scopes of [
+    'read_all_orders',
+    'read_products,read_all_orders',
+    'read_products,read_orders,read_all_orders',
+    'read_orders,write_orders,read_all_orders',
+    'read_products,read_orders,write_orders,read_all_orders,read_all_orders',
+    'read_products,read_orders,write_orders,read_all_orders,write_themes',
+    'read_products,read_orders,write_orders,read_all_orders,write_customers',
+    'read_products,read_orders,write_orders,read_all_orders,',
+  ]) assert.throws(() => verifyAppConfig(linkedConfig({ scopes }), CLIENT), /current API scopes/);
+});
 test('helper rejects existing output files/directories/symlinks and never modifies them', async t => {
   for (const kind of ['directory', 'file', 'symlink']) await t.test(kind, async t => {
     const f = await fixture(t);

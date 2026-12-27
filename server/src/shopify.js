@@ -1,7 +1,7 @@
 import { randomUUID, createHmac } from 'node:crypto';
 import { AppError, fail, uuid } from './security.js';
 import { API_VERSION, SCOPES, PAID_ORDER_SCOPES, digest, opaque, validOpaque, exactShop, shopifyConfiguration, requireConfigured, validateOAuth, parseOAuth, encryptToken, decryptToken, signedWebhook } from './shopify-security.js';
-import { createProvider, SHOP_QUERY, tokenPair, grantedScopes, shopIdentity, snapshot, remaining, providerFail, safeProviderError, paidOrderVariables, PAID_SCOPE_MESSAGE, ORDER_DATA_ACCESS_MESSAGE } from './shopify-provider.js';
+import { createProvider, SHOP_QUERY, tokenPair, grantedScopes, orderHistoryAccess, verifiedTokenPair, shopIdentity, snapshot, remaining, providerFail, safeProviderError, paidOrderVariables, PAID_SCOPE_MESSAGE, ORDER_DATA_ACCESS_MESSAGE } from './shopify-provider.js';
 import { paidOrderBinding, assertPaidOrderBinding } from './shopify-paid-order-access.js';
 import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purgeShopPrivacy } from './shopify-privacy.js';
 import { createMerchantApps, merchantUse } from './shopify-merchant-apps.js';
@@ -15,6 +15,7 @@ const safeMessages = new Set([
   'Shopify authorization must be renewed before syncing.',
   'The bounded Shopify sync deadline was reached. Previous completed snapshots were preserved.',
   'Shopify must grant exactly read_products and read_orders.',
+  'Shopify must grant read_products and read_orders, with only optional read_all_orders.',
   PAID_SCOPE_MESSAGE,
   ORDER_DATA_ACCESS_MESSAGE,
   'Shopify did not verify the exact bound shop identity.',
@@ -94,6 +95,9 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
   }
   function view(row, current, ready = config.configured) {
     const connected = Boolean(ready && (!merchant || current?.merchant_secret_ciphertext) && current?.status === 'connected' && current.access_ciphertext && current.refresh_ciphertext && new Date(current.refresh_expires_at).getTime() > Date.now());
+    let actualScopes = [];
+    try { actualScopes = grantedScopes(current?.scopes, scopes); }
+    catch { /* Missing or out-of-policy grants imply no granted history. */ }
     const stale = current?.sync_state === 'running' && new Date(current.sync_started_at).getTime() + 30000 < Date.now();
     let status = current?.status || 'unconnected';
     if (!ready) status = 'not_configured';
@@ -103,7 +107,9 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       ...(merchant ? { merchantApp: { ...merchant.metadata(current, ready), scopes: [...scopes] } } : {}),
       ...(current?.shop_id ? { shopId: current.shop_id } : {}), apiVersion: API_VERSION,
       ...(config.orderWriteRequested ? { orderWriteRequested: true } : {}),
-      scopes: current?.scopes?.length ? current.scopes.filter(scope => scopes.includes(scope)) : [...scopes], orderWindowDays: 60,
+      // The app configuration advertises requested scopes; top-level scopes and
+      // history metadata describe only the actual saved native grant.
+      scopes: actualScopes, ...orderHistoryAccess(actualScopes),
       sync: { state: stale ? 'error' : current?.sync_state || 'never', lastSyncedAt: iso(current?.last_synced_at), products: current?.product_count || 0, orders: current?.order_count || 0,
         truncated: current?.truncated === true, ...(message ? { message } : {}) } };
   }
@@ -200,7 +206,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
           const existing = await client.query('SELECT store_id,owner_id FROM mulch_shopify_connections WHERE shop_id=$1', [identity.id]);
           if (existing.rows.some(item => item.store_id !== state.store_id || item.owner_id !== bound.userId)) fail('shopify_binding_invalid', 'This Shopify identity is already bound to another store.', 409);
           await savePair(client, { ...current, active_merchant_generation: state.generation,
-            merchant_client_id: state.client_id, merchant_secret_ciphertext: state.secret_ciphertext }, pair, identity.id);
+            merchant_client_id: state.client_id, merchant_secret_ciphertext: state.secret_ciphertext }, verifiedTokenPair(pair, identity), identity.id);
           await merchant.retire(client, state.store_id, state.generation);
         });
         return { storeId: state.store_id };
@@ -250,7 +256,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
           // protects against cross-store/domain rebinding.
           const existing = await client.query('SELECT store_id,owner_id FROM mulch_shopify_connections WHERE shop_id=$1', [identity.id]);
           if (existing.rows.some(item => item.store_id !== state.store_id || item.owner_id !== bound.userId)) fail('shopify_binding_invalid', 'This Shopify identity is already bound to another store.', 409);
-          await savePair(client, current, pair, identity.id);
+          await savePair(client, current, verifiedTokenPair(pair, identity), identity.id);
         });
         return { storeId: state.store_id };
       } catch (error) {
@@ -278,14 +284,16 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
     const identity = shopIdentity(await appProvider.read(current.shop_domain, pair.access, SHOP_QUERY, {}, deadline), current.shop_domain, scopes);
     if (checkoutAuthorize) await checkoutCheck();
     if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
+    const verifiedPair = verifiedTokenPair(pair, identity);
     await tx(client, async () => {
       if (checkoutAuthorize) await checkoutCheck(client, true);
       else await authorized(client, session, current.store_id, current.shop_domain, true);
       const latest = await connection(client, current.store_id);
       if (latest.status !== 'connected' || latest.generation !== current.generation) providerFail('shopify_reauthorization_required');
-      remaining(deadline); await savePair(client, current, pair);
+      remaining(deadline); await savePair(client, current, verifiedPair);
       if (checkoutAuthorize) await checkoutCheck(client, true);
     });
+    current.scopes = verifiedPair.scopes;
     if (checkoutAuthorize) await checkoutCheck();
     if (verification) verification.identity = identity;
     return pair.access;
@@ -482,6 +490,10 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       await tx(client, () => authorized(client, session, row.id, shop, true));
       const current = await connection(client, row.id);
       if (!current || current.owner_id !== session.user.id || current.shop_domain !== shop || current.status !== 'connected') providerFail('shopify_reauthorization_required');
+      // Dashboard freshness must not initiate historical ingestion or replace a
+      // manually selected historical snapshot with a recent-only one. Owners
+      // explicitly choose Settings Sync now for this bounded historical read.
+      if (minimumIntervalMs > 0 && orderHistoryAccess(current.scopes).orderWindowDays === null) return view(row, current);
       const age = Date.now() - new Date(current.last_synced_at).getTime();
       // Only the internal dashboard refresh chooses a minimum interval. This
       // cache check is inside the same lock and AFTER real paid/session checks.
@@ -496,6 +508,14 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
         const appProvider = activeProvider(current);
         const identity = shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop, scopes);
         if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
+        const verifiedScopes = verifiedTokenPair({ scopes: current.scopes }, identity).scopes;
+        if (current.scopes.includes('read_all_orders') && !verifiedScopes.includes('read_all_orders')) {
+          await tx(client, async () => {
+            await authorized(client, session, row.id, shop, true); remaining(deadline);
+            await client.query("UPDATE mulch_shopify_connections SET scopes=$2,updated_at=now() WHERE store_id=$1 AND generation=$3 AND status='connected'", [row.id, verifiedScopes, current.generation]);
+          });
+        }
+        current.scopes = verifiedScopes;
         const products = await snapshot(appProvider, current, token, 'products', deadline, startedAt);
         const orders = await snapshot(appProvider, current, token, 'orders', deadline, startedAt);
         const truncated = products.truncated || orders.truncated; const snapshotId = randomUUID();

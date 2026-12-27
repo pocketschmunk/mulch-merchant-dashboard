@@ -59,7 +59,8 @@ test('merchant guide follows the store-created, released, nonembedded app model 
   }
   assert.match(html, /confirm it belongs to this store’s organization/);
   assert.match(html, /does not automatically install storefront scripts, write production orders or activate customer payments/);
-  assert.doesNotMatch(html, /write_orders|read_all_orders|read_customers|write_products|target="_blank"/);
+  assert.match(html, /Existing working connections without read_all_orders remain valid/);
+  assert.doesNotMatch(html, /write_orders|read_customers|write_products|target="_blank"/);
 });
 
 test('onboarding requires the selected store’s dedicated app without reusing checkout or sandbox credentials', () => {
@@ -76,7 +77,7 @@ test('server-reported incompatible app scopes offer fresh authorization without 
   const current = { ...status, status: 'reauthorization_required', sync: { ...status.sync, state: 'error', message: 'Shopify must grant exactly read_products and read_orders.' } };
   const html = render(current);
   assert.match(html, /This app does not match the required read-only permissions/);
-  assert.match(html, /enter both of its credentials and start a fresh authorization/);
+  assert.match(html, /Update this same dedicated app with the displayed requested scopes and reconnect using its saved credentials/);
   assert.match(html, /Do not remove permissions from an existing checkout or sandbox app/);
   assert.doesNotMatch(render(status), /This app does not match the required read-only permissions/);
   assert.equal(canConnectShopify(current, store.shopDomain, blank), false);

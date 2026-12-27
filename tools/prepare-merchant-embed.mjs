@@ -111,7 +111,12 @@ export function verifyAppConfig(source, clientId) {
   const redirects = stringArray(values.get('auth.redirect_urls'));
   if (redirects.length !== 1 || redirects[0] !== CALLBACK_URL) fail('Linked app must allow only the exact dashboard callback');
   const actualScopes = stringValue(values.get('access_scopes.scopes')).split(',').map(value => value.trim());
-  if (actualScopes.length !== scopes.length || new Set(actualScopes).size !== scopes.length || actualScopes.some(value => !scopes.includes(value))) fail('Linked app must have only the current API scopes');
+  // Historical access extends, rather than replaces, the existing order scopes.
+  // Keep already-linked three-scope merchant apps usable without rewriting them.
+  const allowedScopes = [...scopes, 'read_all_orders'];
+  if (new Set(actualScopes).size !== actualScopes.length ||
+      !scopes.every(value => actualScopes.includes(value)) ||
+      actualScopes.some(value => !allowedScopes.includes(value))) fail('Linked app must have only the current API scopes');
   if (values.has('access_scopes.optional_scopes') && stringArray(values.get('access_scopes.optional_scopes')).length !== 0) fail('Optional scopes are not supported');
   if (values.has('access_scopes.use_legacy_install_flow') && values.get('access_scopes.use_legacy_install_flow') !== 'false') fail('Legacy install flow is not supported');
   if (stringValue(values.get('webhooks.api_version')) !== API_VERSION) fail('Linked app must retain the current webhook API version');

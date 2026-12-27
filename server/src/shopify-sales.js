@@ -1,7 +1,8 @@
 import { AppError } from './security.js';
+import { SCOPES, PAID_ORDER_SCOPES } from './shopify-security.js';
+import { grantedScopes, orderHistoryAccess } from './shopify-provider.js';
 
 const MAX_ORDERS = 1000;
-const WINDOW_DAYS = 60;
 const SOURCE = 'shopify-read-only';
 const MONEY_FIELDS = [
   ['currentTotal', 'currentTotalPrice'], ['subtotal', 'currentSubtotalPrice'],
@@ -27,8 +28,11 @@ function timestamp(value) {
 }
 function currency(value) { if (typeof value !== 'string' || !/^[A-Z]{3}$/.test(value)) invalid(); return value; }
 function scopes(value) {
-  if (!Array.isArray(value) || value.length > 2 || new Set(value).size !== value.length || value.some(scope => !['read_products', 'read_orders'].includes(scope))) invalid();
-  return value.map(scope => scope);
+  if (!Array.isArray(value)) invalid();
+  // No grant is valid for a not-yet-connected status. Otherwise retain only
+  // canonical complete native profiles, including write_orders' implied read.
+  if (value.length === 0) return [];
+  return grantedScopes(value, value.includes('write_orders') ? PAID_ORDER_SCOPES : SCOPES);
 }
 function gid(value, type) {
   if (typeof value !== 'string' || !new RegExp(`^gid://shopify/${type}/[0-9]{1,32}$`).test(value)) invalid();
@@ -75,11 +79,14 @@ function average(received, payments, code) {
 
 function statusProjection(snapshot) {
   record(snapshot); record(snapshot.sync);
-  if (snapshot.orderWindowDays !== WINDOW_DAYS) invalid();
+  const granted = scopes(snapshot.scopes);
+  const history = orderHistoryAccess(granted);
+  if (snapshot.orderWindowDays !== history.orderWindowDays
+    || (Object.hasOwn(snapshot, 'orderHistory') && snapshot.orderHistory !== history.orderHistory)) invalid();
   const result = {
     configured: boolean(snapshot.configured), connected: boolean(snapshot.connected),
     status: text(snapshot.status, 40), shopDomain: text(snapshot.shopDomain, 253),
-    apiVersion: text(snapshot.apiVersion, 20), scopes: scopes(snapshot.scopes), orderWindowDays: WINDOW_DAYS,
+    apiVersion: text(snapshot.apiVersion, 20), scopes: granted, ...history,
     sync: {
       state: text(snapshot.sync.state, 40),
       lastSyncedAt: snapshot.sync.lastSyncedAt === null ? null : timestamp(snapshot.sync.lastSyncedAt),
@@ -174,7 +181,9 @@ export function summarizeShopifySales(snapshot, storeId) {
       summary.currencies = [...groups.keys()].sort().map(code => currencySummary(code, groups.get(code)));
     }
     result.storeId = id; result.source = SOURCE;
-    result.coverage = { windowDays: WINDOW_DAYS, maxOrders: MAX_ORDERS, fullHistory: false, partial: result.sync.truncated === true || result.sync.state === 'partial' };
+    // fullHistory describes the granted selection window, never an unlimited
+    // import or Mulch-collected revenue. The cap and truncation remain explicit.
+    result.coverage = { windowDays: result.orderWindowDays, maxOrders: MAX_ORDERS, fullHistory: result.orderWindowDays === null, partial: result.sync.truncated === true || result.sync.state === 'partial' };
     result.items = items; result.summary = summary;
     return result;
   } catch {

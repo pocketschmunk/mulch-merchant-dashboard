@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { createShopify } from '../src/shopify.js';
 import { Models } from '../src/models.js';
-import { SCOPES, opaque, digest, decryptToken, shopifyConfiguration } from '../src/shopify-security.js';
+import { SCOPES, REQUESTED_SCOPES, opaque, digest, decryptToken, shopifyConfiguration } from '../src/shopify-security.js';
 import { merchantUse } from '../src/shopify-merchant-apps.js';
 import { decryptPrivacyExport } from '../src/shopify-privacy.js';
 
@@ -24,6 +24,8 @@ test('merchant-created app connector: isolated PostgreSQL and injected fixture t
   const appC = { clientId: 'fixture-client-app-C-0000', clientSecret: 'fixture-private-app-C-secret-0000' };
   const knownApps = new Map([appA, appB, appC].map(app => [app.clientId, app.clientSecret]));
   const calls = []; let failure; let afterExchange; let duringProducts; let identityCalls = 0;
+  let tokenScopes = SCOPES; let nativeScopes = SCOPES; let historicalOrder = false;
+  const orderQueries = [];
   const transport = {
     async oauth(shop, body) {
       assert.equal(body.client_secret, knownApps.get(body.client_id)); assert.ok(tenants.some(row => row.shop_domain === shop));
@@ -32,14 +34,17 @@ test('merchant-created app connector: isolated PostgreSQL and injected fixture t
       if (body.grant_type) assert.ok(body.refresh_token.startsWith(`fixture-refresh-${body.client_id}-`));
       else { assert.equal(body.expiring, '1'); assert.equal(body.code, 'fixture-code'); }
       if (afterExchange) await afterExchange();
-      return { access_token: `fixture-access-${body.client_id}-${calls.length}`, refresh_token: `fixture-refresh-${body.client_id}-${calls.length}`, expires_in: 3600, refresh_token_expires_in: 7776000, scope: failure === 'scope' ? 'read_products' : SCOPES.join(',') };
+      return { access_token: `fixture-access-${body.client_id}-${calls.length}`, refresh_token: `fixture-refresh-${body.client_id}-${calls.length}`, expires_in: 3600, refresh_token_expires_in: 7776000, scope: failure === 'scope' ? 'read_products' : tokenScopes.join(',') };
     },
-    async graphql({ shop, accessToken, query, apiVersion }) {
+    async graphql({ shop, accessToken, query, variables, apiVersion }) {
       assert.equal(apiVersion, '2026-10'); assert.ok(accessToken.startsWith('fixture-access-'));
       const row = tenants.find(item => item.shop_domain === shop); assert.ok(row);
-      if (query.includes('MulchShopIdentity')) { identityCalls++; return { data: { shop: { id: failure === 'identity' ? 'gid://shopify/Shop/999999' : row.shopId, myshopifyDomain: shop }, currentAppInstallation: { accessScopes: SCOPES.map(handle => ({ handle })) } } }; }
+      if (query.includes('MulchShopIdentity')) { identityCalls++; return { data: { shop: { id: failure === 'identity' ? 'gid://shopify/Shop/999999' : row.shopId, myshopifyDomain: shop }, currentAppInstallation: { accessScopes: nativeScopes.map(handle => ({ handle })) } } }; }
       if (query.includes('MulchProducts')) { if (duringProducts) await duringProducts(); return { data: { products: { nodes: [{ id: 'gid://shopify/Product/1', title: 'Fixture', handle: 'fixture', status: 'ACTIVE', updatedAt: new Date().toISOString() }], pageInfo: { hasNextPage: false, endCursor: null } } } }; }
-      if (query.includes('MulchOrders')) return { data: { orders: { nodes: [{ id: 'gid://shopify/Order/456', name: '#fixture', createdAt: new Date(Date.now() - 10000).toISOString(), updatedAt: new Date().toISOString(), currencyCode: 'USD', displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED', currentTotalPriceSet: { shopMoney: { amount: '12.34', currencyCode: 'USD' } }, currentSubtotalPriceSet: { shopMoney: { amount: '11.00', currencyCode: 'USD' } }, currentTotalTaxSet: { shopMoney: { amount: '1.34', currencyCode: 'USD' } } }], pageInfo: { hasNextPage: false, endCursor: null } } } };
+      if (query.includes('MulchOrders')) {
+        orderQueries.push(variables.query);
+        return { data: { orders: { nodes: [{ id: 'gid://shopify/Order/456', name: '#fixture', createdAt: new Date(Date.now() - (historicalOrder ? 90 * 86400000 : 10000)).toISOString(), updatedAt: new Date().toISOString(), currencyCode: 'USD', displayFinancialStatus: 'PAID', displayFulfillmentStatus: 'UNFULFILLED', currentTotalPriceSet: { shopMoney: { amount: '12.34', currencyCode: 'USD' } }, currentSubtotalPriceSet: { shopMoney: { amount: '11.00', currencyCode: 'USD' } }, currentTotalTaxSet: { shopMoney: { amount: '1.34', currencyCode: 'USD' } } }], pageInfo: { hasNextPage: false, endCursor: null } } } };
+      }
       throw new Error('Unexpected fixture query');
     },
   };
@@ -76,6 +81,8 @@ test('merchant-created app connector: isolated PostgreSQL and injected fixture t
       const sql = await readFile(new URL('../migrations/004_merchant_shopify_apps.sql', import.meta.url), 'utf8'); await pool.query(sql); await pool.query(sql);
       const status = await adapter.status(a); assert.equal(status.merchantApp.ready, true); assert.equal(status.merchantApp.saved, false); assert.equal(status.connected, false);
       assert.equal(status.merchantApp.applicationUrl, env.APP_ORIGIN); assert.equal(status.merchantApp.callbackUrl, `${env.APP_ORIGIN}/api/shopify/callback`);
+      assert.deepEqual(status.merchantApp.scopes, REQUESTED_SCOPES);
+      assert.deepEqual(status.scopes, []); assert.equal(status.orderWindowDays, 60);
       await assert.rejects(begin(a), error => error.code === 'shopify_reauthorization_required');
       for (const credentials of [{ clientId: appA.clientId }, { clientSecret: appA.clientSecret }, { clientId: appA.clientId, clientSecret: '' }, { clientId: appA.clientId, clientSecret: env.MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY }]) await assert.rejects(begin(a, credentials), error => error.code === 'shopify_app_credentials_invalid');
       assert.equal(await current(a), undefined);
@@ -132,6 +139,39 @@ test('merchant-created app connector: isolated PostgreSQL and injected fixture t
       await assert.rejects(pool.query('UPDATE mulch_shopify_app_bindings SET owner_id=$1 WHERE client_id=$2', [b.owner_id, appA.clientId]), error => error.code === '23514');
       await assert.rejects(begin(b, appA), error => error.code === 'shopify_app_binding_invalid');
       await authorize(b, appB); assert.equal((await adapter.status(b)).merchantApp.clientId, appB.clientId);
+    });
+    await t.test('verified history grant supports manual historical sync and refresh without unattended ingestion; removed extension falls back safely', async () => {
+      try {
+        tokenScopes = REQUESTED_SCOPES; nativeScopes = REQUESTED_SCOPES;
+        await authorize(b, appB);
+        assert.deepEqual((await current(b)).scopes, REQUESTED_SCOPES);
+        assert.equal((await adapter.status(b)).orderWindowDays, null);
+        assert.equal((await adapter.status(b)).orderHistory, 'all-available');
+        let before = orderQueries.length;
+        assert.equal((await adapter.refreshSales(b.session, b)).sync.state, 'never');
+        assert.equal(orderQueries.length, before);
+        historicalOrder = true;
+        const result = await adapter.sync(b.session, b);
+        assert.equal(result.sync.state, 'completed'); assert.equal(result.sync.orders, 1);
+        assert.match(orderQueries.at(-1), /^created_at:<=/); assert.doesNotMatch(orderQueries.at(-1), /created_at:>=/);
+        const sales = await adapter.sales(b);
+        assert.equal(sales.source, 'shopify-read-only'); assert.equal(sales.orderWindowDays, null);
+        assert.equal(sales.items[0].mulchPaymentVerified, false); assert.equal(sales.coverage.maxOrders, 1000);
+        before = orderQueries.length;
+        await pool.query("UPDATE mulch_shopify_connections SET last_synced_at=now()-interval '2 minutes' WHERE store_id=$1", [b.id]);
+        await adapter.refreshSales(b.session, b); assert.equal(orderQueries.length, before);
+        await pool.query("UPDATE mulch_shopify_connections SET access_expires_at=now()-interval '1 second' WHERE store_id=$1", [b.id]);
+        assert.equal((await adapter.sync(b.session, b)).orderWindowDays, null);
+        assert.equal(calls.at(-1).grant, 'refresh_token');
+        historicalOrder = false; nativeScopes = SCOPES;
+        const recent = await adapter.sync(b.session, b);
+        assert.equal(recent.connected, true); assert.equal(recent.orderWindowDays, 60);
+        assert.match(orderQueries.at(-1), /^created_at:>=.+ created_at:<=/);
+        await authorize(b, appB); // Requested/token-only history is not a grant.
+        assert.deepEqual((await current(b)).scopes, SCOPES);
+        assert.equal((await adapter.status(b)).orderWindowDays, 60);
+        assert.equal((await adapter.sales(b)).coverage.fullHistory, false);
+      } finally { tokenScopes = SCOPES; nativeScopes = SCOPES; historicalOrder = false; }
     });
     await t.test('replaced pending states are superseded and wiped; failures after exchange preserve all active tokens and snapshots', async () => {
       await adapter.sync(a.session, a); const old = await current(a); const oldItems = (await adapter.orders(a)).items;

@@ -7,6 +7,7 @@ import { canConnectShopify, canSyncShopify, isCurrentShopifyOperation, loadShopi
 import type { ShopifyAppCredentials, ShopifyOperationScope, ShopifyView } from '../lib/shopify';
 import { Badge, Empty, Field, Loading, Metric, Notice, Panel } from '../components/UI';
 import { openShopifyWalkthrough, ShopifySetupWalkthrough } from '../components/ShopifySetupWalkthrough';
+import { SHOPIFY_PROTECTED_DATA_APPROVAL, SHOPIFY_PROTECTED_DATA_PATH, shopifyOrderAccessDescription, shopifyProtectedDataSelection, validShopifyGrantedScopes } from '../lib/shopify-access';
 
 type Operation = 'loading' | 'syncing' | 'connecting' | null;
 
@@ -54,18 +55,15 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   const paidOrders = status?.orderWriteRequested === true;
   const scopeError = [
     'Shopify must grant exactly read_products and read_orders.',
+    'Shopify must grant read_products and read_orders, with only optional read_all_orders.',
     'Shopify must grant exactly read_products, read_orders and write_orders for paid-order recording.',
     'Shopify must grant read_products and write_orders for paid-order recording; write_orders includes read_orders.',
   ].includes(status?.sync.message ?? '');
-  const acceptedScopeSets = paidOrders
-    ? [['read_products', 'write_orders'], ['read_products', 'read_orders', 'write_orders']]
-    : [['read_products', 'read_orders']];
   const validGrantedConnection = status?.connected === true && status.status === 'connected'
-    && acceptedScopeSets.some(scopes => status.scopes.length === scopes.length
-      && new Set(status.scopes).size === scopes.length && scopes.every(scope => status.scopes.includes(scope)));
+    && validShopifyGrantedScopes(status);
   const restoredAuthorization = scopeError && validGrantedConnection;
   const failed = status && ['error', 'failed'].includes(status.sync.state) && !restoredAuthorization;
-  const incompatibleApp = scopeError && !restoredAuthorization;
+  const incompatibleApp = scopeError && !restoredAuthorization || !!status?.connected && !validShopifyGrantedScopes(status);
   const pendingCredentials = status?.status === 'authorization_pending';
   const reusableCredentials = Boolean(app?.saved || pendingCredentials);
   const showCredentials = credentialsOpen || Boolean((wizardOpen || walkthroughOnly) && app && !reusableCredentials);
@@ -112,8 +110,8 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   return <div className="stack">
     <Panel title="Shopify Store Sync" action={<button className="button small" disabled={busy} onClick={onRefresh}>Refresh status</button>}>
       <p><strong>{shopDomain}</strong></p>
-      <p className="muted">Authorize ownership and explicitly import read-only products and recent orders. Authorization does not activate payments or native Shopify checkout.</p>
-      <p className="fine-print">Before importing orders, this same Shopify app also needs approved Level 1: Customer data access. In the app’s Settings → Customer data use, select Request access and wait for approval; Selected or granted API scopes alone are not approval. The popup walkthrough includes this step. Level 2 name, email, phone and address fields are not needed for this snapshot import.</p>
+      <p className="muted">Authorize ownership and explicitly import read-only products and orders within the granted date range. Authorization does not activate payments or native Shopify checkout.</p>
+      <p className="fine-print">Before importing orders, this same Shopify app also needs approved Customer data access. Open {SHOPIFY_PROTECTED_DATA_PATH}. {shopifyProtectedDataSelection(paidOrders)} {SHOPIFY_PROTECTED_DATA_APPROVAL} Keep the existing app and credentials; approval is not confirmed by this screen.</p>
       {status && !status.connected && !revoked && !redacted && <div className="stack">
         <h3>Welcome — let’s set up your store</h3>
         <p>Configure your app, connect Shopify and add the checkout script in the first stage. Continue with imports, payments and store review inside the same walkthrough.</p>
@@ -127,13 +125,14 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
           {status.shopId && <div className="data-row"><span>Provider shop ID</span><span>{status.shopId}</span></div>}
           <div className="data-row"><span>{status.connected ? 'Granted permissions' : 'Requested permissions'}</span><span>{status.scopes.length ? status.scopes.join(', ') : 'None reported'}</span></div>
           <div className="data-row"><span>Shopify API version</span><span>{status.apiVersion || 'Not reported'}</span></div>
-          <div className="data-row"><span>Order import window</span><span>Last {status.orderWindowDays} days · no older-order access requested</span></div>
+          <div className="data-row"><span>Order data access</span><span>{shopifyOrderAccessDescription(status)}</span></div>
+          {validGrantedConnection && !status.scopes.includes('read_all_orders') && <p className="fine-print">Optional historical access is not granted. An existing working connection remains valid for the last 60 days. To extend access, release this same app with read_all_orders and reconnect using its saved credentials.</p>}
         </div>
         {app && !app.ready ? <Notice error>Merchant-created Shopify apps are unavailable: the server has not confirmed required credential infrastructure and database migration readiness. Contact Mulch support before connecting. Credentials cannot be submitted.</Notice>
           : !status.configured && <Notice>Shopify authorization is not configured on the server. Connection and sync are unavailable; no ownership has been verified.</Notice>}
         {revoked && <Notice error>Shopify access has expired, been revoked or the app was uninstalled. Reconnect before requesting another sync.</Notice>}
         {redacted && <Notice error>This Shopify connection was redacted. Authorization and sync are disabled for this binding.</Notice>}
-        {incompatibleApp && <Notice error>{paidOrders ? 'The saved app needs the reviewed paid-order permissions. Update this same dedicated app to read_products, read_orders and write_orders, then reconnect using its saved credentials.' : 'This app does not match the required read-only permissions. Use a separate dedicated app, enter both of its credentials and start a fresh authorization. Do not remove permissions from an existing checkout or sandbox app.'}</Notice>}
+        {incompatibleApp && <Notice error>{paidOrders ? 'The saved app needs the reviewed base paid-order permissions. Update this same dedicated app with the displayed requested scopes, then reconnect using its saved credentials. Missing optional read_all_orders alone does not invalidate a working connection.' : 'This app does not match the required read-only permissions. Update this same dedicated app with the displayed requested scopes and reconnect using its saved credentials. Do not remove permissions from an existing checkout or sandbox app, or recreate a working app merely to request historical access.'}</Notice>}
         {paidOrders && !status.scopes.includes('write_orders') && <Notice>Paid-order recording is awaiting Shopify consent. Release the same dedicated app version with write_orders, then reconnect to approve the additional permission. Customer payments remain separately controlled.</Notice>}
         {status.status === 'authorization_pending' && <Notice>Authorization is pending. Only a fresh server status after the authenticated callback can confirm connection.</Notice>}
       </> : !error && <Loading text="Loading Shopify server evidence…" />}
@@ -150,7 +149,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
         <Metric label="Sync state" value={restoredAuthorization ? 'Awaiting sync' : status.sync.state} note={restoredAuthorization ? 'Connection restored; import not yet verified' : 'Server-reported outcome'} />
         <Metric label="Last synced at" value={status.sync.lastSyncedAt ?? 'Never synced'} />
       </div>
-      {restoredAuthorization && <Notice>Read-only authorization is valid. Select Sync now to verify the product and recent-order import.</Notice>}
+      {restoredAuthorization && <Notice>Read-only authorization is valid. Select Sync now to verify the bounded product and order import.</Notice>}
       {partial && <Notice>Partial sync: the bounded import did not establish a complete snapshot. Counts and rows may cover only part of the eligible records.</Notice>}
       {failed && <Notice error>Shopify sync failed. Previously saved snapshots, if shown, are not evidence of a successful current refresh.</Notice>}
       {status.sync.message && !restoredAuthorization && <Notice error={!!failed}>{status.sync.message}</Notice>}
@@ -167,14 +166,14 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
         </> : <Empty title="Product snapshots not loaded">Connect Shopify to read this store’s saved snapshots. No provider import is performed by opening this screen.</Empty>}
     </Panel>
     <Panel title="Shopify orders · read-only">
-      <p className="muted">Provider-reported order totals and statuses are also available on Analytics → Orders, separately from Mulch-verified payments. Shopify fulfillment status is not verified fulfillment. No customer names, emails, phones or addresses are requested or shown.</p>
+      <p className="muted">Provider-reported order totals and statuses are also available on Analytics → Orders, separately from Mulch-verified payments. Shopify fulfillment status is not verified fulfillment. No customer names, emails, phones or addresses are imported or shown in these read-only snapshots; full paid-order writeback separately requires approved customer fields.</p>
       {view?.ordersError ? <Notice error>Order snapshots unavailable: {view.ordersError}</Notice>
         : view?.orders ? <>
-          {view.orders.truncated && <Notice>Order snapshot coverage is partial within the 60-day window.</Notice>}
+          {view.orders.truncated && <Notice>Order snapshot coverage is partial within the granted date range. Imports are bounded to at most 1,000 orders, not guaranteed complete history.</Notice>}
           {view.orders.message && <Notice>{view.orders.message}</Notice>}
           {view.orders.items.length > SHOPIFY_DISPLAY_LIMIT && <Notice>Showing the first {SHOPIFY_DISPLAY_LIMIT} saved order snapshots here. Analytics → Orders provides pagination through every imported row.</Notice>}
-          {view.orders.items.length ? <ShopifyOrdersTable items={view.orders.items} /> : <Empty title="No Shopify order snapshots">No saved orders were returned for the recent-order window. This is not payment evidence or a claim that the store has no orders. No synthetic orders are included.</Empty>}
-        </> : <Empty title="Order snapshots not loaded">Connect Shopify to read this store’s saved recent-order snapshots. Existing verified fee-ledger records remain separate.</Empty>}
+          {view.orders.items.length ? <ShopifyOrdersTable items={view.orders.items} /> : <Empty title="No Shopify order snapshots">No saved orders were returned for the granted date range. This is not payment evidence or a claim that the store has no orders. No synthetic orders are included.</Empty>}
+        </> : <Empty title="Order snapshots not loaded">Connect Shopify to read this store’s saved order snapshots. Existing verified fee-ledger records remain separate.</Empty>}
     </Panel>
   </div>;
 }

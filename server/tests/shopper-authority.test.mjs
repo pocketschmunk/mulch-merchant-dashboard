@@ -6,7 +6,7 @@ import { createShopperAuthority } from '../src/shopper-authority.js';
 import { createShopify } from '../src/shopify.js';
 import { createMerchantOnboarding } from '../src/merchant-onboarding.js';
 import { merchantCreateBody, MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
-import { SCOPES, PAID_ORDER_SCOPES, TEST_SHOP, shopifyConfiguration, encryptToken, decryptToken } from '../src/shopify-security.js';
+import { SCOPES, PAID_ORDER_SCOPES, REQUESTED_SCOPES, REQUESTED_PAID_ORDER_SCOPES, TEST_SHOP, shopifyConfiguration, encryptToken, decryptToken } from '../src/shopify-security.js';
 import { merchantUse } from '../src/shopify-merchant-apps.js';
 import { SHOP_QUERY, PRODUCTS_QUERY } from '../src/shopify-provider.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from '../src/owner-admin.js';
@@ -533,10 +533,10 @@ test('nearer paid and verification expiry pin genuine checkout below one minute 
 test('withStore/assertCurrent accepts the paid-order policy with either saved and native scope representation', async () => {
   const canonical = ['read_products', 'write_orders'];
   for (const merchantApps of [true, false]) {
-    for (const savedScopes of [canonical, PAID_ORDER_SCOPES]) {
-      for (const nativeScopes of [canonical, PAID_ORDER_SCOPES]) {
+    for (const savedScopes of [canonical, PAID_ORDER_SCOPES, [...canonical, 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
+      for (const nativeScopes of [canonical, PAID_ORDER_SCOPES, [...canonical, 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
         const f = fixture({ enabled: 'true', merchantApps });
-        assert.equal(f.config.scopes, PAID_ORDER_SCOPES);
+        assert.equal(f.config.scopes, REQUESTED_PAID_ORDER_SCOPES);
         f.state.connection.scopes = [...savedScopes]; f.state.nativeScopes = [...nativeScopes];
         const result = await f.authority.withStore(f.row.id, async scope => {
           f.calls.work++;
@@ -558,8 +558,8 @@ test('withStore/assertCurrent accepts the paid-order policy with either saved an
 test('withStore/assertCurrent retains paid-order scope policy after credential refresh without adding implied handles', async () => {
   const canonical = ['read_products', 'write_orders'];
   for (const merchantApps of [true, false]) {
-    for (const refreshedScopes of [canonical, PAID_ORDER_SCOPES]) {
-      for (const nativeScopes of [canonical, PAID_ORDER_SCOPES]) {
+    for (const refreshedScopes of [canonical, PAID_ORDER_SCOPES, [...canonical, 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
+      for (const nativeScopes of [canonical, PAID_ORDER_SCOPES, [...canonical, 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
         const f = fixture({ enabled: 'true', merchantApps, refresh: true });
         f.state.connection.scopes = [...canonical];
         f.state.refreshScopes = [...refreshedScopes]; f.state.nativeScopes = [...nativeScopes];
@@ -568,7 +568,7 @@ test('withStore/assertCurrent retains paid-order scope policy after credential r
           assert.equal((await scope.assertCurrent()).binding.accountId, f.saved.account_id);
         });
         assert.equal(f.calls.work, 1); assert.deepEqual(f.calls.native, ['refresh', 'identity', 'identity']);
-        assert.deepEqual(f.state.connection.scopes, refreshedScopes);
+        assert.deepEqual(f.state.connection.scopes, refreshedScopes.filter(scope => scope !== 'read_all_orders' || nativeScopes.includes(scope)));
         assert.equal(decryptToken(f.config.key, f.state.connection.access_ciphertext, f.row.shop_domain, f.row.id, f.use('access')), 'PRIVATE_ROTATED_ACCESS');
         assert.equal(decryptToken(f.config.key, f.state.connection.refresh_ciphertext, f.row.shop_domain, f.row.id, f.use('refresh')), 'PRIVATE_ROTATED_REFRESH');
         assert.equal(f.state.connection.active_merchant_generation, merchantApps ? 5 : undefined);
@@ -579,7 +579,7 @@ test('withStore/assertCurrent retains paid-order scope policy after credential r
 });
 
 test('paid-order withStore rejects missing required or unexpected saved/native scopes before work', async () => {
-  for (const invalidScopes of [SCOPES, ['write_orders'], [...PAID_ORDER_SCOPES, 'write_products'], [...PAID_ORDER_SCOPES, 'read_all_orders']]) {
+  for (const invalidScopes of [SCOPES, ['write_orders'], [...PAID_ORDER_SCOPES, 'write_products'], [...PAID_ORDER_SCOPES, 'read_customers']]) {
     for (const source of ['saved', 'native']) {
       const f = fixture({ enabled: 'true' });
       if (source === 'saved') f.state.connection.scopes = [...invalidScopes];
@@ -594,7 +594,7 @@ test('paid-order withStore rejects missing required or unexpected saved/native s
 
 test('assertCurrent freshly enforces the pinned paid-order policy when native scopes change after initial identity', async () => {
   const canonical = ['read_products', 'write_orders'];
-  for (const initialScopes of [canonical, PAID_ORDER_SCOPES]) {
+  for (const initialScopes of [canonical, PAID_ORDER_SCOPES, [...canonical, 'read_all_orders'], REQUESTED_PAID_ORDER_SCOPES]) {
     const accepted = fixture({ enabled: 'true' }); accepted.state.nativeScopes = [...initialScopes];
     await accepted.authority.withStore(accepted.row.id, async scope => {
       accepted.env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED = 'false';
@@ -602,7 +602,7 @@ test('assertCurrent freshly enforces the pinned paid-order policy when native sc
       assert.equal((await scope.assertCurrent()).binding.accountId, accepted.saved.account_id);
     });
     assert.deepEqual(accepted.calls.native, ['identity', 'identity']); noShopperMutations(accepted);
-    for (const invalidScopes of [SCOPES, ['write_orders'], [...canonical, 'write_products'], [...canonical, 'read_all_orders']]) {
+    for (const invalidScopes of [SCOPES, ['write_orders'], [...canonical, 'write_products'], [...canonical, 'read_customers']]) {
       const f = fixture({ enabled: 'true' }); f.state.nativeScopes = [...initialScopes];
       await rejects(f.authority.withStore(f.row.id, async scope => {
         f.calls.work++; assert.deepEqual(f.calls.native, ['identity']);
@@ -618,7 +618,7 @@ test('assertCurrent freshly enforces the pinned paid-order policy when native sc
 
 test('default and non-exact paid-order flags keep withStore/assertCurrent strictly read-only', async () => {
   for (const enabled of [undefined, '', 'false', 'yes', 'TRUE', true]) {
-    const initial = fixture({ enabled }); assert.equal(initial.config.scopes, SCOPES);
+    const initial = fixture({ enabled }); assert.equal(initial.config.scopes, REQUESTED_SCOPES);
     initial.state.nativeScopes = [...PAID_ORDER_SCOPES];
     await rejects(initial.authority.withStore(initial.row.id, async () => assert.fail('Read-only policy rejects native writes')), 'shopify_scope_invalid');
     assert.deepEqual(initial.calls.provider, []); noShopperMutations(initial);

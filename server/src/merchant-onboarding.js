@@ -5,6 +5,7 @@ import { AppError, fail, uuid } from './security.js';
 import { merchantWhopConfiguration, createMerchantWhop, merchantCreateBody, merchantEvidence,
   validateMerchantRoot, validateMerchantAccount, merchantWhopLink, MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
+import { NATIVE_CHECKOUT_AUTHORITY_MS } from './checkout-authority-policy.js';
 
 const FRESH_MS = 300000;
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -227,7 +228,7 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
     try {
       await requireReady();
       if (typeof authorize !== 'function') throw new TypeError('Trusted server checkout authorization is required.');
-      let deadline = Math.min(native?.deadline, Date.now() + 24000), saved;
+      let deadline = Math.min(native?.deadline, Date.now() + NATIVE_CHECKOUT_AUTHORITY_MS), saved;
       const immutable = ['store_id', 'owner_id', 'parent_account_id', 'external_id', 'email', 'country', 'store_country',
         'shop_domain', 'shop_id', 'app_origin', 'account_id', 'idempotency_key', 'create_request'];
       const checkCheckout = async () => {
@@ -264,12 +265,17 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
       await checkCheckout();
       // Always validate checkout with fresh provider evidence. Existing dashboard
       // status/paymentBinding retain their explicit cached-evidence semantics.
-      validateMerchantRoot(await provider.root(deadline));
+      // These are independent read-only requests on the already pinned binding.
+      // Start together to retain the same bounded deadline without spending it
+      // on serial provider latency. No result authorizes work until all current
+      // ownership, root, account and verification checks below have passed.
+      const [root, account, profiles] = await Promise.all([
+        provider.root(deadline), provider.account(saved, deadline), provider.verifications(saved, deadline),
+      ]);
+      validateMerchantRoot(root);
       await checkCheckout();
-      const account = await provider.account(saved, deadline);
       validateMerchantAccount(account, saved);
       await checkCheckout();
-      const profiles = await provider.verifications(saved, deadline);
       const evidence = merchantEvidence(account, profiles, saved);
       const current = await checkCheckout();
       const checkedAt = Date.now();

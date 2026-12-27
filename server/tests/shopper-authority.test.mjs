@@ -12,6 +12,8 @@ import { SHOP_QUERY, PRODUCTS_QUERY } from '../src/shopify-provider.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from '../src/owner-admin.js';
 import { AppError } from '../src/security.js';
 import { createEntitlements } from '../src/entitlements.js';
+import { NATIVE_CHECKOUT_AUTHORITY_MS } from '../src/checkout-authority-policy.js';
+import { createShopperCheckout } from '../src/shopper-checkout.js';
 
 const BASE = Date.now();
 let now = BASE;
@@ -22,7 +24,7 @@ test.beforeEach(t => {
   t.mock.method(net.Socket.prototype, 'connect', () => assert.fail('Database/network sockets are forbidden'));
 });
 
-function fixture({ admin = false, merchantApps = true, refresh = false, enabled } = {}) {
+function fixture({ admin = false, merchantApps = true, refresh = false, enabled, shopDomain = TEST_SHOP } = {}) {
   const env = {
     APP_ORIGIN: 'https://merchant.example.test', SHOPIFY_SYNC_ENABLED: 'yes',
     SHOPIFY_ALLOWED_SHOPS: merchantApps ? 'paid-owned' : TEST_SHOP,
@@ -35,7 +37,7 @@ function fixture({ admin = false, merchantApps = true, refresh = false, enabled 
     WHOP_ENVIRONMENT: 'disabled', LIVE_PAYMENT_ACTIVATION_APPROVED: 'false'
   };
   const user = { id: admin ? OWNER_ADMIN_USER_ID : randomUUID(), email: admin ? OWNER_ADMIN_EMAIL : 'owner@example.test' };
-  const row = { id: randomUUID(), owner_id: user.id, shop_domain: TEST_SHOP, country: 'US', consent: true,
+  const row = { id: randomUUID(), owner_id: user.id, shop_domain: shopDomain, country: 'US', consent: true,
     owner_admin_access: admin, active: true, status: 'active',
     verification_expires_at: new Date(BASE + 60000), paid_until: new Date(BASE + 3600000) };
   const native = { shop: row.shop_domain, shopId: 'gid://shopify/Shop/123456', deadline: BASE + 24000 };
@@ -168,7 +170,7 @@ test('public context resolves minimal durable verified owner without merchant se
   const f = fixture();
   const result = await f.authority.context(f.row.id);
   assert.deepEqual(Object.keys(result).sort(), ['deadline', 'row', 'user']);
-  assert.deepEqual(result.user, f.user); assert.equal(result.deadline, BASE + 24000);
+  assert.deepEqual(result.user, f.user); assert.equal(result.deadline, BASE + NATIVE_CHECKOUT_AUTHORITY_MS);
   assert.ok(Object.isFrozen(result) && Object.isFrozen(result.row) && Object.isFrozen(result.user));
   assert.deepEqual(f.calls.access, [f.user]);
   assert.equal(f.calls.sessions, 0); assert.equal(f.calls.connect, 0); assert.deepEqual(f.calls.provider, []); assert.deepEqual(f.calls.native, []);
@@ -223,7 +225,7 @@ test('only exact durable owner admin bypasses billing dates, never consent or ve
   const admin = fixture({ admin: true });
   admin.state.current.paid_until = new Date(BASE - 1); admin.state.current.verification_expires_at = new Date(BASE - 1);
   admin.state.current.active = false;
-  assert.equal((await admin.authority.context(admin.row.id)).deadline, BASE + 24000);
+  assert.equal((await admin.authority.context(admin.row.id)).deadline, BASE + NATIVE_CHECKOUT_AUTHORITY_MS);
   assert.equal((await admin.binding()).expiresAt, BASE + 24000);
   admin.state.current.consent = false; await rejects(admin.authority.context(admin.row.id), 'consent_required');
   admin.state.current.consent = true; admin.state.user.verified = false; await rejects(admin.authority.context(admin.row.id), 'shopper_owner_unverified');
@@ -244,6 +246,52 @@ test('checkout binding reads fresh account/profiles without owner refresh, creat
     parentAccountId: MERCHANT_WHOP_PARENT, accountId: f.saved.account_id, email: f.saved.email, registeredCountry: 'GB', expiresAt: BASE + 24000 });
   assert.ok(Object.isFrozen(result)); assert.doesNotMatch(JSON.stringify(result), /PRIVATE|evidence|create_request|csrf/);
   assert.deepEqual(f.calls.provider, ['root', 'account', 'verifications']); noShopperMutations(f);
+});
+
+test('fresh checkout verification reads start together and never authorize before all reads finish', async () => {
+  const f = fixture();
+  let releaseRoot, rootStarted, completed = false;
+  const gate = new Promise(resolve => { releaseRoot = resolve; });
+  const started = new Promise(resolve => { rootStarted = resolve; });
+  f.state.providerHook = async kind => { if (kind === 'root') { rootStarted(); await gate; } };
+  const pending = f.binding().then(value => { completed = true; return value; });
+  try {
+    await started; await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.calls.provider, ['root', 'account', 'verifications']);
+    assert.equal(completed, false, 'Neither completed child read can authorize before the parent read');
+    assert.equal(f.calls.sessions, 0);
+  } finally { releaseRoot(); }
+  assert.equal((await pending).accountId, f.saved.account_id); noShopperMutations(f);
+});
+
+test('concurrent verification awaits retain current ownership, consent and immutable binding checks', async () => {
+  for (const [mutate, code] of [
+    [f => { f.state.saved.account_id = 'biz_Foreign'; }, 'merchant_whop_binding_changed'],
+    [f => { f.state.user.verified = false; }, 'shopper_owner_unverified'],
+    [f => { f.state.current.consent = false; }, 'consent_required'],
+    [f => { f.state.profiles[0].status = 'pending'; }, 'merchant_whop_not_verified']
+  ]) {
+    const f = fixture(); let release, entered;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    f.state.providerHook = async kind => { if (kind === 'verifications') { entered(); await gate; } };
+    const pending = f.binding(); const rejected = rejects(pending, code);
+    await started; assert.deepEqual(f.calls.provider, ['root', 'account', 'verifications']);
+    mutate(f); release(); await rejected;
+    assert.equal(f.calls.sessions, 0);
+    assert.equal(f.calls.queries.some(({ sql }) => /INSERT|DELETE|UPDATE mulch_merchant/.test(sql)), false);
+  }
+});
+
+test('concurrent provider reads cannot extend the original checkout deadline', async () => {
+  const f = fixture(); let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  f.state.providerHook = async kind => { if (kind === 'verifications') { entered(); await gate; } };
+  const pending = f.binding();
+  const rejected = assert.rejects(pending, error => ['merchant_whop_deadline_expired', 'not_found'].includes(error.code));
+  await started; now = BASE + 24001; release(); await rejected;
+  noShopperMutations(f);
 });
 
 test('fresh explicit null means Whop MOR but never bypasses identity, country, card, controls or action checks', async () => {
@@ -324,8 +372,8 @@ test('Shopify refresh retains encrypted active merchant generation and checks au
     now = BASE;
     const expired = fixture({ refresh: true });
     const before = expired.state.connection.access_ciphertext;
-    if (stage === 'save') expired.state.queryHook = q => { if (q.startsWith('UPDATE mulch_shopify_connections')) now = BASE + 24001; };
-    else expired.state.nativeHook = kind => { if (kind === stage) now = BASE + 24001; };
+    if (stage === 'save') expired.state.queryHook = q => { if (q.startsWith('UPDATE mulch_shopify_connections')) now = BASE + NATIVE_CHECKOUT_AUTHORITY_MS + 1; };
+    else expired.state.nativeHook = kind => { if (kind === stage) now = BASE + NATIVE_CHECKOUT_AUTHORITY_MS + 1; };
     await assert.rejects(expired.nativeWork(async () => { assert.fail('Expired native ownership must not reach work'); }), error => /expired|deadline/.test(error.code));
     if (stage !== 'save') assert.equal(expired.calls.queries.some(({ sql }) => sql.startsWith('UPDATE ')), false, 'Expired provider await cannot publish tokens');
     assert.equal(expired.state.connection.access_ciphertext, before, 'Expired save rolls back publication of the rotating pair');
@@ -342,9 +390,9 @@ test('native scope/generation/revocation changes and expiry after reads/work rej
   ]) { const f = fixture(); mutate(f); await rejects(f.nativeWork(async () => assert.fail('Invalid native connection')), code); }
   for (const stage of ['identity', 'read', 'work']) {
     now = BASE; const f = fixture();
-    if (stage !== 'work') f.state.nativeHook = kind => { if (kind === stage) now = BASE + 24001; };
+    if (stage !== 'work') f.state.nativeHook = kind => { if (kind === stage) now = BASE + NATIVE_CHECKOUT_AUTHORITY_MS + 1; };
     await assert.rejects(f.nativeWork(async native => {
-      if (stage === 'work') { now = BASE + 24001; return 'not-returned'; }
+      if (stage === 'work') { now = BASE + NATIVE_CHECKOUT_AUTHORITY_MS + 1; return 'not-returned'; }
       return native.read(PRODUCTS_QUERY, {});
     }), error => /expired|deadline/.test(error.code));
   }
@@ -369,11 +417,117 @@ test('withStore supplies trusted row/user/native/binding/assertCurrent and reche
     [x => { x.state.current.consent = false; }, 'consent_required'],
     [x => { x.state.durable.shop_domain = 'foreign.myshopify.com'; }, 'shopper_binding_changed'],
     [x => { x.state.saved.account_id = 'biz_Foreign'; }, 'merchant_whop_evidence_invalid'],
-    [x => { now = BASE + 24001; }, 'shopper_authority_expired']
+    [x => { now = BASE + NATIVE_CHECKOUT_AUTHORITY_MS + 1; }, 'shopper_authority_expired']
   ]) {
     now = BASE; const x = fixture();
     await rejects(x.authority.withStore(x.row.id, async scope => { mutate(x); await scope.assertCurrent(); }), code);
   }
+});
+
+test('genuine withStore permits repeated fresh catalog/native/Whop checks beyond 24 seconds within the fixed minute', async () => {
+  assert.equal(NATIVE_CHECKOUT_AUTHORITY_MS, 60000);
+  for (const merchantApps of [true, false]) {
+    for (const enabled of [undefined, 'true']) {
+      now = BASE; const f = fixture({ merchantApps, enabled });
+      const result = await f.authority.withStore(f.row.id, async scope => {
+        assert.equal(scope.native.deadline, BASE + NATIVE_CHECKOUT_AUTHORITY_MS);
+        assert.equal(scope.binding.expiresAt, scope.native.deadline);
+        for (const elapsed of [25000, 39000, 55000]) {
+          now = BASE + elapsed;
+          assert.deepEqual(await scope.native.read(PRODUCTS_QUERY, { after: null }), { products: { nodes: [] } });
+          const current = await scope.assertCurrent();
+          assert.deepEqual(current.user, f.user);
+          assert.equal(current.row.id, f.row.id); assert.equal(current.row.consent, true);
+          assert.equal(current.native.shopId, f.native.shopId);
+          assert.equal(current.binding.accountId, f.saved.account_id);
+          assert.equal(current.binding.expiresAt, BASE + NATIVE_CHECKOUT_AUTHORITY_MS, 'Fresh proofs never restart the original minute');
+          assert.doesNotMatch(JSON.stringify(current), /PRIVATE|ciphertext|csrf|access_token|refresh_token|client_secret/);
+        }
+        return { connected: true };
+      });
+      assert.deepEqual(result, { connected: true });
+      assert.deepEqual(f.calls.native, ['identity', 'read', 'identity', 'read', 'identity', 'read', 'identity']);
+      assert.deepEqual(f.calls.provider, Array(4).fill(['root', 'account', 'verifications']).flat());
+      assert.ok(f.calls.access.length > 4 && f.calls.models.length > 4, 'Every freshness pass retains current billing and durable store reads');
+      assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+      const checkout = createShopperCheckout({ pool: f.pool, models: f.models, authority: f.authority, env: f.env });
+      await rejects(checkout.create(f.row.id, { requestId: randomUUID(),
+        items: [{ variantId: 'gid://shopify/ProductVariant/1', quantity: 1 }],
+        billing: { email: 'buyer@example.test', name: 'Synthetic Buyer', address: {
+          country: 'US', state: 'CA', postal_code: '90210', city: 'Test City', line1: '1 Test Street' } } }), 'shopper_checkout_unavailable');
+      assert.equal(f.env.WHOP_ENVIRONMENT, 'disabled'); assert.equal(f.env.LIVE_PAYMENT_ACTIVATION_APPROVED, 'false');
+      assert.equal(f.calls.queries.some(({ sql }) => /^(INSERT|UPDATE|DELETE)\b/.test(sql)), false, 'Review authority cannot write native, account or payment state');
+    }
+  }
+});
+
+test('unrelated ordinary paid merchants share the same native minute without special identities or financial activation', async () => {
+  const owners = new Set();
+  for (const shopDomain of ['first-merchant.myshopify.com', 'unrelated-merchant.myshopify.com']) {
+    now = BASE; const f = fixture({ shopDomain, merchantApps: true, enabled: 'true' });
+    owners.add(f.user.id); assert.notEqual(f.user.id, OWNER_ADMIN_USER_ID); assert.equal(f.row.owner_admin_access, false);
+    assert.equal(f.env.SHOPIFY_ALLOWED_SHOPS, 'paid-owned');
+    f.state.connection.scopes = ['read_products', 'write_orders']; f.state.nativeScopes = ['read_products', 'write_orders'];
+    await f.authority.withStore(f.row.id, async scope => {
+      assert.equal(scope.native.shop, shopDomain); assert.equal(scope.native.deadline, BASE + 60000);
+      now = BASE + 35000;
+      await scope.native.read(PRODUCTS_QUERY, { after: null });
+      const current = await scope.assertCurrent();
+      assert.equal(current.binding.shopDomain, shopDomain); assert.equal(current.binding.ownerId, f.user.id);
+      assert.equal(current.binding.expiresAt, BASE + 60000);
+    });
+    assert.equal(f.env.WHOP_ENVIRONMENT, 'disabled'); assert.equal(f.env.LIVE_PAYMENT_ACTIVATION_APPROVED, 'false');
+    assert.deepEqual(f.calls.native, ['identity', 'read', 'identity']);
+    assert.deepEqual(f.calls.provider, Array(2).fill(['root', 'account', 'verifications']).flat());
+    assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+    assert.equal(f.calls.queries.some(({ sql }) => /^(INSERT|UPDATE|DELETE)\b/.test(sql)), false);
+  }
+  assert.equal(owners.size, 2);
+});
+
+test('caller or environment policy changes cannot extend genuine checkout authority past 60 seconds', async () => {
+  const f = fixture(); f.state.current.verification_expires_at = new Date(BASE + 120000);
+  f.env.NATIVE_CHECKOUT_AUTHORITY_MS = '300000';
+  const authority = createShopperAuthority({ pool: f.pool, models: f.models, entitlements: f.entitlements,
+    shopify: f.shopify, merchantOnboarding: f.merchantOnboarding, env: f.env, NATIVE_CHECKOUT_AUTHORITY_MS: 300000 });
+  assert.equal((await authority.context(f.row.id)).deadline, BASE + 60000);
+  await rejects(authority.withStore(f.row.id, async scope => {
+    assert.equal(scope.native.deadline, BASE + 60000); assert.equal(scope.binding.expiresAt, BASE + 60000);
+    assert.throws(() => { scope.binding.expiresAt = BASE + 300000; }, TypeError);
+    assert.throws(() => { scope.native.deadline = BASE + 300000; }, TypeError);
+    f.env.NATIVE_CHECKOUT_AUTHORITY_MS = '900000'; f.env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED = 'true';
+    now = BASE + 59000;
+    assert.equal((await scope.assertCurrent()).binding.expiresAt, BASE + 60000);
+    now = BASE + 61000; await scope.assertCurrent();
+    assert.fail('A fresh proof or caller policy cannot restart the fixed minute');
+  }), 'shopper_authority_expired');
+  assert.deepEqual(f.calls.native, ['identity', 'identity']);
+  assert.deepEqual(f.calls.provider, Array(2).fill(['root', 'account', 'verifications']).flat());
+  assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+  assert.equal(f.calls.queries.some(({ sql }) => /^(INSERT|UPDATE|DELETE)\b/.test(sql)), false);
+});
+
+test('nearer paid and verification expiry pin genuine checkout below one minute and current billing denial still wins', async () => {
+  for (const key of ['paid_until', 'verification_expires_at']) {
+    now = BASE; const f = fixture(); f.state.current[key] = new Date(BASE + 30000);
+    await rejects(f.authority.withStore(f.row.id, async scope => {
+      assert.equal(scope.native.deadline, BASE + 30000); assert.equal(scope.binding.expiresAt, BASE + 30000);
+      now = BASE + 25000;
+      assert.equal((await scope.assertCurrent()).binding.expiresAt, BASE + 30000);
+      f.state.current[key] = new Date(BASE + 120000); now = BASE + 30001;
+      await scope.assertCurrent(); assert.fail('A renewed paid proof cannot extend this operation');
+    }), 'shopper_authority_expired');
+    assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+    assert.equal(f.calls.queries.some(({ sql }) => /^(INSERT|UPDATE|DELETE)\b/.test(sql)), false);
+  }
+  now = BASE; const unpaid = fixture();
+  await rejects(unpaid.authority.withStore(unpaid.row.id, async scope => {
+    now = BASE + 25000; unpaid.state.hasAccess = false;
+    await scope.assertCurrent(); assert.fail('The minute budget cannot bypass current owner billing');
+  }), 'subscription_required');
+  assert.deepEqual(unpaid.calls.native, ['identity']);
+  assert.deepEqual(unpaid.calls.provider, ['root', 'account', 'verifications']);
+  assert.equal(unpaid.calls.connect, unpaid.calls.release); noShopperMutations(unpaid);
 });
 
 test('withStore/assertCurrent accepts the paid-order policy with either saved and native scope representation', async () => {

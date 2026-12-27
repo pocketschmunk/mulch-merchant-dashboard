@@ -7,6 +7,7 @@ import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purg
 import { createMerchantApps, merchantUse } from './shopify-merchant-apps.js';
 import { summarizeShopifySales } from './shopify-sales.js';
 import { createCustomerRefundNativeRecorder } from './customer-refunds-provider.js';
+import { NATIVE_CHECKOUT_AUTHORITY_MS } from './checkout-authority-policy.js';
 
 const iso = value => value ? new Date(value).toISOString() : null;
 const safeMessages = new Set([
@@ -325,7 +326,7 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
     if (typeof authorize !== 'function' || typeof work !== 'function') throw new TypeError('Trusted checkout authorization and bounded work are required.');
     uuid(row?.id); uuid(row?.owner_id);
     const shop = exactShop(row.shop_domain, config);
-    let deadline = Date.now() + 24000;
+    let deadline = Date.now() + NATIVE_CHECKOUT_AUTHORITY_MS;
     return locked(shop, async client => {
       let current;
       const assertConnection = latest => {

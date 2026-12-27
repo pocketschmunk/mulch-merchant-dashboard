@@ -3,6 +3,7 @@ import { fail, uuid } from './security.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
 import { SHOP_QUERY, shopIdentity } from './shopify-provider.js';
 import { SCOPES, shopifyConfiguration } from './shopify-security.js';
+import { NATIVE_CHECKOUT_AUTHORITY_MS } from './checkout-authority-policy.js';
 
 const changed = () => fail('shopper_binding_changed', 'The checkout store ownership changed. No mapping was reassigned.', 409);
 const remaining = deadline => {
@@ -67,7 +68,7 @@ export function createShopperAuthority({ pool, models, entitlements, shopify, me
     const latest = await durable(storeId); sameStore({ ...latest, consent: row.consent }, original);
     const currentUser = await verified(user.id);
     if (currentUser.email !== user.email) changed();
-    const deadline = storeDeadline(row, user, Date.now() + 24000);
+    const deadline = storeDeadline(row, user, Date.now() + NATIVE_CHECKOUT_AUTHORITY_MS);
     return Object.freeze({ row: Object.freeze({ ...row }), user, deadline });
   }
   async function withStore(storeId, work) {

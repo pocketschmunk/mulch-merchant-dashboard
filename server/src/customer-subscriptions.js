@@ -241,6 +241,28 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     try { snapshot = openOrderSnapshot(row, settings.PAYLOAD_ENCRYPTION_KEY); } catch { conflict(); }
     return { row, snapshot };
   }
+  function initialCheckoutScope(snapshot) {
+    const config = snapshot.config, pricing = config?.offerPricing;
+    const operation = pricing?.retentionAgreementId ? 'retention' : pricing?.kind === 'subscription-rule' ? 'subscription'
+      : pricing?.kind === 'offer' ? 'upsell' : config?.paymentOperation;
+    // Never promote a one-time cart or reservation into subscription authority.
+    // Unsealed legacy carts remain supported only on the fully native-approved path.
+    if (operation !== undefined && operation !== 'subscription'
+      || config?.paymentOperation !== undefined && config.paymentOperation !== 'subscription'
+      || paymentReadiness.scoped && config?.paymentOperation !== 'subscription') {
+      fail('customer_subscription_offer_checkout_required', 'Prepare a separate trusted subscription-offer checkout before accepting terms, saving a card or submitting the initial payment. The original cart remains unchanged.', 409);
+    }
+  }
+  async function guardInitialCheckout(row, snapshot) {
+    initialCheckoutScope(snapshot);
+    if (!paymentReadiness.scoped) return;
+    if (repository.paymentAuthorization !== models.fees.paymentAuthorization) unavailable();
+    await repository.paymentAuthorization.assertAllowed({ storeId: row.store_id, ownerId: row.owner_id,
+      shopId: row.shop_id, shopDomain: snapshot.binding.shopDomain, parentAccountId: row.parent_account_id,
+      accountId: row.account_id, productId: row.product_id, reviewId: row.review_id,
+      shippingResourceId: snapshot.review.shipping_resource_id ?? null, shippingVersion: snapshot.review.shipping_version ?? null,
+      grossMinor: snapshot.cart.grossMinor, operation: 'subscription' });
+  }
   async function offerTerms(id, offerId, token) {
     uuid(id); uuid(offerId); await requireReady();
     const authorized = await shopperCheckout.authorize(id, token);
@@ -250,6 +272,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       || snapshot.binding.shopDomain !== context.row.shop_domain || time(row.expires_at) <= Date.now()) conflict();
     const offer = (await pool.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='subscription-rule'", [offerId, row.store_id])).rows[0];
     const terms = customerSubscriptionTerms(offer, row, snapshot);
+    await guardInitialCheckout(row, snapshot);
     return { row, snapshot, terms, termsHash: hash(terms) };
   }
   async function createOfferCheckout(id, offerId, token, input) {
@@ -271,7 +294,10 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       { ...original.snapshot.input, requestId: input.requestId }, { offerId, offerVersion: offer.version });
     const priced = await checkout(created.id);
     if (priced.row.owner_id !== original.row.owner_id || priced.row.store_id !== original.row.store_id
+      || priced.row.id === original.row.id || priced.row.engine_input_ciphertext || priced.row.command_hash
       || !samePermanent(priced.snapshot.binding, original.snapshot.binding)) conflict();
+    customerSubscriptionTerms(offer, priced.row, priced.snapshot);
+    await guardInitialCheckout(priced.row, priced.snapshot);
     // The shared creator independently rechecks owner, exact product/version,
     // unit price, goods discount, shipping, tax, review and policy consent.
     return { id: created.id, offerId, token: created.token, chargePerformed: false,
@@ -289,11 +315,13 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     const offers = [];
     for (const resource of resources) {
       try { const terms = customerSubscriptionTerms(resource, value.row, value.snapshot);
+        initialCheckoutScope(value.snapshot);
         offers.push({ offerId: resource.id, title: terms.title, cadence: terms.cadence, grossMinor: terms.grossMinor, trialDays: terms.trialDays, discountPercent: terms.discountPercent,
           url: `${settings.APP_ORIGIN}/customer-subscriptions/checkouts/${id}/offers/${resource.id}` });
       } catch (error) {
         if (!(error instanceof AppError)) throw error;
-        if (error.code === 'customer_subscription_discount_checkout_required' && typeof shopperCheckout.createWithOffer === 'function') {
+        if (['customer_subscription_discount_checkout_required', 'customer_subscription_offer_checkout_required'].includes(error.code)
+          && typeof shopperCheckout.createWithOffer === 'function') {
           const config = validateConfig('subscription-rule', resource.config, 'premium');
           offers.push({ offerId: resource.id, title: config.name, cadence: config.cadence, grossMinor: null,
             requiresOfferCheckout: true, trialDays: config.trialDays, discountPercent: config.discountPercent,
@@ -318,6 +346,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
         if (typeof models.references === 'function') await models.references(client,row.id,'subscription-rule',config,'premium');
         if (!config.priceMinor) fail('customer_subscription_offer_unsupported', 'Publish only an explicit USD catalog unit price and tax treatment.', 409);
         if (config.discountPercent > 0 && typeof shopperCheckout?.createWithOffer !== 'function') fail('customer_subscription_discount_checkout_required', 'Discount publication requires the trusted exact-price Shopify order contract.', 409);
+        if (paymentReadiness.scoped && typeof shopperCheckout?.createWithOffer !== 'function') unavailable();
       }
       const target = action === 'publish' ? 'active' : 'configured';
       if (resource.status !== target) {
@@ -361,6 +390,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       return storeAuthority.withStore(prepared.row.store_id, async context => {
         premium(context.row.plan); assertBinding(context, { ...prepared.row, shop_domain: prepared.snapshot.binding.shopDomain });
         if (!samePermanent(context.binding, prepared.snapshot.binding)) conflict();
+        await guardInitialCheckout(prepared.row, prepared.snapshot);
         await scoped(prepared.row.account_id, context.binding.expiresAt);
         const setup = await native.setupIntent(input.setupIntentId, context.binding.expiresAt);
         if (setup?.id !== input.setupIntentId || setup.account_id !== prepared.row.account_id || setup.user?.id !== principal.subject
@@ -524,8 +554,12 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       const row = await load(id), first = await cycle(row, 0);
       if (first.submission_started_at) return reconcileCycle(row, first, lockClient);
       if (row.state !== 'enrolled') return projection(row);
+      const found = await checkout(first.checkout_id), saved = await attempt(found.row);
+      if (saved?.first_submit_at || saved?.payment_id) return reconcileCycle(row, first, lockClient);
+      await guardInitialCheckout(found.row, found.snapshot);
       await storeAuthority.withStore(row.store_id, async context => {
         assertBinding(context, row); await method(row, context.binding.expiresAt); await context.assertCurrent();
+        await guardInitialCheckout(found.row, found.snapshot);
         // This committed marker survives every thrown/ambiguous outcome. It is
         // intentionally stricter than the one-time shopper core's replay behavior.
         await pool.query("UPDATE mulch_customer_subscription_cycles SET submission_started_at=clock_timestamp(),state='submitting',updated_at=clock_timestamp() WHERE id=$1 AND submission_started_at IS NULL", [first.id]);

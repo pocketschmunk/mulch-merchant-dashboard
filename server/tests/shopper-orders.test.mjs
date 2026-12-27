@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -295,6 +295,46 @@ test('disposable Unix-socket PostgreSQL: journal, concurrency, uncertainty recov
         assert.deepEqual((await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0],captureBefore,'No financial ledger mutation');
         await assert.rejects(pool.query('UPDATE mulch_shopper_orders SET write_started_at=NULL WHERE checkout_id=$1',[f.row.id]),{code:'23514'});
       }
+    });
+    await t.test('v2 sealed native payload retains full Unicode name and mononym; correct full proof records, missing or wrong names hold',async()=>{
+      for(const [name,mutation] of [['María José O’Neill-Smith',null],['Björk',null],
+        ['María José O’Neill-Smith',o=>{o.shippingAddress.lastName='';}],
+        ['María José O’Neill-Smith',o=>{delete o.billingAddress.lastName;}],
+        ['María José O’Neill-Smith',o=>{o.billingAddress.lastName='Wrong';}],
+        ['María José O’Neill-Smith',o=>{o.shippingAddress.firstName='Wrong';}],
+        ['María José O’Neill-Smith',o=>{o.shippingAddress=null;}]]) {
+        const f=fixture();f.snapshot.config.orderAddressVersion=2;f.snapshot.input.billing.name=name;
+        f.row.config_hash=snapshotMac(env.PAYLOAD_ENCRYPTION_KEY,'config',f.snapshot.config);
+        f.row.snapshot_ciphertext=new Vault(env.PAYLOAD_ENCRYPTION_KEY).seal(f.snapshot,`mulch-shopper-snapshot:${f.row.id}`);
+        await seed(f);const p=provider(f,{mutateOrder:mutation??undefined});
+        const capture=(await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0];
+        const result=await p.service.complete(f.row.id);
+        assert.equal(result.state,mutation?'review':'recorded');
+        if(mutation)assert.equal(result.issue,'native_proof_mismatch');
+        assert.equal(p.calls.posts,1);assert.equal(f.row.payload_version,1);
+        for(const field of ['billingAddress','shippingAddress']) {
+          const address=p.calls.payloads[0].order[field];assert.ok(address.lastName.length>0);
+          assert.equal([address.firstName,address.lastName].filter(Boolean).join(' '),name);
+        }
+        assert.equal((await p.service.complete(f.row.id)).state,mutation?'review':'recorded');assert.equal(p.calls.posts,1);
+        assert.deepEqual((await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0],capture);
+      }
+    });
+    await t.test('captured legacy snapshot keeps journal hash, original submission marker and legacy full proof during read-only reconcile',async()=>{
+      const f=await seed(),p=provider(f,{noGrant:true}),payload=payloadFor(f);
+      assert.equal(f.snapshot.config.orderAddressVersion,undefined);
+      assert.equal(payload.order.billingAddress.firstName,f.snapshot.input.billing.name);assert.equal(payload.order.shippingAddress.lastName,'');
+      const hash=createHmac('sha256',Buffer.from(env.PAYLOAD_ENCRYPTION_KEY,'hex'))
+        .update('mulch-shopper-order-v1\0').update(JSON.stringify(payload)).digest('hex');
+      await p.service.complete(f.row.id);
+      await pool.query("UPDATE mulch_shopper_orders SET state='submitting',issue=NULL,write_started_at=clock_timestamp() WHERE checkout_id=$1",[f.row.id]);
+      const original=await journal(f),capture=(await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0];
+      assert.equal(original.payload_hash,hash);p.options.noGrant=false;p.orders.push(nativeOrder(payload));
+      assert.equal((await p.service.complete(f.row.id)).state,'recorded');assert.equal(p.calls.posts,0);
+      const saved=await journal(f);
+      for(const field of ['payload_hash','write_started_at','attempt_id','payment_id','checkout_id','account_id'])assert.deepEqual(saved[field],original[field]);
+      assert.deepEqual((await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0],capture);
+      assert.equal((await p.service.complete(f.row.id)).state,'recorded');assert.equal(p.calls.posts,0);
     });
     await t.test('duplicate/concurrent delivery commits exactly one POST and durable original identity',async()=>{
       const f=await seed(),p=provider(f,{beforePost:()=>new Promise(resolve=>setTimeout(resolve,30))});

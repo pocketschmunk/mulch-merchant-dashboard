@@ -3,6 +3,7 @@ import { Vault } from '@mulch/merchant-fees/src/vault.js';
 import { API_VERSION_DATE } from '@mulch/merchant-fees/src/whop.js';
 import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { discountedGoodsMinor } from './shopper-offer-pricing.js';
+import { shopifyProvinceCode } from './shopify-address-regions.js';
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const VARIANT = /^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/;
@@ -46,10 +47,22 @@ function validAddress(value) {
   check(value.line2 === undefined || typeof value.line2 === 'string' && value.line2.length <= 250);
   check(!Object.values(value).some(v => typeof v !== 'string' || /[\p{Cc}\p{Cf}]/u.test(v)));
 }
-function address(value, name) {
+export const ORDER_ADDRESS_VERSION = 2;
+/** Absence means the immutable legacy mapping, never an implicit upgrade. */
+export function orderAddressVersion(config) {
+  check(config && typeof config === 'object' && !Array.isArray(config));
+  const version = Object.hasOwn(config, 'orderAddressVersion') ? config.orderAddressVersion : 1;
+  check(version === 1 || version === ORDER_ADDRESS_VERSION);
+  return version;
+}
+function address(value, name, version) {
   validAddress(value);
-  return { firstName: name, lastName: '', address1: value.line1, address2: value.line2 ?? '', city: value.city,
-    provinceCode: value.state, zip: value.postal_code, countryCode: value.country };
+  // Shopify can silently omit addresses whose lastName is empty. Keep every
+  // name token without inventing a surname; a mononym belongs in lastName.
+  const tokens = version === ORDER_ADDRESS_VERSION ? name.trim().split(/\s+/u) : null;
+  if (tokens) check(tokens[0].length > 0);
+  return { firstName: tokens ? tokens.slice(0, -1).join(' ') : name, lastName: tokens ? tokens.at(-1) : '', address1: value.line1, address2: value.line2 ?? '', city: value.city,
+    provinceCode: tokens ? shopifyProvinceCode(value.country, value.state) : value.state, zip: value.postal_code, countryCode: value.country };
 }
 /** Only durable counted capture from the common engine is proof. No browser/event amounts. */
 export function verifyCapturedCheckout(row, attempt, store) {
@@ -77,6 +90,7 @@ export function openOrderSnapshot(row, key) {
     const snapshot = new Vault(key).open(row.snapshot_ciphertext, `mulch-shopper-snapshot:${row.id}`);
     const { cart, binding, catalog, review, config, input } = snapshot;
     check(cart && binding && catalog && review && config && input);
+    orderAddressVersion(config);
     for (const [field, column] of Object.entries({ id:'id',storeId:'store_id',ownerId:'owner_id',accountId:'account_id',productId:'product_id',shopId:'shop_id',reviewId:'review_id' })) check(cart[field] === row[column]);
     check(cart.parentAccountId === row.parent_account_id && cart.currency === 'usd' && cart.overrideTaxType === row.tax_mode
       && ['inclusive','exclusive'].includes(row.tax_mode) && cart.expiresAt === iso(row.expires_at));
@@ -150,6 +164,7 @@ function effectiveRate(tax, base) {
 }
 export function buildShopperOrderPayload(row, attempt, snapshot) {
   const { input, catalog, cart, shippingMinor } = snapshot;
+  const addressVersion = orderAddressVersion(snapshot.config);
   const tax = cents(cart.taxMinor), price = cents(cart.priceMinor);
   const attrs = { mulch_checkout_id:row.id,mulch_attempt_id:attempt.id,mulch_payment_id:attempt.payment_id,
     mulch_store_id:row.store_id,mulch_account_id:row.account_id,mulch_shop_id:row.shop_id,mulch_quote_id:attempt.quote_id };
@@ -158,8 +173,8 @@ export function buildShopperOrderPayload(row, attempt, snapshot) {
   return { order: {
     currency:'USD', presentmentCurrency:'USD', test:false, sourceIdentifier:`mulch-checkout:${row.id}`,
     tags:[checkoutTag(row.id)], customAttributes:Object.entries(attrs).map(([key,value]) => ({key,value})),
-    email:input.billing.email, billingAddress:address(input.billing.address,input.billing.name),
-    shippingAddress:address(input.shippingAddress,input.billing.name), taxesIncluded:row.tax_mode === 'inclusive',
+    email:input.billing.email, billingAddress:address(input.billing.address,input.billing.name,addressVersion),
+    shippingAddress:address(input.shippingAddress,input.billing.name,addressVersion), taxesIncluded:row.tax_mode === 'inclusive',
     lineItems:input.items.map(item => ({variantId:item.variantId,quantity:item.quantity,requiresShipping:true,taxable:true,
       priceSet:money(catalog.variants.find(v => v.id === item.variantId).priceMinor)})),
     ...(discount > 0n ? { discountCode: { itemFixedDiscountCode: { code: `Mulch-${snapshot.config.offerPricing.offerId}-v${snapshot.config.offerPricing.offerVersion}`,

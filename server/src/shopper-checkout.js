@@ -11,6 +11,8 @@ import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { discountedGoodsMinor, offerPricingIdentity, resolveOwnedOfferPricing } from './shopper-offer-pricing.js';
 import { createCustomerUpsellPaymentAdapter } from './customer-upsells-provider.js';
 import { nativeProductionApproved, productionPaymentApproved } from '@mulch/merchant-fees/src/payment-transport.js';
+import { ORDER_ADDRESS_VERSION, orderAddressVersion } from './shopper-order-contract.js';
+import { shopifyProvinceCode } from './shopify-address-regions.js';
 
 export const SHOPPER_TABLES = Object.freeze({ reviews: 'mulch_shopper_checkout_reviews', checkouts: 'mulch_shopper_checkouts', rateLimits: 'mulch_shopper_rate_limits' });
 const VARIANT = /^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/;
@@ -182,6 +184,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       || snapshot.cart.expiresAt !== iso(row.expires_at) || snapshot.cart.reviewId !== row.review_id
       || !sameHash(mac('binding', snapshot.binding), row.binding_hash) || !sameHash(mac('review', snapshot.review), row.review_hash)
       || !sameHash(mac('catalog', snapshot.catalog), row.cart_hash) || !sameHash(mac('config', snapshot.config), row.config_hash)) conflict();
+    try { orderAddressVersion(snapshot.config); } catch { conflict(); }
     return snapshot;
   }
   async function authorize(id, token) {
@@ -201,6 +204,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
   }
   async function catalog(context, approved, input, offerIdentity = null) {
     validContext(context);
+    shopifyProvinceCode(input.billing.address.country, input.billing.address.state);
+    if (input.shippingAddress) shopifyProvinceCode(input.shippingAddress.country, input.shippingAddress.state);
     if (input.items.some(item => !approved.allowed_variants.includes(item.variantId))) fail('shopper_variant_unreviewed', 'The cart contains an unreviewed variant.', 409);
     if (!input.shippingAddress || !approved.shipping_resource_id || !Number.isSafeInteger(approved.shipping_version)) {
       fail('shopper_shipping_required', 'This physical-goods checkout requires reviewed shipping and a shipping address.', 409);
@@ -244,7 +249,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     if (shippingMinor > 0n && !shop.taxShipping) fail('shopper_shipping_tax_unsupported', 'Tax-exempt shipping requires a separately reviewed implementation.', 409);
     const priceMinor = minor((netGoodsMinor + shippingMinor).toString()).toString(); major(priceMinor);
     return { catalog: catalogSnapshot,
-      config: { shipping: { id: shipping.id, version: shipping.version, status: shipping.status, config }, plan: context.row.plan,
+      config: { orderAddressVersion: ORDER_ADDRESS_VERSION,
+        shipping: { id: shipping.id, version: shipping.version, status: shipping.status, config }, plan: context.row.plan,
         ...(offerPricing ? { offerPricing: { ...offerPricing, ...adjusted } } : {}) },
       goodsMinor: netGoodsMinor.toString(), originalGoodsMinor: goodsMinor.toString(), discountMinor: adjusted.discountMinor,
       shippingMinor: shippingMinor.toString(), priceMinor };
@@ -583,6 +589,13 @@ export function createShopperCheckout({ pool, models, authority, review, provide
   async function payInternal(id, token, serverAuthorization) {
     const credential = serverAuthorization.credential;
     let row = await authorize(id, token); const snapshot = open(row); let saved = await attempt(row);
+    if (!saved?.payment_id && orderAddressVersion(snapshot.config) !== ORDER_ADDRESS_VERSION) {
+      // Never upgrade sealed originals or replay an uncertain legacy POST.
+      // Submitted originals retain their markers and signed-webhook/read-only
+      // reconciliation; only genuinely unsubmitted carts may be replaced.
+      if (saved?.first_submit_at || saved?.counted_at) return publicState(row);
+      fail('shopper_fresh_cart_required', 'This unsubmitted cart uses an older address format. Create a fresh cart before paying; no payment was submitted.', 409);
+    }
     let intent;
     if (row.engine_input_ciphertext) {
       intent = vault.open(row.engine_input_ciphertext, `mulch-shopper-command:${id}`);

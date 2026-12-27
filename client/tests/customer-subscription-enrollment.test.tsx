@@ -29,3 +29,39 @@ test('enrollment terms expose only a validated store UUID for same-origin portal
     await assert.rejects(createEnrollmentApi(route, token, invalid).terms(signal));
   }
 });
+
+test('zero-discount scope rejection exposes the existing explicit no-charge offer conversion, not setup or payment', async () => {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<div id="enrollment-root"></div>', { url: `https://enrollment.example.test/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}#token=${'a'.repeat(43)}` });
+  const win = dom.window, names = ['window', 'document', 'navigator', 'HTMLElement', 'IS_REACT_ACT_ENVIRONMENT', 'fetch'] as const;
+  const previous = new Map<string, PropertyDescriptor | undefined>(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const calls: { path: string; method: string; body?: string }[] = [];
+  const fetcher: typeof fetch = async (url, init) => {
+    const path = String(url); calls.push({ path, method: String(init?.method), body: init?.body === undefined ? undefined : String(init.body) });
+    const prepared = path.endsWith('/prepare');
+    return new Response(JSON.stringify(prepared ? { signedIn: true, csrf } : { error: 'customer_subscription_offer_checkout_required' }),
+      { status: prepared ? 200 : 409, headers: { 'content-type': 'application/json' } });
+  };
+  for (const [name, value] of Object.entries({ window: win, document: win.document, navigator: win.navigator,
+    HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true, fetch: fetcher })) {
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  }
+  const { createRoot } = await import('react-dom/client'), root = createRoot(win.document.getElementById('enrollment-root')!);
+  try {
+    await React.act(async () => { root.render(<CustomerSubscriptionEnrollment/>); });
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const html = win.document.body.innerHTML;
+    assert.match(html, /subscription-bound checkout/); assert.match(html, /even without a discount/);
+    assert.doesNotMatch(html, /Save card — no charge|Confirm .* USD first payment|Enroll with these terms/);
+    const button = [...win.document.querySelectorAll('button')].find(v => v.textContent === 'Prepare published offer checkout — no charge');
+    assert.ok(button); assert.equal(button.disabled, false);
+    await React.act(async () => { button.click(); });
+    const conversion = calls.find(v => v.method === 'POST' && v.path === `/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`);
+    assert.ok(conversion); assert.deepEqual(Object.keys(JSON.parse(conversion.body!)).sort(), ['confirmed', 'requestId']);
+    assert.equal(JSON.parse(conversion.body!).confirmed, true);
+    assert.ok(calls.every(v => !/\/setup$|\/enrollments$|\/start$|\/pay$/.test(v.path)));
+  } finally {
+    await React.act(async () => { root.unmount(); }); dom.window.close();
+    for (const name of names) { const descriptor = previous.get(name); if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); }
+  }
+});

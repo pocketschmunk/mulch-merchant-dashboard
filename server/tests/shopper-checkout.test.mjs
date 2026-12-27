@@ -10,6 +10,9 @@ import { createShopperCheckout, schemaReady, SHOPPER_CART_QUERY } from '../src/s
 import { WhopProvider } from '../../fee-service/src/whop.js';
 import { FeeError, POLICY_VERSION } from '../../fee-service/src/policy.js';
 import { FakeProvider, money } from '../../fee-service/tests/fixtures.mjs';
+import { Vault } from '../../fee-service/src/vault.js';
+import { Repository } from '../../fee-service/src/repository.js';
+import { snapshotMac, openOrderSnapshot, buildShopperOrderPayload } from '../src/shopper-order-contract.js';
 
 const parent = 'biz_9mMz04b8KEJcd7';
 const live = { APP_ORIGIN: 'https://shopper.example.test', MULCH_SHOPPER_CHECKOUT_ENABLED: 'yes', MULCH_TRANSACTION_FEES_ENABLED: 'yes',
@@ -61,9 +64,11 @@ class NativeFixture extends WhopProvider {
   async payment(id) { this.paymentReads.push({ id, accountId: this.native.payments.get(id)?.account_id }); const value = await this.native.payment(id); return { ...value, client_secret: 'SECRET_FIXTURE_3DS' }; }
   async applicationFee(id) { return this.native.applicationFee(id); }
 }
-function fixture(extraEnv = {}, extraDeps = {}) {
-  const env = { ...live, ...extraEnv }, row = { id: randomUUID(), owner_id: randomUUID(), name: 'Fixture Store', shop_domain: 'fixture.myshopify.com', country: 'US', plan: 'standard', consent: true };
-  const binding = { storeId: row.id, ownerId: row.owner_id, shopDomain: row.shop_domain, shopId: 'gid://shopify/Shop/123', accountId: 'biz_Fixture',
+function fixture(extraEnv = {}, extraDeps = {}, isolatedIdentity = false) {
+  const storeId=randomUUID();
+  const env = { ...live, ...extraEnv }, row = { id: storeId, owner_id: randomUUID(), name: 'Fixture Store',
+    shop_domain: isolatedIdentity ? `fixture-${storeId}.myshopify.com` : 'fixture.myshopify.com', country: 'US', plan: 'standard', consent: true };
+  const binding = { storeId: row.id, ownerId: row.owner_id, shopDomain: row.shop_domain, shopId: 'gid://shopify/Shop/123', accountId: isolatedIdentity ? `biz_${storeId.replaceAll('-','')}` : 'biz_Fixture',
     parentAccountId: parent, email: 'merchant@example.test', registeredCountry: 'US', expiresAt: Date.now() + 600000 };
   const reviewed = { id: randomUUID(), store_id: row.id, owner_id: row.owner_id, shop_domain: row.shop_domain, shop_id: binding.shopId,
     account_id: binding.accountId, product_id: 'prod_Fixture', tax_code_id: 'ptc_Fixture', tax_mode: 'exclusive', allowed_variants: ['gid://shopify/ProductVariant/1'],
@@ -113,7 +118,9 @@ function fixture(extraEnv = {}, extraDeps = {}) {
     } }; return work(context); } };
   const review = { async current() { return clone(reviewed); }, async verify(r, c, b) { if (!reviewed.enabled || reviewed.account_id !== b.accountId) throw new FeeError('review_required', 'Review revoked.', 409);
     return { approved: true, storeId: r.id, ownerId: r.owner_id, shopId: b.shopId, accountId: b.accountId, productId: c.productId, reference: `shopper-review:${reviewed.id}`, expiresAt: reviewed.expires_at }; } };
-  const provider = new NativeFixture(env), deps = { pool, models, authority, review, provider, env, ...extraDeps };
+  const provider = new NativeFixture(env);
+  provider.accountId=binding.accountId;
+  const deps = { pool, models, authority, review, provider, env, ...extraDeps };
   const checkout = createShopperCheckout(deps);
   const input = { requestId: randomUUID(), items: [{ variantId: node.id, quantity: 1 }], billing: { email: 'BUYER_PRIVATE@example.test', name: 'Buyer Private Name',
     address: { country: 'US', state: 'CA', postal_code: '94105', city: 'San Francisco', line1: '99 Private Buyer Street' } },
@@ -294,7 +301,7 @@ test('idempotent create uses original encrypted cart and performs no requote or 
 });
 
 test('strict shopper input rejects browser money, fee/readiness/account/product fields, duplicate variants and all discounts before native I/O', async () => {
-  const f = fixture(); for (const key of ['priceMinor', 'grossMinor', 'taxMinor', 'accountId', 'productId', 'feeMinor', 'readyForPayments', 'basisPoints'])
+  const f = fixture(); for (const key of ['priceMinor', 'grossMinor', 'taxMinor', 'accountId', 'productId', 'feeMinor', 'readyForPayments', 'basisPoints', 'orderAddressVersion', 'config'])
     await assert.rejects(() => f.checkout.create(f.row.id, { ...f.input, [key]: 100 }), e => e.code === 'unknown_field');
   await assert.rejects(() => f.checkout.create(f.row.id, { ...f.input, discountCode: 'FAKE' }), e => e.code === 'shopper_discount_unsupported');
   await assert.rejects(() => f.checkout.create(f.row.id, { ...f.input, items: [f.input.items[0], f.input.items[0]] }));
@@ -418,13 +425,15 @@ test('migration installs only in a disposable Unix-socket cluster; checkout iden
   const bin = '/usr/lib/postgresql/16/bin';
   if (!existsSync(join(bin, 'initdb')) || process.getuid?.() === 0) return t.skip('Local nonroot PostgreSQL 16 tools are unavailable.');
   const root = mkdtempSync(join(tmpdir(), 'mulch-shopper-unit-')), data = join(root, 'data');
+  const port = Number(process.env.TEST_PG_PORT || 6544);
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535);
   let started = false, pool;
   try {
     execFileSync(join(bin, 'initdb'), ['-D', data, '-A', 'trust', '-U', 'fixture', '--no-locale'], { stdio: 'pipe' });
-    execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-F -c listen_addresses='' -k ${root} -p 6544`, '-w', 'start'], { stdio: 'pipe' });
+    execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-F -c listen_addresses='' -k ${root} -p ${port}`, '-w', 'start'], { stdio: 'pipe' });
     started = true;
     // No DATABASE_URL, TCP listening, native DB or session credential is consulted.
-    pool = new pg.Pool({ host: root, port: 6544, user: 'fixture', database: 'postgres' });
+    pool = new pg.Pool({ host: root, port, user: 'fixture', database: 'postgres' });
     await pool.query(`CREATE TABLE mulch_schema_migrations(version integer PRIMARY KEY);
       CREATE TABLE mulch_users(id uuid PRIMARY KEY);
       CREATE TABLE mulch_app_stores(id uuid PRIMARY KEY);
@@ -563,4 +572,234 @@ test('private lifecycle quote applies owned merchandise discounts and rejects re
   const blocked = fixture({ WHOP_ENVIRONMENT: 'disabled' });
   await assert.rejects(() => blocked.checkout.quoteForSubscription(blocked.row.id, blocked.input), e => e.code === 'shopper_checkout_unavailable');
   assert.equal(blocked.provider.native.quoteCalls.length, 0);
+});
+
+function changeTestAddressVersion(f, created, version) {
+  const row=f.state.checkouts.get(created.id),vault=new Vault(f.env.PAYLOAD_ENCRYPTION_KEY);
+  const snapshot=vault.open(row.snapshot_ciphertext,`mulch-shopper-snapshot:${row.id}`);
+  if(version===undefined)delete snapshot.config.orderAddressVersion;else snapshot.config.orderAddressVersion=version;
+  row.config_hash=snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY,'config',snapshot.config);
+  row.snapshot_ciphertext=vault.seal(snapshot,`mulch-shopper-snapshot:${row.id}`);
+  return {row,snapshot}; // Test fixture only: production immutability forbids this update.
+}
+function testOrderPayload(row,key) {
+  return buildShopperOrderPayload(row,{id:randomUUID(),payment_id:'pay_Fixture',quote_id:'pq_Fixture',counted_at:new Date().toISOString()},openOrderSnapshot(row,key));
+}
+
+test('all fresh one-time, subscription, delivery, upsell and retention catalogs seal address v2 and retain it during current rechecks',async()=>{
+  for(const kind of ['one-time','subscription','delivery','upsell','retention']) {
+    const f=kind==='upsell'?discountedOfferFixture():fixture();
+    let created;
+    if(kind==='subscription')created=await f.checkout.createForSubscription(f.row.id,f.input);
+    else if(kind==='delivery')created=await f.checkout.createForSubscription(f.row.id,f.input,{delivery:{subscriptionId:randomUUID(),cycleNumber:2,
+      deliveryId:randomUUID(),deliveryVersion:1,requestedDeliveryAt:new Date(Date.now()+86400000).toISOString()}});
+    else if(kind==='upsell')created=await f.checkout.createWithOffer(f.row.id,f.input,f.selector);
+    else if(kind==='retention') {
+      const selector={offerId:randomUUID(),offerVersion:1,retentionAgreementId:randomUUID()};
+      const pricing={...selector,kind:'cancel-flow',basisPoints:0,productId:f.node.product.id,retentionQuoteId:randomUUID(),
+        subscriptionId:randomUUID(),retentionTermsHash:'f'.repeat(64),cycleNumber:2};
+      f.checkout=createShopperCheckout({...f.deps,retentionPricing:async()=>({...pricing})});
+      created=await f.checkout.createWithOffer(f.row.id,f.input,selector);
+    } else created=await f.checkout.create(f.row.id,f.input);
+    const row=f.state.checkouts.get(created.id),snapshot=openOrderSnapshot(row,f.env.PAYLOAD_ENCRYPTION_KEY);
+    assert.equal(snapshot.config.orderAddressVersion,2);assert.equal(row.payload_version,1);
+    assert.equal(row.config_hash,snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY,'config',snapshot.config));
+    const payload=testOrderPayload(row,f.env.PAYLOAD_ENCRYPTION_KEY);
+    for(const field of ['billingAddress','shippingAddress']) {
+      assert.equal(payload.order[field].firstName,'Buyer Private');assert.equal(payload.order[field].lastName,'Name');
+      assert.equal(`${payload.order[field].firstName} ${payload.order[field].lastName}`,f.input.billing.name);
+    }
+    assert.equal((await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'})).status,'succeeded');
+    assert.equal(openOrderSnapshot(f.state.checkouts.get(created.id),f.env.PAYLOAD_ENCRYPTION_KEY).config.orderAddressVersion,2);
+  }
+});
+
+test('new mononym cart has two real nonempty last names without invented first name or surname',async()=>{
+  const f=fixture();f.input.billing.name='Björk';const created=await f.checkout.create(f.row.id,f.input);
+  const payload=testOrderPayload(f.state.checkouts.get(created.id),f.env.PAYLOAD_ENCRYPTION_KEY);
+  for(const field of ['billingAddress','shippingAddress'])assert.deepEqual([payload.order[field].firstName,payload.order[field].lastName],['','Björk']);
+});
+
+test('legacy unsubmitted carts and prepared attempts fail before authority, token, quote, payment or grant reservation; same request returns the unchanged cart',async()=>{
+  for(const version of [undefined,1])for(const prepared of [false,true]) {
+    const f=fixture(),policy=scopedPolicy(f),created=await f.checkout.create(f.row.id,f.input);
+    const {row,snapshot}=changeTestAddressVersion(f,created,version);
+    if(prepared) {
+      const intent={credential:'ctok_Fixture',orderReference:`mulch-checkout:${row.id}`,priceMinor:snapshot.cart.priceMinor,
+        expectedGrossMinor:snapshot.cart.grossMinor,expectedTaxMinor:snapshot.cart.taxMinor,taxTreatment:snapshot.cart.overrideTaxType,
+        billingAddress:snapshot.cart.billingAddress,shippingAddress:snapshot.cart.shippingAddress};
+      row.command_hash=snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY,'engine-command',intent);
+      row.engine_input_ciphertext=new Vault(f.env.PAYLOAD_ENCRYPTION_KEY).seal(intent,`mulch-shopper-command:${row.id}`);
+      const a={id:randomUUID(),store_id:row.store_id,command_key:`mulch-checkout-${row.id}`,order_reference:intent.orderReference,
+        request_hash:row.command_hash,status:'prepared',first_submit_at:null};
+      f.ledger.attempts.set(a.id,a);f.ledger.store.pending_attempt_id=a.id;
+    }
+    const before={row:structuredClone(row),attempts:structuredClone([...f.ledger.attempts.values()]),store:structuredClone(f.ledger.store),
+      quotes:f.provider.native.quoteCalls.length,reads:f.state.nativeReads,owners:f.state.authority,assertions:policy.assertions.length};
+    assert.deepEqual(await f.checkout.create(f.row.id,f.input),created);
+    await assert.rejects(()=>f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'}),e=>e.code==='shopper_fresh_cart_required'&&e.status===409&&/fresh cart/i.test(e.message));
+    await assert.rejects(()=>f.checkout.payWithSavedMethod(created.id,created.token,savedBuyer(f)),e=>e.code==='shopper_fresh_cart_required');
+    assert.equal(f.provider.native.quoteCalls.length,before.quotes);assert.equal(f.provider.native.chargeCount,0);assert.equal(f.provider.tokenReads,0);
+    assert.equal(f.state.nativeReads,before.reads);assert.equal(f.state.authority,before.owners);assert.equal(policy.assertions.length,before.assertions);
+    assert.equal(policy.reservations.length,0);assert.deepEqual(row,before.row);assert.deepEqual([...f.ledger.attempts.values()],before.attempts);
+    assert.deepEqual(f.ledger.store,before.store);assert.equal((await f.checkout.get(created.id,created.token)).status,prepared?'prepared':'ready');
+    f.input.requestId=randomUUID();const fresh=await f.checkout.create(f.row.id,f.input);
+    assert.notEqual(fresh.id,created.id);assert.equal(openOrderSnapshot(f.state.checkouts.get(fresh.id),f.env.PAYLOAD_ENCRYPTION_KEY).config.orderAddressVersion,2);
+  }
+});
+
+test('unsupported sealed address versions cannot read or pay and cannot reach provider or policy',async()=>{
+  for(const version of [0,3,'2',null,false]) {
+    const f=fixture(),policy=scopedPolicy(f),created=await f.checkout.create(f.row.id,f.input);changeTestAddressVersion(f,created,version);
+    const before={quotes:f.provider.native.quoteCalls.length,assertions:policy.assertions.length,owners:f.state.authority};
+    await assert.rejects(()=>f.checkout.get(created.id,created.token),e=>e.code==='shopper_checkout_changed');
+    await assert.rejects(()=>f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'}),e=>e.code==='shopper_checkout_changed');
+    assert.equal(f.provider.native.quoteCalls.length,before.quotes);assert.equal(policy.assertions.length,before.assertions);
+    assert.equal(f.state.authority,before.owners);assert.equal(policy.reservations.length,0);assert.equal(f.ledger.attempts.size,0);
+  }
+});
+
+test('historically captured v1 keeps original reads, reconciliation and completion with no quote, replay or new grant',async()=>{
+  const completed=[],f=fixture({}, {orderWriteback:{async complete(id){completed.push(id);return {state:'recorded'};}}}),policy=scopedPolicy(f);
+  const created=await f.checkout.create(f.row.id,f.input);await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'});
+  const {row}=changeTestAddressVersion(f,created,undefined),a=[...f.ledger.attempts.values()][0];
+  const before={quotes:f.provider.native.quoteCalls.length,posts:f.provider.native.paymentCalls.length,tokens:f.provider.tokenReads,
+    assertions:policy.assertions.length,attempt:a.id,marker:a.first_submit_at,command:row.command_hash,cipher:row.snapshot_ciphertext};
+  policy.revoked=true;f.state.noAuthority=true;f.reviewed.enabled=false;f.node.price='999.00';
+  assert.equal((await f.checkout.get(created.id,created.token)).status,'succeeded');
+  assert.equal((await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'})).status,'succeeded');
+  assert.deepEqual(await f.checkout.reconcileCompletion({checkoutId:created.id,attemptId:a.id,storeId:f.row.id,accountId:f.binding.accountId,
+    paymentId:a.payment_id,source:'internal',type:'mulch.checkout.reconcile'}),{paymentStatus:'succeeded',orderState:'recorded',retry:false});
+  assert.deepEqual(completed,[created.id]);assert.equal(f.provider.native.quoteCalls.length,before.quotes);assert.equal(f.provider.native.paymentCalls.length,before.posts);
+  assert.equal(f.provider.tokenReads,before.tokens);assert.equal(policy.assertions.length,before.assertions);assert.equal(policy.reservations.length,1);
+  assert.equal(a.id,before.attempt);assert.equal(a.first_submit_at,before.marker);assert.equal(row.command_hash,before.command);assert.equal(row.snapshot_ciphertext,before.cipher);
+  const p=testOrderPayload(row,f.env.PAYLOAD_ENCRYPTION_KEY);assert.equal(p.order.billingAddress.firstName,'Buyer Private Name');assert.equal(p.order.shippingAddress.lastName,'');
+});
+
+test('legacy uncertain submitted original retains unknown status and markers without replay or fresh-cart instruction',async()=>{
+  const f=fixture(),policy=scopedPolicy(f),created=await f.checkout.create(f.row.id,f.input);f.provider.native.failOnce=true;
+  await assert.rejects(()=>f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'}),e=>e.code==='provider_outcome_unknown');
+  changeTestAddressVersion(f,created,undefined);const a=[...f.ledger.attempts.values()][0],before=structuredClone(a),posts=f.provider.native.paymentCalls.length;
+  const assertions=policy.assertions.length,reservations=policy.reservations.length;
+  assert.equal((await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'})).status,'unknown');
+  assert.equal(f.provider.native.paymentCalls.length,posts);assert.equal(policy.assertions.length,assertions);assert.equal(policy.reservations.length,reservations);
+  assert.deepEqual(a,before);assert.equal(f.ledger.store.pending_attempt_id,a.id);
+});
+
+test('disposable PostgreSQL: real fresh v2 checkout and legacy unsubmitted/captured contracts, no native network', {timeout:45000},async t=>{
+  const bin='/usr/lib/postgresql/16/bin';
+  if(!existsSync(join(bin,'initdb'))||process.getuid?.()===0)return t.skip('Nonroot disposable PostgreSQL 16 is unavailable.');
+  const root=mkdtempSync(join(tmpdir(),'mulch-address-checkout-')),data=join(root,'data'),port=Number(process.env.TEST_PG_PORT||6544);
+  assert.ok(Number.isSafeInteger(port)&&port>=1024&&port<=65535);
+  let started=false,pool;
+  try {
+    execFileSync(join(bin,'initdb'),['-D',data,'-A','trust','-U','fixture','--no-locale'],{stdio:'pipe'});
+    execFileSync(join(bin,'pg_ctl'),['-D',data,'-l',join(root,'postgres.log'),'-o',`-F -c listen_addresses='' -k ${root} -p ${port}`,'-w','start'],{stdio:'pipe'});
+    started=true;pool=new pg.Pool({host:root,port,user:'fixture',database:'postgres',max:8});
+    t.mock.method(globalThis,'fetch',()=>assert.fail('No native network calls are allowed'));
+    await pool.query(readFileSync(new URL('../../fee-service/migrations/001_fee_ledger.sql',import.meta.url),'utf8'));
+    await pool.query(`CREATE TABLE IF NOT EXISTS mulch_schema_migrations(version integer PRIMARY KEY);
+      CREATE TABLE mulch_users(id uuid PRIMARY KEY);CREATE TABLE mulch_app_stores(id uuid PRIMARY KEY);
+      CREATE TABLE mulch_app_resources(id uuid PRIMARY KEY,store_id uuid,kind text,version integer,status text,config jsonb);
+      CREATE TABLE mulch_customer_subscriptions(id uuid,initial_checkout_id uuid,store_id uuid);
+      CREATE TABLE mulch_app_consents(id uuid PRIMARY KEY,store_id uuid,user_id uuid,policy_version text);`);
+    await pool.query(readFileSync(new URL('../migrations/006_shopper_checkout.sql',import.meta.url),'utf8'));
+    async function insert(table,row,jsonKeys=[]) {
+      const keys=Object.keys(row);
+      await pool.query(`INSERT INTO ${table}(${keys.join(',')}) VALUES(${keys.map((_,i)=>`$${i+1}`).join(',')})`,
+        keys.map(k=>jsonKeys.includes(k)?JSON.stringify(row[k]):row[k]));
+    }
+    async function seedBase(f) {
+      await insert('mulch_users',{id:f.row.owner_id});await insert('mulch_users',{id:f.reviewed.approved_by});
+      await insert('mulch_app_stores',{id:f.row.id});await insert('mulch_app_resources',f.shipping,['config']);
+      await insert('mulch_shopper_checkout_reviews',f.reviewed);
+      await insert('mulch_app_consents',{id:f.state.consentId,store_id:f.row.id,user_id:f.row.owner_id,policy_version:POLICY_VERSION});
+    }
+    function actualCheckout(f) {
+      f.ledger=new Repository(pool);f.models.fees.repository=f.ledger;
+      const policy=scopedPolicy(f,['one_time']);
+      f.checkout=createShopperCheckout({...f.deps,pool});return policy;
+    }
+    await t.test('new actual checkout seals v2, keeps API version 1 and full-name address mapping through payment',async()=>{
+      const f=fixture({}, {}, true);await seedBase(f);const policy=actualCheckout(f);
+      const created=await f.checkout.create(f.row.id,f.input);
+      const row=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[created.id])).rows[0];
+      const snapshot=openOrderSnapshot(row,f.env.PAYLOAD_ENCRYPTION_KEY),p=testOrderPayload(row,f.env.PAYLOAD_ENCRYPTION_KEY);
+      assert.equal(snapshot.config.orderAddressVersion,2);assert.equal(row.payload_version,1);
+      assert.equal(row.config_hash,snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY,'config',snapshot.config));
+      for(const field of ['billingAddress','shippingAddress'])assert.deepEqual([p.order[field].firstName,p.order[field].lastName],['Buyer Private','Name']);
+      assert.deepEqual(await f.checkout.create(f.row.id,f.input),created);
+      assert.equal((await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'})).status,'succeeded');
+      assert.equal(policy.reservations.length,1);assert.equal(f.provider.native.chargeCount,1);
+      assert.equal((await pool.query('SELECT count(*) FROM mulch_fee_attempts WHERE store_id=$1',[f.row.id])).rows[0].count,'1');
+      await assert.rejects(()=>pool.query("UPDATE mulch_shopper_checkouts SET config_hash=$2 WHERE id=$1",[row.id,'f'.repeat(64)]),{code:'23514'});
+    });
+    await t.test('persisted legacy unsubmitted and prepared originals fail before provider, FeeEngine or grant and remain byte-for-byte immutable',async()=>{
+      for(const prepared of [false,true]) {
+        const f=fixture({}, {}, true),created=await f.checkout.create(f.row.id,f.input),{row,snapshot}=changeTestAddressVersion(f,created,undefined);
+        await seedBase(f);
+        if(prepared) {
+          const intent={credential:'ctok_Fixture',orderReference:`mulch-checkout:${row.id}`,priceMinor:snapshot.cart.priceMinor,
+            expectedGrossMinor:snapshot.cart.grossMinor,expectedTaxMinor:snapshot.cart.taxMinor,taxTreatment:snapshot.cart.overrideTaxType,
+            billingAddress:snapshot.cart.billingAddress,shippingAddress:snapshot.cart.shippingAddress};
+          row.command_hash=snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY,'engine-command',intent);
+          row.engine_input_ciphertext=new Vault(f.env.PAYLOAD_ENCRYPTION_KEY).seal(intent,`mulch-shopper-command:${row.id}`);
+        }
+        await insert('mulch_shopper_checkouts',row,['summary']);
+        await insert('mulch_fee_stores',f.ledger.store);
+        if(prepared)await insert('mulch_fee_attempts',{id:randomUUID(),store_id:row.store_id,command_key:`mulch-checkout-${row.id}`,
+          order_reference:`mulch-checkout:${row.id}`,request_hash:row.command_hash,policy_version:POLICY_VERSION,status:'prepared',
+          quote_id:'pq_Fixture',gross_minor:row.gross_minor,tax_minor:row.tax_minor,fee_minor:'170',basis_points:150,
+          payload_ciphertext:'SYNTHETIC_ENCRYPTED_PAYLOAD',quote_expires_at:row.expires_at});
+        const original=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[row.id])).rows[0];
+        const attempts=(await pool.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1',[row.store_id])).rows;
+        const store=(await pool.query('SELECT * FROM mulch_fee_stores WHERE id=$1',[row.store_id])).rows[0];
+        const quotes=f.provider.native.quoteCalls.length,policy=actualCheckout(f),owners=f.state.authority;
+        await assert.rejects(()=>f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'}),e=>e.code==='shopper_fresh_cart_required');
+        assert.deepEqual(await f.checkout.create(f.row.id,f.input),created);
+        assert.equal(f.provider.native.quoteCalls.length,quotes);assert.equal(f.provider.native.chargeCount,0);assert.equal(f.provider.tokenReads,0);
+        assert.equal(f.state.authority,owners);assert.equal(policy.assertions.length,0);assert.equal(policy.reservations.length,0);
+        assert.deepEqual((await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[row.id])).rows[0],original);
+        assert.deepEqual((await pool.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1',[row.store_id])).rows,attempts);
+        assert.deepEqual((await pool.query('SELECT * FROM mulch_fee_stores WHERE id=$1',[row.store_id])).rows[0],store);
+        assert.equal((await f.checkout.get(created.id,created.token)).status,prepared?'prepared':'ready');
+      }
+    });
+    await t.test('already captured persisted v1 reconciles original payment without a new quote or reservation',async()=>{
+      const f=fixture({}, {}, true),created=await f.checkout.create(f.row.id,f.input);await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'});
+      const {row}=changeTestAddressVersion(f,created,undefined),a=[...f.ledger.attempts.values()][0];
+      // FakeProvider starts its IDs at pay_1 per instance; make this independent
+      // historical fixture unique before inserting it in the shared test DB.
+      const payment=f.provider.native.payments.get(a.payment_id);f.provider.native.payments.delete(a.payment_id);
+      a.payment_id='pay_HistoricalFixture';payment.id=a.payment_id;f.provider.native.payments.set(a.payment_id,payment);
+      await seedBase(f);await insert('mulch_fee_stores',f.ledger.store);await insert('mulch_shopper_checkouts',row,['summary']);
+      await insert('mulch_fee_attempts',{...a,policy_version:POLICY_VERSION});
+      const policy=actualCheckout(f);policy.revoked=true;f.state.noAuthority=true;
+      const before={quotes:f.provider.native.quoteCalls.length,posts:f.provider.native.paymentCalls.length,command:row.command_hash,cipher:row.snapshot_ciphertext};
+      assert.equal((await f.checkout.get(created.id,created.token)).status,'succeeded');
+      assert.equal((await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'})).status,'succeeded');
+      assert.equal(policy.assertions.length,0);assert.equal(policy.reservations.length,0);
+      assert.equal(f.provider.native.quoteCalls.length,before.quotes);assert.equal(f.provider.native.paymentCalls.length,before.posts);
+      const saved=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[row.id])).rows[0];
+      assert.equal(saved.command_hash,before.command);assert.equal(saved.snapshot_ciphertext,before.cipher);
+      assert.equal(openOrderSnapshot(saved,f.env.PAYLOAD_ENCRYPTION_KEY).config.orderAddressVersion,undefined);
+      const p=testOrderPayload(saved,f.env.PAYLOAD_ENCRYPTION_KEY);assert.equal(p.order.billingAddress.firstName,'Buyer Private Name');assert.equal(p.order.shippingAddress.lastName,'');
+    });
+  } finally {
+    if(pool)await pool.end();
+    if(started)execFileSync(join(bin,'pg_ctl'),['-D',data,'-m','immediate','-w','stop'],{stdio:'pipe'});
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('unrecognized province is rejected before native quote, card-token verification, checkout creation and payment', async()=>{
+  const f=fixture();
+  f.input.shippingAddress.state='Not a real province';
+  await assert.rejects(()=>f.checkout.create(f.row.id,f.input),{code:'shopper_address_region_invalid'});
+  assert.equal(f.state.checkouts.size,0);
+  assert.equal(f.state.nativeReads,0);
+  assert.equal(f.provider.tokenReads,0);
+  assert.equal(f.provider.native.quotes.size,0);
+  assert.equal(f.provider.native.payments.size,0);
+  assert.equal(f.ledger.attempts.size,0);
 });

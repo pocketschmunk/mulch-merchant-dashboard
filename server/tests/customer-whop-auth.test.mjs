@@ -126,7 +126,7 @@ function fixture(overrides = {}) {
   const shopperCheckout = { authorize: async (checkoutId, capability) => {
     if (checkoutId !== c.id || sha(capability) !== c.capability_hash || Date.parse(c.capability_expires_at) <= Date.now()) throw new AppError('not_found', 'Checkout not found.', 404);
     return clone(c);
-  }, rateLimit: async () => {} };
+  }, rateLimit: async (...args) => { (f.rateLimits ??= []).push(args); if (f.rateError) throw f.rateError; } };
   const nativeSetup = () => ({ id: 'sint_Test', account_id: binding.accountId, user: { id: f.subject, email: 'DO_NOT_EXPOSE@example.test', name: 'DO_NOT_EXPOSE' },
     status: f.nativeStatus, payment_method_type: 'card', member_id: 'mber_Test', payment_method_id: 'payt_Test',
     client_secret: 'sint_secret_EPHEMERAL', provider_private: 'DO_NOT_EXPOSE', ...f.setupOverride });
@@ -321,6 +321,138 @@ test('expired flows/sessions, duplicate cookies and local logout are unusable; n
   assert.equal((await f.call('/api/customer-auth/logout', { headers: { cookie: oldCookie } })).status, 401); assert.equal(count(f, '/oauth/revoke'), 1);
   const sessionExpired = fixture(); await sessionExpired.signIn(); [...sessionExpired.data[names[1]].values()][0].expires_at = new Date(Date.now() - 1).toISOString();
   await assert.rejects(sessionExpired.controller.authenticate(sessionExpired.authReq(), { storeId: sessionExpired.store.id, accountId: sessionExpired.binding.accountId }));
+});
+
+test('logout GET exposes only availability and encrypted session CSRF without provider calls or mutations', async () => {
+  const f = fixture(); const signed = await f.signIn(), row = [...f.data[names[1]].values()][0];
+  const stored = new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY).open(row.private_ciphertext, `mulch-customer-session:${row.id}`);
+  assert.notEqual(stored.csrf, signed.prepared.value.csrf); f.csrf = secret(); f.throwUserinfo = true;
+  const before = clone(Object.entries(f.data).map(([name, rows]) => [name, [...rows.values()]])), calls = f.calls.length, logs = f.logs.length;
+  const result = await f.call('/api/customer-auth/logout', { method: 'GET', headers: {
+    'x-mulch-checkout-token': undefined, 'x-mulch-customer-csrf': undefined,
+    authorization: 'Bearer user_Forged', 'x-customer-id': 'user_Forged'
+  } });
+  assert.equal(result.handled, true); assert.equal(result.status, 200);
+  assert.deepEqual(result.value, { logoutAvailable: true, csrf: stored.csrf }); noPrivate(result.value);
+  assert.match(result.headers['cache-control'], /no-store/); assert.equal(result.headers['set-cookie'], undefined);
+  assert.equal(f.calls.length, calls); assert.equal(f.data[names[2]].size, 0);
+  assert.deepEqual(Object.entries(f.data).map(([name, rows]) => [name, [...rows.values()]]), before);
+  assert.ok(f.logs.slice(logs).every(v => /^SELECT\b/.test(v.sql)));
+  assert.ok(!f.logs.slice(logs).some(v => /mulch_shopper_checkouts|mulch_app_resources/.test(v.sql)));
+});
+
+test('logout GET gives only unavailable for absent, flow-only, expired, revoked, duplicate or forged cookies', async () => {
+  const absent = fixture();
+  const flow = fixture(); await flow.call('prepare');
+  const f = fixture(); const signed = await f.signIn(), row = [...f.data[names[1]].values()][0];
+  const cases = [[absent, {}], [flow, {}], [f, { cookie: undefined }], [f, { cookie: signed.flowCookie }],
+    [f, { cookie: f.cookie + '; ' + f.cookie }], [f, { cookie: `${COOKIE}=${secret()}` }], [f, { cookie: `${COOKIE}=invalid` }]];
+  for (const [current, headers] of cases) {
+    const calls = current.calls.length, logs = current.logs.length;
+    const result = await current.call('/api/customer-auth/logout', { method: 'GET', headers: {
+      authorization: `Bearer ${current.access}`, 'x-customer-id': current.subject, ...headers
+    } });
+    assert.equal(result.status, 200); assert.deepEqual(result.value, { logoutAvailable: false });
+    assert.match(result.headers['cache-control'], /no-store/); assert.equal(result.headers['set-cookie'], undefined);
+    assert.equal(current.calls.length, calls); assert.ok(current.logs.slice(logs).every(v => /^SELECT\b/.test(v.sql)));
+  }
+  const original = clone(row), calls = f.calls.length;
+  for (const changes of [{ expires_at: new Date(Date.now() - 60000).toISOString() }, { expires_at: 'invalid' },
+    { revoked_at: new Date().toISOString() }]) {
+    Object.assign(row, original, changes); const before = clone(row);
+    const result = await f.call('/api/customer-auth/logout', { method: 'GET' });
+    assert.equal(result.status, 200); assert.deepEqual(result.value, { logoutAvailable: false });
+    assert.equal(result.headers['set-cookie'], undefined); assert.deepEqual(row, before);
+  }
+  assert.equal(f.calls.length, calls); assert.equal(f.data[names[2]].size, 0);
+});
+
+test('logout GET survives different buyer capabilities and expired old checkout or store authority without granting identity', async () => {
+  const f = fixture(); await f.signIn(); const expected = { storeId: f.store.id, accountId: f.binding.accountId }, newCap = secret();
+  let calls = f.calls.length;
+  const changed = await f.call('/api/customer-auth/logout', { method: 'GET', headers: { 'x-mulch-checkout-token': newCap } });
+  assert.equal(changed.status, 200); assert.deepEqual(changed.value, { logoutAvailable: true, csrf: f.csrf });
+  assert.equal(f.calls.length, calls);
+  await assert.rejects(f.controller.authenticate(f.authReq('GET', { 'x-mulch-checkout-token': newCap }), expected), e => e.code === 'customer_auth_required');
+  const expiredAt = new Date(Date.now() - 60000).toISOString(), vault = new Vault(f.env.PAYLOAD_ENCRYPTION_KEY);
+  const snapshot = vault.open(f.c.snapshot_ciphertext, `mulch-shopper-snapshot:${f.c.id}`); snapshot.cart.expiresAt = expiredAt;
+  f.c.expires_at = expiredAt; f.c.capability_expires_at = expiredAt;
+  f.c.snapshot_ciphertext = vault.seal(snapshot, `mulch-shopper-snapshot:${f.c.id}`);
+  f.store.plan = 'basic'; f.store.consent = false; f.bindingOverride = { accountId: 'biz_Other' }; f.throwUserinfo = true;
+  calls = f.calls.length; const logs = f.logs.length;
+  for (const cap of [newCap, f.cap, undefined]) {
+    const result = await f.call('/api/customer-auth/logout', { method: 'GET', headers: { 'x-mulch-checkout-token': cap } });
+    assert.equal(result.status, 200); assert.deepEqual(result.value, { logoutAvailable: true, csrf: f.csrf }); noPrivate(result.value);
+  }
+  assert.equal(f.calls.length, calls); assert.ok(f.logs.slice(logs).every(v => /^SELECT\b/.test(v.sql)));
+  assert.ok(!f.logs.slice(logs).some(v => /mulch_shopper_checkouts|mulch_app_resources/.test(v.sql)));
+  await assert.rejects(f.controller.authenticate(f.authReq(), expected), e => e.code === 'customer_auth_binding_changed');
+  await assert.rejects(f.controller.portalSession(f.authReq(), { storeId: f.store.id }));
+  assert.equal((await f.call('session')).status, 404); assert.equal(f.data[names[2]].size, 0);
+  assert.equal(count(f, '/oauth/revoke'), 0); assert.equal(count(f, '/api/v1/setup_intents', 'POST'), 0);
+});
+
+test('logout GET fails closed on authenticated ciphertext, CSRF hash, app or subject corruption', async () => {
+  const f = fixture(); await f.signIn(); const row = [...f.data[names[1]].values()][0], original = clone(row);
+  const vault = new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY), aad = `mulch-customer-session:${row.id}`;
+  const data = vault.open(row.private_ciphertext, aad), calls = f.calls.length, logs = f.logs.length;
+  for (const changes of [{ private_ciphertext: 'DO_NOT_EXPOSE' },
+    { private_ciphertext: vault.seal(data, `mulch-customer-session:${randomUUID()}`) },
+    { private_ciphertext: vault.seal({ ...data, csrf: 'invalid' }, aad), csrf_hash: sha('invalid') },
+    { private_ciphertext: vault.seal({ ...data, csrf: secret() }, aad) },
+    { private_ciphertext: vault.seal({ ...data, csrf: undefined }, aad) },
+    { csrf_hash: sha(secret()) }, { csrf_hash: 'invalid' }, { csrf_hash: original.csrf_hash.toUpperCase() },
+    { app_id: 'app_Other' }, { app_id: undefined }, { subject: 'mber_Public' }, { subject: 'user_' }, { subject: 'user_Test-Buyer' }]) {
+    Object.assign(row, original, changes); const before = clone(row);
+    const result = await f.call('/api/customer-auth/logout', { method: 'GET' });
+    assert.equal(result.status, 401); assert.equal(result.value.error, 'customer_auth_required');
+    assert.equal(result.value.logoutAvailable, undefined); assert.equal(result.value.csrf, undefined); noPrivate(result.value);
+    assert.equal(result.headers['set-cookie'], undefined); assert.match(result.headers['cache-control'], /no-store/);
+    assert.deepEqual(row, before);
+  }
+  assert.equal(f.calls.length, calls); assert.ok(f.logs.slice(logs).every(v => /^SELECT\b/.test(v.sql)));
+});
+
+test('logout GET preserves existing safe GET origin, query denial, rate limits and no-store controls', async () => {
+  const f = fixture(); await f.signIn(); const calls = f.calls.length;
+  for (const origin of [undefined, 'https://evil.example.test']) {
+    const result = await f.call('/api/customer-auth/logout', { method: 'GET', headers: { origin } });
+    assert.equal(result.status, 200); assert.deepEqual(result.value, { logoutAvailable: true, csrf: f.csrf });
+    assert.equal(result.headers['access-control-allow-origin'], undefined); assert.equal(result.headers['set-cookie'], undefined);
+    assert.match(result.headers['cache-control'], /no-store/); assert.deepEqual(f.rateLimits.at(-1), ['customer-auth:SYNTHETIC', 120, 60]);
+  }
+  const limits = f.rateLimits.length;
+  const query = await f.call('/api/customer-auth/logout?extra=1', { method: 'GET' });
+  assert.equal(query.status, 400); assert.equal(query.value.error, 'invalid_input'); assert.equal(query.value.csrf, undefined);
+  assert.match(query.headers['cache-control'], /no-store/); assert.equal(f.rateLimits.length, limits);
+  f.rateError = new AppError('rate_limited', 'Synthetic rate limit.', 429);
+  const limited = await f.call('/api/customer-auth/logout', { method: 'GET' });
+  assert.equal(limited.status, 429); assert.equal(limited.value.csrf, undefined); assert.equal(limited.value.logoutAvailable, undefined);
+  assert.match(limited.headers['cache-control'], /no-store/); assert.equal(f.calls.length, calls);
+  assert.equal((await f.call('/api/customer-auth/logout', { method: 'DELETE' })).status, 429);
+  f.rateError = undefined; assert.equal((await f.call('/api/customer-auth/logout', { method: 'DELETE' })).status, 401);
+});
+
+test('logout POST retains exact origin and current CSRF, local revoke and cookie clear before best-effort provider revoke once', async () => {
+  const f = fixture(); const signed = await f.signIn(), row = [...f.data[names[1]].values()][0], logs = f.logs.length;
+  for (const headers of [{ origin: undefined }, { origin: 'https://evil.example.test' }, { origin: ORIGIN + '/' },
+    { 'x-mulch-customer-csrf': undefined }, { 'x-mulch-customer-csrf': secret() }, { 'x-mulch-customer-csrf': signed.prepared.value.csrf }]) {
+    const result = await f.call('/api/customer-auth/logout', { method: 'POST', headers });
+    assert.equal(result.status, 403); assert.equal(result.value.error, 'csrf_invalid'); assert.equal(result.headers['set-cookie'], undefined);
+  }
+  assert.equal(row.revoked_at, null); assert.equal(count(f, '/oauth/revoke'), 0);
+  assert.ok(!f.logs.slice(logs).some(v => /^UPDATE\b/.test(v.sql)));
+  const discovery = await f.call('/api/customer-auth/logout', { method: 'GET' });
+  const oldCookie = f.cookie; f.throwRevoke = true;
+  const result = await f.call('/api/customer-auth/logout', { method: 'POST', headers: { 'x-mulch-customer-csrf': discovery.value.csrf } });
+  assert.equal(result.status, 200); assert.deepEqual(result.value, { signedIn: false }); assert.ok(row.revoked_at);
+  assert.match(result.headers['set-cookie'], new RegExp(`^${COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax$`));
+  assert.deepEqual(f.rateLimits.at(-1), ['customer-auth:SYNTHETIC', 20, 60]);
+  assert.equal(count(f, '/oauth/revoke'), 1);
+  const revoke = f.calls.find(c => c.path === '/oauth/revoke'); assert.deepEqual(revoke.body, { token: f.refresh, client_id: APP });
+  assert.equal((await f.call('/api/customer-auth/logout', { method: 'POST', headers: { cookie: oldCookie } })).status, 401);
+  assert.deepEqual((await f.call('/api/customer-auth/logout', { method: 'GET', headers: { cookie: oldCookie } })).value, { logoutAvailable: false });
+  assert.equal(count(f, '/oauth/revoke'), 1); assert.equal(f.data[names[2]].size, 0);
 });
 
 test('setup requires genuine session, explicit off-session consent, native scopes, CSRF and exact current terms', async () => {

@@ -13,23 +13,24 @@ export function CustomerSubscriptionEnrollment(){
   const [accepted,setAccepted]=useState(false),[future,setFuture]=useState(false),[ready,setReady]=useState(false),[complete,setComplete]=useState(false),[billing,setBilling]=useState(blankBilling);
   const [setupStarted,setSetupStarted]=useState(false),[paymentStarted,setPaymentStarted]=useState(false);
   const [setupPending,setSetupPending]=useState(false),[paymentPending,setPaymentPending]=useState(false);
-  const setupAttempted=useRef(false),paymentAttempted=useRef(false);
+  const [logoutAvailable,setLogoutAvailable]=useState(false);
+  const setupAttempted=useRef(false),paymentAttempted=useRef(false),logoutAttempted=useRef(false);
   const scope=useRef<AbortController|null>(null),api=useRef<ReturnType<typeof createEnrollmentApi>|null>(null),route=useRef<ReturnType<typeof parseEnrollmentRoute>>(null),token=useRef('');
   const saved=useRef<ShopperCard|null>(null),payment=useRef<ShopperCard|null>(null),setupId=useRef<string|null>(null),setupCount=useRef(0),handled=useRef(new Set<string>());
   const emailNode=useRef<HTMLDivElement>(null),setupNode=useRef<HTMLDivElement>(null),setupBrand=useRef<HTMLDivElement>(null),paymentNode=useRef<HTMLDivElement>(null),paymentBrand=useRef<HTMLDivElement>(null);
   const key=(purpose:string)=>`mulch-customer-enrollment:${route.current?.checkoutId}:${route.current?.offerId}:${purpose}`;
   useEffect(()=>{
     const controller=new AbortController();scope.current=controller;
-    async function initialize(){try{
+    async function initialize(){let signedIn=false;try{
       const current=parseEnrollmentRoute(window.location.pathname);if(!current)throw Error();route.current=current;
       token.current=enrollmentCapability(current,window.location.hash,window.sessionStorage);
       if(window.location.hash||window.location.search)window.history.replaceState(null,'',window.location.pathname);
       api.current=createEnrollmentApi(current,token.current);
-      const next=await api.current.prepare(controller.signal);if(controller.signal.aborted)return;setSession(next);
+      const next=await api.current.prepare(controller.signal);if(controller.signal.aborted)return;signedIn=next.signedIn;setSession(next);setLogoutAvailable(signedIn);
       const prior=window.sessionStorage.getItem(key('subscription'));setupAttempted.current=window.sessionStorage.getItem(key('setup-started'))==='yes';paymentAttempted.current=window.sessionStorage.getItem(key('payment-started'))==='yes';setSetupStarted(setupAttempted.current);setPaymentStarted(paymentAttempted.current);
       if(next.signedIn){const loadedTerms=await api.current.terms(controller.signal);if(controller.signal.aborted)return;setTerms(loadedTerms);if(next.setupId){setupId.current=next.setupId;await readSetup(controller.signal);}if(prior){const loadedSubscription=await api.current.subscription(prior,controller.signal);if(controller.signal.aborted)return;setSubscription(loadedSubscription);}}
       const read=await createShopperApi().read(current.checkoutId,token.current,controller.signal);if(controller.signal.aborted)return;setCheckout({...read.checkout,status:read.status});
-    }catch{if(!controller.signal.aborted)setError(problem);}finally{if(!controller.signal.aborted)setLoading(false);}}
+    }catch{if(!controller.signal.aborted){setError(problem);if(!signedIn&&api.current){try{const available=await api.current.logoutSession(controller.signal);if(!controller.signal.aborted)setLogoutAvailable(available.logoutAvailable);}catch{}}}}finally{if(!controller.signal.aborted)setLoading(false);}}
     void initialize();return()=>{controller.abort();scope.current=null;};
   },[]);
   useEffect(()=>{if(setup&&terms&&setup.termsHash===terms.termsHash){setAccepted(true);setFuture(true);}},[setup?.termsHash,terms?.termsHash]);
@@ -55,6 +56,9 @@ export function CustomerSubscriptionEnrollment(){
     return()=>{parent.removeEventListener('abort',abort);controller.abort();if(payment.current===mounted)payment.current=null;};
   },[subscription?.id,checkout?.id,showPaymentCard]);
   async function signIn(){if(!api.current||!scope.current||busy)return;setBusy(true);setError('');try{window.location.assign(await api.current.signIn(scope.current.signal));}catch{setError(problem);setBusy(false);}}
+  async function signOut(){if(!api.current||!scope.current||scope.current.signal.aborted||busy||logoutAttempted.current)return;const controller=scope.current,signal=controller.signal;logoutAttempted.current=true;setBusy(true);setError('');
+    try{const result=await api.current.signOut(signal);if(signal.aborted)return;if(result.signedOut!==true)throw Error();setSession(null);setLogoutAvailable(false);controller.abort();window.location.assign(window.location.pathname);}
+    catch{if(!signal.aborted){logoutAttempted.current=false;setError('Sign-out could not be completed. No payment was submitted by this action.');setBusy(false);}}}
   async function prepareOffer(){if(!api.current||!route.current||!scope.current||busy||setupStarted||paymentStarted||subscription)return;
     setBusy(true);setError('');try{const path=await api.current.offerCheckout(enrollmentRequestId(route.current,'offer-checkout',window.sessionStorage),scope.current.signal);
       if(!scope.current.signal.aborted)window.location.assign(path);}catch{setError(problem);setBusy(false);}}
@@ -73,6 +77,7 @@ export function CustomerSubscriptionEnrollment(){
   async function check(){if(!scope.current||!api.current||busy)return;setBusy(true);try{if(subscription)setSubscription(await api.current.subscription(subscription.id,scope.current.signal));else if(setupId.current)await readSetup(scope.current.signal);else{const s=await api.current.session(scope.current.signal);setSession(s);if(s.setupId){setupId.current=s.setupId;await readSetup(scope.current.signal);}}}catch{setError(problem);}finally{setBusy(false);}}
   const field=(name:'email'|'name',label:string)=> <Field label={label}><input autoComplete={name==='name'?'billing name':'email'} value={billing[name]} onChange={e=>setBilling({...billing,[name]:e.target.value})} maxLength={name==='email'?254:120}/></Field>;
   return <div className="shopper-checkout"><header className="shopper-header"><Brand/><span>Customer subscription</span></header><main className="shopper-main"><section className="panel shopper-content"><h1>{terms?.title||'Set up your subscription'}</h1>{loading?<Loading text="Checking the current subscription and customer access…"/>:<>
+    {logoutAvailable&&<p><button className="button" disabled={busy} onClick={()=>void signOut()}>Sign out</button> <span className="fine-print">Signing out does not cancel a subscription.</span></p>}
     {!terms&&!setupStarted&&!paymentStarted&&!subscription&&<><p>A subscription offer needs its own server-priced, subscription-bound checkout with a fresh tax and shipping quote, even without a discount. Preparing it does not charge, save a card or enroll you; the original cart remains unchanged.</p><button className="button" disabled={busy||!api.current} onClick={()=>void prepareOffer()}>Prepare published offer checkout — no charge</button></>}
     {error&&<Notice error>{error}</Notice>}{!session?.signedIn?<><p>Sign in with Whop to bind your subscription to your verified customer account.</p><button className="button primary" disabled={busy||!session} onClick={()=>void signIn()}>Sign in with Whop</button></>:<>
       {terms&&<>{terms.trialDays>0&&<Notice>{terms.trialDays}-day free trial. No payment or paid order is created during the trial. Your first real saved-card charge is scheduled after the trial, with fresh verified pricing.</Notice>}{terms.discountPercent>0&&<p>{terms.discountPercent}% discount, rounded once on the merchandise total (quantity {terms.quantity}).</p>}<p>{money(Number(terms.grossMinor))} USD · {terms.cadence}. Includes tax {money(Number(terms.taxMinor))} and shipping {money(Number(terms.shippingMinor))}.</p><p className="fine-print">Each charge uses the agreed saved card and the merchant’s verified total. Changed tax or shipping totals require new consent; they are not silently collected. No catch-up charges or failed-payment retries. Cancel future renewals through the customer portal.</p>

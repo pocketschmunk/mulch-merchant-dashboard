@@ -18,6 +18,27 @@ test('hosted setup mode has no charge amount and can never submit a shopper paym
 test('initial page shows verification, never a fictitious live subscription or customer refund action',()=>{const html=renderToStaticMarkup(<CustomerSubscriptionEnrollment/>);assert.match(html,/Checking the current subscription/);assert.doesNotMatch(html,/Subscription status: active|Refund yourself|Payment verified/);});
 
 
+test('logout gets fresh cookie-bound CSRF without borrowing identity or making a financial request',async()=>{
+  const calls:{path:string;request:RequestInit}[]=[],currentCsrf='isolated-current-logout-csrf';
+  const fetcher=(async(path:RequestInfo|URL,request:RequestInit)=>{calls.push({path:String(path),request});return new Response(JSON.stringify(request.method==='GET'?{logoutAvailable:true,csrf:currentCsrf,user:{id:'user_Private'},access_token:'private'}:{signedIn:false}),{headers:{'content-type':'application/json'}});}) as typeof fetch;
+  const api=createEnrollmentApi(route,token,fetcher),signal=new AbortController().signal;
+  assert.deepEqual(await api.logoutSession(signal),{logoutAvailable:true});await api.signOut(signal);
+  assert.deepEqual(calls.map(v=>[v.path,v.request.method]),[['/api/customer-auth/logout','GET'],['/api/customer-auth/logout','GET'],['/api/customer-auth/logout','POST']]);
+  assert.equal((calls[2].request.headers as Record<string,string>)['X-Mulch-Customer-CSRF'],currentCsrf);assert.equal(calls[2].request.body,'{}');
+  for(const call of calls){assert.equal(call.request.credentials,'same-origin');assert.equal(call.request.cache,'no-store');assert.equal(call.request.redirect,'error');assert.equal(call.request.referrerPolicy,'no-referrer');}
+});
+test('missing logout cookie has no mutation, and malformed logout state cannot fabricate CSRF',async()=>{
+  for(const value of [{logoutAvailable:false},{logoutAvailable:true,csrf:''},{logoutAvailable:true,csrf:'invalid\ncsrf'},{signedIn:true,csrf}]){
+    let count=0;const fetcher=(async()=>{count++;return new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});}) as typeof fetch;
+    const api=createEnrollmentApi(route,token,fetcher),signal=new AbortController().signal;
+    await assert.rejects(api.signOut(signal));assert.equal(count,1);
+  }
+});
+test('logout does not claim completion from a denied or malformed POST',async()=>{
+  for(const failed of [true,false]){const fetcher=(async(_path:RequestInfo|URL,request:RequestInit)=>new Response(JSON.stringify(request.method==='GET'?{logoutAvailable:true,csrf}:{signedIn:true}),{status:request.method==='POST'&&failed?403:200,headers:{'content-type':'application/json'}})) as typeof fetch;
+    await assert.rejects(createEnrollmentApi(route,token,fetcher).signOut(new AbortController().signal));}
+});
+
 test('enrollment terms expose only a validated store UUID for same-origin portal navigation', async () => {
   const signal = new AbortController().signal;
   const terms = { storeId: setupId, title: 'Fixture subscription', cadence: 'monthly', grossMinor: '10800', taxMinor: '800', shippingMinor: '0' };
@@ -79,14 +100,15 @@ const syntheticCardResult: CardResult = { type: 'card', confirmationToken: 'ctok
 const subscriptionId = '00000000-0000-4000-8000-000000000102';
 const originalBilling = { email: 'buyer@example.test', name: 'Fixture Buyer',
   address: { country: 'US', state: 'CA', postal_code: '94105', city: 'Fixture City', line1: 'TEST ADDRESS' } };
-async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = false) {
-  const { JSDOM } = await import('jsdom');
+async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = false, boundary?:'terms'|'prepare', logoutFails=false, logoutWait?:ReturnType<typeof deferred<Record<string,unknown>>>) {
+  const { JSDOM, VirtualConsole } = await import('jsdom');
   const path = `/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`;
-  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: `https://enrollment.example.test${path}#token=${token}`, pretendToBeVisual: true });
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: `https://enrollment.example.test${path}#token=${token}`, pretendToBeVisual: true, virtualConsole:new VirtualConsole() });
   const win = dom.window, descriptors = new Map<string, PropertyDescriptor | undefined>();
   const tokenResult = deferred<CardResult>(), submissionResult = deferred<Record<string, unknown>>();
   const calls: { path: string; request: RequestInit }[] = [], nodes: Record<string, HTMLElement> = {};
   let mounts = 0, tokenCalls = 0, submissions = 0, destroys = 0, closed = false;
+  let logoutAvailable=true;
   const marker = `mulch-customer-enrollment:${checkoutId}:${offerId}:${mode === 'setup' ? 'setup' : 'payment'}-started`;
   if (mode === 'payment') win.sessionStorage.setItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:subscription`, subscriptionId);
   if (alreadyAttempted) win.sessionStorage.setItem(marker, 'yes');
@@ -96,7 +118,13 @@ async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = fal
   const fetcher: typeof fetch = async (url, init = {}) => {
     const current = String(url); calls.push({ path: current, request: init });
     let value: unknown;
-    if (current === mutationPath) { submissions++; value = await submissionResult.promise; }
+    if(current==='/api/customer-auth/logout'){
+      value=init.method==='GET'?(logoutAvailable?{logoutAvailable:true,csrf:'isolated-current-logout-csrf'}:{logoutAvailable:false}):{signedIn:false};
+      if(init.method==='POST'&&logoutFails)return new Response(JSON.stringify({error:'csrf_invalid'}),{status:403,headers:{'content-type':'application/json'}});
+      if(init.method==='POST'&&logoutWait)value=await logoutWait.promise;
+    }
+    else if(boundary==='prepare'&&current===auth+'/prepare'||boundary==='terms'&&current===`/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`)return new Response(JSON.stringify({error:'customer_auth_required'}),{status:401,headers:{'content-type':'application/json'}});
+    else if (current === mutationPath) { submissions++; value = await submissionResult.promise; }
     else if (current === auth + '/prepare' || current === auth + '/session') value = { signedIn: true, csrf };
     else if (current === `/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`) value = {
       terms: { storeId: setupId, title: 'Fixture subscription', cadence: 'monthly', grossMinor: '10800', taxMinor: '800', shippingMinor: '0', trialDays: 0 }, termsHash };
@@ -170,8 +198,46 @@ async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = fal
     for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
   }
   return { win, calls, nodes, tokenResult, submissionResult, savedSetup, mutationPath, button, click, start, settle, unmount, replaceRoute, close,
+    expireLogoutCookie:()=>{logoutAvailable=false;},
     counts: () => ({ mounts, tokenCalls, submissions, destroys }) };
 }
+for(const boundary of ['terms','prepare'] as const){
+  test(`explicit logout remains available after ${boundary} rejection, preserves attempts, and does not prepare a replacement cart`,async()=>{
+    const f=await mountEnrollment('payment',true,boundary);
+    try{
+      assert.match(f.win.document.body.textContent!,/Signing out does not cancel a subscription/);
+      assert.doesNotMatch(f.win.document.body.textContent!,/Save card — no charge|Confirm .* USD first payment/);
+      const before=new Map(Array.from({length:f.win.sessionStorage.length},(_,i)=>{const key=f.win.sessionStorage.key(i)!;return[key,f.win.sessionStorage.getItem(key)] as const;}));
+      const button=f.button('Sign out');assert.equal(button.disabled,false);
+      await React.act(async()=>{button.click();button.click();});await f.settle();
+      const posts=f.calls.filter(v=>v.request.method==='POST'&&v.path==='/api/customer-auth/logout');assert.equal(posts.length,1);
+      assert.equal((posts[0].request.headers as Record<string,string>)['X-Mulch-Customer-CSRF'],'isolated-current-logout-csrf');
+      for(const[key,value]of before)assert.equal(f.win.sessionStorage.getItem(key),value);
+      assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:0,destroys:0});
+      assert.ok(f.calls.every(v=>v.request.method==='GET'||v.path.endsWith('/prepare')||v.path==='/api/customer-auth/logout'));
+      assert.ok(![...f.win.document.querySelectorAll('button')].some(v=>v.textContent==='Sign out'));
+    }finally{await f.close();}
+  });
+}
+test('a failed explicit logout stays visible and never claims signed-out success or creates a payment',async()=>{
+  const f=await mountEnrollment('setup',true,'terms',true);
+  try{await f.click(f.button('Sign out'));assert.match(f.win.document.body.textContent!,/Sign-out could not be completed/);assert.equal(f.button('Sign out').disabled,false);assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:0,destroys:0});}
+  finally{await f.close();}
+});
+test('a session disappearing before explicit logout cannot masquerade as confirmed POST completion',async()=>{
+  const f=await mountEnrollment('setup',true,'terms');
+  try{f.expireLogoutCookie();await f.click(f.button('Sign out'));assert.match(f.win.document.body.textContent!,/Sign-out could not be completed/);assert.equal(f.button('Sign out').disabled,false);
+    assert.equal(f.calls.filter(v=>v.path==='/api/customer-auth/logout'&&v.request.method==='POST').length,0);
+    assert.equal(f.win.sessionStorage.getItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:setup-started`),'yes');
+  }finally{await f.close();}
+});
+test('route replacement ignores a late logout rejection without touching another route or financial state',async()=>{
+  const pending=deferred<Record<string,unknown>>(),f=await mountEnrollment('setup',true,'terms',false,pending);
+  try{await f.click(f.button('Sign out'));assert.equal(f.button('Sign out').disabled,true);await f.replaceRoute();
+    await React.act(async()=>pending.reject(new Error('Synthetic late logout failure')));await f.settle();
+    assert.equal(f.win.document.body.textContent,'Fixture destination');assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:0,destroys:0});
+  }finally{await f.close();}
+});
 for (const mode of ['setup', 'payment'] as const) {
   test(`deferred ${mode} token survives same-batch double click with exactly one scoped API submission`, async () => {
     const f = await mountEnrollment(mode);
@@ -180,6 +246,7 @@ for (const mode of ['setup', 'payment'] as const) {
       assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 0, destroys: 0 });
       for (const node of Object.values(f.nodes)) assert.equal(node.isConnected, true);
       assert.equal(f.button('Check this enrollment’s status').disabled, true);
+      assert.equal(f.button('Sign out').disabled, true);
       await React.act(async () => f.tokenResult.resolve(syntheticCardResult)); await f.settle();
       assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 1, destroys: 0 });
       for (const node of Object.values(f.nodes)) assert.equal(node.isConnected, true);

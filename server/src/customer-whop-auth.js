@@ -350,6 +350,15 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
       if (url.search) fail('invalid_input', 'Query parameters are not accepted.', 400);
       if (req.method !== 'GET') origin(req);
       if (typeof shopperCheckout.rateLimit === 'function') await shopperCheckout.rateLimit(`customer-auth:${req.socket?.remoteAddress || 'unknown'}`, req.method === 'GET' ? 120 : 20, 60);
+      if (url.pathname === '/api/customer-auth/logout' && req.method === 'GET') {
+        const row = await byCookie(req, 'session');
+        if (!row) { send(res, 200, { logoutAvailable: false }); return true; }
+        // Logout discovery is not identity or checkout authority; never freshen it.
+        if (row.app_id !== APP || !prefix(row.subject, 'user')) denied();
+        const data = privateData(row, 'session');
+        if (!token(data?.csrf) || !equal(sha(data.csrf), row.csrf_hash)) denied();
+        send(res, 200, { logoutAvailable: true, csrf: data.csrf }); return true;
+      }
       if (url.pathname === '/api/customer-auth/logout' && req.method === 'POST') {
         object(await readBody(req), []); const row = await byCookie(req, 'session'); if (!row) denied(); csrf(req, row);
         await pool.query('UPDATE mulch_customer_auth_sessions SET revoked_at=clock_timestamp() WHERE id=$1 AND revoked_at IS NULL', [row.id]);

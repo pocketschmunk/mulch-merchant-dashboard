@@ -42,9 +42,9 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
   if (!UUID.test(route.checkoutId) || !UUID.test(route.offerId) || !TOKEN.test(token)) throw invalid();
   const auth = `/api/customer-auth/checkouts/${route.checkoutId}/offers/${route.offerId}`;
   let csrf = '';
-  async function request(path: string, method: 'GET'|'POST', signal: AbortSignal, body?: unknown) {
+  async function request(path: string, method: 'GET'|'POST', signal: AbortSignal, body?: unknown, requestCsrf = csrf) {
     const response = await fetcher(path, { method, credentials:'same-origin', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer', signal,
-      headers:{Accept:'application/json','X-Mulch-Checkout-Token':token,...(csrf?{'X-Mulch-Customer-CSRF':csrf}:{}),...(method==='POST'?{'Content-Type':'application/json'}:{})},
+      headers:{Accept:'application/json','X-Mulch-Checkout-Token':token,...(requestCsrf?{'X-Mulch-Customer-CSRF':requestCsrf}:{}),...(method==='POST'?{'Content-Type':'application/json'}:{})},
       ...(body === undefined ? {} : {body:JSON.stringify(body)}) });
     if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw invalid();
     const value: unknown = await response.json(); if (!record(value)) throw invalid(); return value;
@@ -66,9 +66,21 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
     for (const key of ['nextRenewalAt','trialEndsAt']) if (value[key] != null && (typeof value[key] !== 'string' || !Number.isFinite(Date.parse(String(value[key]))))) throw invalid();
     return{id:value.id,state:String(value.state),...(typeof value.nextRenewalAt==='string'?{nextRenewalAt:value.nextRenewalAt}:{}),...(typeof value.trialEndsAt==='string'?{trialEndsAt:value.trialEndsAt}:{})};
   }
+  async function logoutState(signal:AbortSignal) {
+    const value=await request('/api/customer-auth/logout','GET',signal);
+    if(value.logoutAvailable===false)return{logoutAvailable:false as const};
+    if(value.logoutAvailable!==true||!string(value.csrf,512)||!TOKEN.test(value.csrf))throw invalid();
+    return{logoutAvailable:true as const,csrf:value.csrf};
+  }
   return {
     prepare: async(signal:AbortSignal)=>session(await request(auth+'/prepare','POST',signal,{})),
     session: async(signal:AbortSignal)=>session(await request(auth+'/session','GET',signal)),
+    async logoutSession(signal:AbortSignal){return{logoutAvailable:(await logoutState(signal)).logoutAvailable};},
+    async signOut(signal:AbortSignal){
+      const current=await logoutState(signal);if(!current.logoutAvailable)throw invalid();
+      const value=await request('/api/customer-auth/logout','POST',signal,{},current.csrf);
+      if(value.signedIn!==false)throw invalid();csrf='';return{signedOut:true as const};
+    },
     async offerCheckout(requestId:string,signal:AbortSignal) {
       if(!UUID.test(requestId))throw invalid();
       const v=await request(`/api/customer-subscriptions/checkouts/${route.checkoutId}/offers/${route.offerId}`,'POST',signal,{requestId,confirmed:true});

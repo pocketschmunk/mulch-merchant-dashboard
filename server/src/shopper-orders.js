@@ -26,17 +26,21 @@ async function schemaReady(pool) {
  */
 export function createShopperOrderWriteback({pool,models,shopify,env = {}} = {}) {
   const settings = Object.freeze({...env});
-  // `models` is accepted for the composition contract. Durable identities are
-  // independently read through this controller's locked connection, not a public projection.
-  void models;
+  const paymentAuthorization = models?.fees?.paymentAuthorization;
+  const nativeApproved = GATES.every(key => settings[key] === 'true');
+  const scoped = !nativeApproved && settings.MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED === 'yes'
+    && typeof paymentAuthorization?.assertReserved === 'function' && typeof paymentAuthorization?.schemaReady === 'function';
   const configured = settings.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true'
     && settings.MULCH_TRANSACTION_FEES_ENABLED === 'yes' && settings.WHOP_ENVIRONMENT === 'production'
     && settings.WHOP_PLATFORM_ACCOUNT_ID === MERCHANT_WHOP_PARENT
     && typeof settings.WHOP_API_KEY === 'string' && settings.WHOP_API_KEY.length > 0
     && settings.WHOP_API_KEY !== settings.MULCH_MERCHANT_WHOP_API_KEY && settings.WHOP_API_KEY !== settings.MULCH_BILLING_API_KEY
     && /^[a-fA-F0-9]{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY || '') && !/^0{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY)
-    && GATES.every(key => settings[key] === 'true') && typeof shopify?.withPaidOrderOwnership === 'function';
-  const ready = async () => configured && await schemaReady(pool);
+    && (nativeApproved || scoped) && typeof shopify?.withPaidOrderOwnership === 'function';
+  const ready = async () => {
+    try { return configured && await schemaReady(pool) && (!scoped || await paymentAuthorization.schemaReady()); }
+    catch { return false; }
+  };
   const fingerprint = payload => createHmac('sha256',Buffer.from(settings.PAYLOAD_ENCRYPTION_KEY,'hex'))
     .update('mulch-shopper-order-v1\0').update(JSON.stringify(payload)).digest('hex');
   async function status(id) {
@@ -68,6 +72,14 @@ export function createShopperOrderWriteback({pool,models,shopify,env = {}} = {})
     const snapshot = openOrderSnapshot(row,settings.PAYLOAD_ENCRYPTION_KEY);
     if (binding.shopDomain !== snapshot.binding.shopDomain || !/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(binding.shopDomain || '')
       || !/^gid:\/\/shopify\/Shop\/[1-9][0-9]*$/.test(binding.shopId || '')) throw orderIssue('identity_mismatch');
+    if (scoped) {
+      try {
+        await paymentAuthorization.assertReserved({storeId:row.store_id,attemptId:attempt.id,grossMinor:attempt.gross_minor,
+          operation:snapshot.config.paymentOperation,ownerId:row.owner_id,shopId:row.shop_id,shopDomain:binding.shopDomain,
+          parentAccountId:row.parent_account_id,accountId:row.account_id,productId:row.product_id,reviewId:row.review_id,
+          shippingResourceId:snapshot.review.shipping_resource_id,shippingVersion:snapshot.review.shipping_version},client);
+      } catch { throw orderIssue('identity_mismatch'); }
+    }
     const payload = buildShopperOrderPayload(row,attempt,snapshot);
     return {row,attempt,binding,payload,hash:fingerprint(payload)};
   }
@@ -111,7 +123,7 @@ export function createShopperOrderWriteback({pool,models,shopify,env = {}} = {})
   async function complete(id) {
     if (!UUID.test(id || '')) return safeState('blocked','checkout_unavailable');
     if (!configured) return safeState('blocked','writes_disabled');
-    if (!(await schemaReady(pool))) return safeState('blocked','schema_unavailable');
+    if (!(await ready())) return safeState('blocked','schema_unavailable');
     let client;
     try { client = await pool.connect(); } catch { return safeState('unknown','storage_unavailable'); }
     let locked = false, broken = false;

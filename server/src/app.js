@@ -56,7 +56,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   const shopperOrders = suppliedShopperOrders ?? createShopperOrderWriteback({ pool, models, shopify, env });
   models.orderWriteback = shopperOrders;
   let shopperCheckout, productRuntimes;
-  const shopperCompletion = suppliedShopperCompletion ?? createShopperCompletion({ pool, env,
+  const shopperCompletion = suppliedShopperCompletion ?? createShopperCompletion({ pool, env, paymentAuthorization:models.fees.paymentAuthorization,
     processJob: async job => {
       const result = await shopperCheckout.reconcileCompletion(job);
       try { await productRuntimes?.completed(job, result); } catch { /* Attribution never changes payment/order outcomes. */ }

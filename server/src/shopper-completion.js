@@ -24,7 +24,7 @@ const MAX_ATTEMPTS = 12, BATCH = 5, LEASE_SECONDS = 120;
 // Explicit projections only. In particular, no buyer/contact, ciphertext, token,
 // signature, provider response or raw webhook JSON is read into the queue.
 const RESOLVE = `SELECT c.id AS checkout_id,c.store_id,c.owner_id,c.provider,c.environment,c.parent_account_id,
-  c.account_id,c.product_id,c.api_date,c.payload_version,c.shop_id,c.command_hash,c.gross_minor::text,c.tax_minor::text,
+  c.account_id,c.product_id,c.review_id,c.api_date,c.payload_version,c.shop_id,c.command_hash,c.gross_minor::text,c.tax_minor::text,
   a.id AS attempt_id,a.command_key,a.order_reference,a.request_hash,a.payment_id,a.status AS payment_status,
   a.first_submit_at,a.gross_minor::text AS attempt_gross,a.tax_minor::text AS attempt_tax,
   f.id AS fee_store_id,f.merchant_id,f.account_id AS fee_account,f.product_id AS fee_product,f.shop_domain AS fee_shop,
@@ -76,12 +76,15 @@ function signedHeaders(req) {
  * ledger before any Shopify order operation. A notification is never capture proof.
  * ready() is a safe boolean; webhook() throws sanitized AppError HTTP failures.
  */
-export function createShopperCompletion({ pool, env = {}, processJob, verifyWebhook = unwrapWebhook } = {}) {
+export function createShopperCompletion({ pool, env = {}, paymentAuthorization, processJob, verifyWebhook = unwrapWebhook } = {}) {
   const settings = Object.freeze({ ...env });
   const secret = settings.MULCH_SHOPPER_WHOP_WEBHOOK_SECRET;
+  const nativeApproved = GATES.every(key => settings[key] === 'true');
+  const scoped = !nativeApproved && settings.MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED === 'yes'
+    && typeof paymentAuthorization?.assertReserved === 'function' && typeof paymentAuthorization?.schemaReady === 'function';
   const configured = settings.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true'
     && settings.MULCH_SHOPPER_CHECKOUT_ENABLED === 'yes' && settings.MULCH_TRANSACTION_FEES_ENABLED === 'yes'
-    && settings.WHOP_ENVIRONMENT === 'production' && GATES.every(key => settings[key] === 'true')
+    && settings.WHOP_ENVIRONMENT === 'production' && (nativeApproved || scoped)
     && typeof secret === 'string' && secret.length > 0 && secret.length <= 4096
     && secret !== settings.WHOP_WEBHOOK_SECRET && !!pool?.query && !!pool?.connect
     && typeof processJob === 'function' && typeof verifyWebhook === 'function';
@@ -91,6 +94,7 @@ export function createShopperCompletion({ pool, env = {}, processJob, verifyWebh
   async function ready() {
     if (!configured) return false; // Disabled installations do absolutely no I/O.
     try {
+      if (scoped && !await paymentAuthorization.schemaReady()) return false;
       const row = (await pool.query(`SELECT to_regclass('mulch_schema_migrations') AS migrations,
         to_regclass('mulch_shopper_completion_jobs') AS jobs,to_regclass('mulch_shopper_checkouts') AS checkouts,
         to_regclass('mulch_shopper_orders') AS orders,to_regclass('mulch_fee_attempts') AS attempts,
@@ -132,6 +136,13 @@ export function createShopperCompletion({ pool, env = {}, processJob, verifyWebh
       || row.native_owner !== row.owner_id || row.native_parent !== MERCHANT_WHOP_PARENT
       || row.external_id !== `mulch-store:${row.store_id}` || row.native_account !== row.account_id
       || row.native_shop_id !== row.shop_id || row.native_shop !== row.store_shop || row.native_state !== 'bound') conflict();
+    if (scoped) {
+      try {
+        await paymentAuthorization.assertReserved({storeId:row.store_id,attemptId:row.attempt_id,grossMinor:row.gross_minor,
+          ownerId:row.owner_id,shopId:row.shop_id,shopDomain:row.store_shop,parentAccountId:row.parent_account_id,
+          accountId:row.account_id,productId:row.product_id,reviewId:row.review_id},client);
+      } catch { conflict(); }
+    }
     if (checkoutId) {
       if (!PAYMENT.test(row.payment_id || '')) return null;
     } else {

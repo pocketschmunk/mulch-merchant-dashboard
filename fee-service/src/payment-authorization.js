@@ -51,9 +51,9 @@ function validate(input, kind) {
   } else if (kind === 'revoke') {
     if (!UUID.test(input.grantId)) fail('invalid_input', 400);
   } else {
-    if (!OPERATIONS.includes(input.operation)) fail('invalid_input', 400);
-    if (kind === 'payment' && !UUID.test(input.attemptId)) fail('invalid_input', 400);
-    if (kind === 'payment' || Object.hasOwn(input, 'grossMinor')) amount(input.grossMinor);
+    if ((kind !== 'reserved' || Object.hasOwn(input, 'operation')) && !OPERATIONS.includes(input.operation)) fail('invalid_input', 400);
+    if (['payment', 'reserved'].includes(kind) && !UUID.test(input.attemptId)) fail('invalid_input', 400);
+    if (['payment', 'reserved'].includes(kind) || Object.hasOwn(input, 'grossMinor')) amount(input.grossMinor);
   }
   return Object.freeze({ ...input, ...(kind === 'approve' ? { scopes: Object.freeze([...input.scopes]) } : {}) });
 }
@@ -190,6 +190,27 @@ export function createPaymentAuthorization({ pool }) {
       return view(g, totals, null);
     } catch (error) { throw safeError(error); }
   }
+  /** Historical proof ONLY: no current grant, reservation, budget reset or provider callback.
+   * Completion of the original captured payment survives expiry/revocation; callers
+   * must independently verify capture and the original payment/snapshot identity.
+   */
+  async function assertReserved(value, client = pool) {
+    const input = validate(value, 'reserved');
+    if (!await schemaReady(client)) fail('schema_unavailable', 503);
+    try {
+      const g = (await client.query(`SELECT g.*,p.store_id AS reservation_store_id,
+        p.gross_minor::text AS reservation_gross_minor,p.operation AS reservation_operation
+        FROM mulch_merchant_payment_reservations p JOIN mulch_merchant_payment_authorizations g
+          ON g.id=p.grant_id AND g.store_id=p.store_id WHERE p.attempt_id=$1 AND p.store_id=$2`,
+      [input.attemptId,input.storeId])).rows[0];
+      if (!g || g.reservation_store_id !== input.storeId || g.reservation_gross_minor !== input.grossMinor
+        || !OPERATIONS.includes(g.reservation_operation)
+        || (input.operation && input.operation !== g.reservation_operation)) fail('attempt_conflict');
+      matches({...input,operation:g.reservation_operation},g);
+      return Object.freeze({grantId:g.id,storeId:input.storeId,attemptId:input.attemptId,
+        operation:g.reservation_operation,grossMinor:g.reservation_gross_minor,mode:g.mode});
+    } catch (error) { throw safeError(error); }
+  }
   async function approve(value) {
     // The controller calls these operations; persisted/public grants call them scopes.
     if (value && Object.hasOwn(value, 'operations')) {
@@ -253,5 +274,5 @@ export function createPaymentAuthorization({ pool }) {
         reservedGrossMinor: totals.gross, reservedPayments: totals.count }));
     });
   }
-  return Object.freeze({ schemaReady, status, assertAllowed, withPayment, approve, revoke });
+  return Object.freeze({ schemaReady, status, assertAllowed, assertReserved, withPayment, approve, revoke });
 }

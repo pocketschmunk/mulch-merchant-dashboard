@@ -25,6 +25,7 @@ export function createScopedPaymentAuthorization({ pool, env = {} }) {
     approve: input => policy.approve(input),
     revoke: input => policy.revoke(input),
     assertAllowed: authorized,
+    assertReserved: (input, client) => policy.assertReserved(input, client),
     async withPayment(input, work) {
       await authorized(input);
       return policy.withPayment(nativeProductionApproved(settings) ? input : {...input,mode:'verification'}, work);

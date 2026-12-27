@@ -28,7 +28,7 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
   }, []);
   useEffect(() => {
     const controller = new AbortController(); scope.current = controller;
-    setLoading(true); setAcceptance(null); setOffers([]); setError(''); setConsented(false); setAttempted(false);
+    setLoading(true); setBusy(false); setAcceptance(null); setOffers([]); setError(''); setConsented(false); setAttempted(false);
     started.current = false; preparing.current = false; handled.current.clear();
     const hash = location.indexOf('#'), path = hash < 0 ? location : location.slice(0, hash);
     const route = parseCustomerOfferRoute(path);
@@ -48,7 +48,9 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
     const value = latest.current, signal = scope.current?.signal;
     if (!value || !api.current || signal?.aborted || reading.current) return;
     reading.current = true;
-    try { const next = await api.current.read(value.acceptance.id, value.token); if (!signal?.aborted && latest.current?.acceptance.id === value.acceptance.id) { setAcceptance(next); setError(''); } }
+    try { const next = await api.current.read(value.acceptance.id, value.token); if (!signal?.aborted && latest.current?.acceptance.id === value.acceptance.id) {
+      setAcceptance(next); if (!started.current || next.acceptance.state !== 'prepared') setError('');
+    } }
     catch (err) { if (!signal?.aborted) setError(safeError(err)); }
     finally { reading.current = false; }
   }
@@ -64,7 +66,8 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
   }, [acceptance?.checkout?.clientSecret, acceptance?.checkout?.status]);
   const canSubmit = !!acceptance && customerAcceptanceCanSubmit(acceptance, now);
   const savedCard = acceptance?.paymentMode === 'saved_card';
-  const showCard = canSubmit && acceptance?.acceptance.kind === 'post_purchase' && !savedCard && !attempted;
+  // Starting the one allowed attempt must not tear down the SDK while its token or submission is pending.
+  const showCard = acceptance?.acceptance.kind === 'post_purchase' && !savedCard && (busy || canSubmit && !attempted);
   useEffect(() => {
     const value = latest.current;
     if (!showCard || !value?.checkout || !value.billing || !value.checkoutUrl || !cardNode.current || !branding.current) return;
@@ -92,20 +95,25 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
   }
   async function accept() {
     const value = latest.current, signal = scope.current?.signal, mounted = card.current;
-    if (!value || !api.current || started.current || !consented || !customerAcceptanceCanSubmit(value) || signal?.aborted
+    if (!value || !api.current || !signal || started.current || !consented || !customerAcceptanceCanSubmit(value) || signal.aborted
       || value.acceptance.kind === 'post_purchase' && value.paymentMode !== 'saved_card' && (!mounted || !value.billing || !ready || !complete)) return;
     started.current = true; setAttempted(true); setBusy(true); setError('');
+    let submitted = false;
     try {
       let confirmationToken: string | undefined;
       if (value.acceptance.kind === 'post_purchase' && value.paymentMode !== 'saved_card') {
         const result = await mounted!.createConfirmationToken({ billingDetails: value.billing! });
         if (result.type !== 'card') throw new Error('unsupported method'); confirmationToken = result.confirmationToken;
       }
-      if (signal?.aborted) return;
+      if (signal.aborted) return;
+      submitted = true;
       const result = await api.current.accept(value, confirmationToken);
-      if (!signal?.aborted) setAcceptance(result);
-    } catch (err) { if (!signal?.aborted) { setError(safeError(err)); await refresh(); } }
-    finally { mounted?.destroy(); if (card.current === mounted) card.current = null; if (!signal?.aborted) setBusy(false); }
+      if (!signal.aborted) setAcceptance(result);
+    } catch (err) { if (!signal.aborted) {
+      setError(submitted ? safeError(err) : 'Secure card confirmation could not be created. No payment was submitted. Check this same acceptance or contact the merchant; do not submit another payment.');
+      if (submitted) await refresh();
+    } }
+    finally { mounted?.destroy(); if (card.current === mounted) card.current = null; if (!signal.aborted) setBusy(false); }
   }
   return <div className="shopper-checkout"><header className="shopper-header"><Brand /><span>Optional customer offers</span></header>
     <main className="shopper-main"><section className="panel"><span className="eyebrow">YOUR CHOICE</span><h1>{acceptance?.acceptance.kind === 'retention' ? 'Review your retention offer' : 'An optional additional purchase'}</h1>

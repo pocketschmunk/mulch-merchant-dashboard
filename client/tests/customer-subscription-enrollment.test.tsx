@@ -65,3 +65,184 @@ test('zero-discount scope rejection exposes the existing explicit no-charge offe
     for (const name of names) { const descriptor = previous.get(name); if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); }
   }
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void, reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+type CardResult = { type: 'card'; confirmationToken: string };
+let sdkCreate: (options: Record<string, unknown>) => unknown;
+// loadWhop caches its constructor; each fixture supplies a fresh, entirely local SDK handle.
+const localSdk = () => ({ payments: { create: (options: Record<string, unknown>) => sdkCreate(options) } });
+const syntheticCardResult: CardResult = { type: 'card', confirmationToken: 'ctok_DeferredFixture' };
+const subscriptionId = '00000000-0000-4000-8000-000000000102';
+const originalBilling = { email: 'buyer@example.test', name: 'Fixture Buyer',
+  address: { country: 'US', state: 'CA', postal_code: '94105', city: 'Fixture City', line1: 'TEST ADDRESS' } };
+async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = false) {
+  const { JSDOM } = await import('jsdom');
+  const path = `/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`;
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: `https://enrollment.example.test${path}#token=${token}`, pretendToBeVisual: true });
+  const win = dom.window, descriptors = new Map<string, PropertyDescriptor | undefined>();
+  const tokenResult = deferred<CardResult>(), submissionResult = deferred<Record<string, unknown>>();
+  const calls: { path: string; request: RequestInit }[] = [], nodes: Record<string, HTMLElement> = {};
+  let mounts = 0, tokenCalls = 0, submissions = 0, destroys = 0, closed = false;
+  const marker = `mulch-customer-enrollment:${checkoutId}:${offerId}:${mode === 'setup' ? 'setup' : 'payment'}-started`;
+  if (mode === 'payment') win.sessionStorage.setItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:subscription`, subscriptionId);
+  if (alreadyAttempted) win.sessionStorage.setItem(marker, 'yes');
+  const auth = `/api/customer-auth/checkouts/${checkoutId}/offers/${offerId}`;
+  const mutationPath = mode === 'setup' ? auth + '/setup' : `/api/customer-subscriptions/${subscriptionId}/start`;
+  const savedSetup = { setupId, status: 'succeeded', termsHash, nativeSetupIntentId: 'sint_Fixture' };
+  const fetcher: typeof fetch = async (url, init = {}) => {
+    const current = String(url); calls.push({ path: current, request: init });
+    let value: unknown;
+    if (current === mutationPath) { submissions++; value = await submissionResult.promise; }
+    else if (current === auth + '/prepare' || current === auth + '/session') value = { signedIn: true, csrf };
+    else if (current === `/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`) value = {
+      terms: { storeId: setupId, title: 'Fixture subscription', cadence: 'monthly', grossMinor: '10800', taxMinor: '800', shippingMinor: '0', trialDays: 0 }, termsHash };
+    else if (current === `/api/customer-auth/setups/${setupId}`) value = savedSetup;
+    else if (current === `/api/customer-subscriptions/${subscriptionId}`) value = { id: subscriptionId, state: 'enrolled' };
+    else if (current === `/api/shopper/checkouts/${checkoutId}`) value = { status: 'prepared', checkout: {
+      id: checkoutId, storeName: 'Fixture Store', currency: 'usd', paymentAccountId: 'biz_Fixture',
+      grossMinor: 10800, taxMinor: 800, subtotalMinor: 10000, shippingMinor: 0, discountMinor: 0,
+      expiresAt: new Date(Date.now() + 600000).toISOString(),
+      items: [{ variantId: 'gid://shopify/ProductVariant/12', quantity: 1, title: 'Fixture item', unitPriceMinor: 10000, lineTotalMinor: 10000 }] } };
+    else assert.fail('No unscoped or external request is allowed');
+    return new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+  };
+  for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'Event', 'MouseEvent', 'IS_REACT_ACT_ENVIRONMENT', 'fetch']) {
+    descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    const value = key === 'window' ? win : key === 'document' ? win.document : key === 'navigator' ? win.navigator
+      : key === 'IS_REACT_ACT_ENVIRONMENT' ? true : key === 'fetch' ? fetcher : (win as any)[key];
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  (win as any).WhopElements = localSdk;
+  sdkCreate = options => {
+    mounts++; assert.equal(options.accountId, 'biz_Fixture'); assert.equal(options.mode, mode === 'setup' ? 'setup' : 'payment');
+    assert.deepEqual(options.paymentMethodConfiguration, { enabled: ['card'], disabled: ['shop_pay'], include_platform_defaults: false });
+    assert.equal(options.returnUrl, win.location.origin + path);
+    if (mode === 'setup') assert.equal('amount' in options, false); else assert.equal(options.amount, 10800);
+    return {
+      create(kind: string, callbacks: { onReady: () => void; onChange?: (event: { complete: boolean }) => void }) {
+        return { mount(node: HTMLElement) { nodes[kind] = node; callbacks.onReady(); callbacks.onChange?.({ complete: true }); } };
+      },
+      createConfirmationToken(input: unknown) {
+        assert.equal(destroys, 0, 'The mounted SDK must be alive when token creation starts');
+        assert.deepEqual(input, mode === 'setup' ? {} : { billingDetails: originalBilling }); tokenCalls++;
+        return tokenResult.promise;
+      },
+      destroy() { destroys++; }
+    };
+  };
+  const { createRoot } = await import('react-dom/client'), root = createRoot(win.document.getElementById('root')!);
+  async function settle() { await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); }
+  async function click(node: Element) { await React.act(async () => { node.dispatchEvent(new win.MouseEvent('click', { bubbles: true })); }); await settle(); }
+  function button(text: string) { const found = [...win.document.querySelectorAll('button')].find(node => node.textContent === text); assert.ok(found); return found; }
+  await React.act(async () => root.render(<CustomerSubscriptionEnrollment/>)); await settle();
+  async function start() {
+    if (mode === 'setup') {
+      const consent = win.document.querySelectorAll('input[type="checkbox"]');
+      assert.equal(consent.length, 2); assert.equal(mounts, 0, 'Neither terms nor future-use consent may be inferred');
+      await click(consent[0]); assert.equal(mounts, 0, 'Both genuine consents are required'); await click(consent[1]);
+    } else {
+      const inputs = win.document.querySelectorAll('input');
+      const values = [originalBilling.email, originalBilling.name, originalBilling.address.line1, '', originalBilling.address.city,
+        originalBilling.address.state, originalBilling.address.postal_code, originalBilling.address.country];
+      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')!.set!;
+      for (let i = 0; i < inputs.length; i++) await React.act(async () => { setValue.call(inputs[i], values[i]); inputs[i].dispatchEvent(new win.Event('input', { bubbles: true })); });
+    }
+    const submit = button(mode === 'setup' ? 'Save card — no charge' : 'Confirm $108.00 USD first payment');
+    assert.equal(submit.disabled, false);
+    await React.act(async () => {
+      // Both clicks run before React commits state; only the synchronous attempt ref can block the second.
+      submit.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+      submit.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+    }); await settle();
+    assert.equal(win.sessionStorage.getItem(marker), 'yes');
+  }
+  async function unmount() { if (!closed) { closed = true; await React.act(async () => root.unmount()); } }
+  async function replaceRoute() {
+    win.history.pushState(null, '', '/customer-portal/' + setupId);
+    await React.act(async () => root.render(<p>Fixture destination</p>)); await settle();
+  }
+  async function close() {
+    await unmount(); dom.window.close();
+    for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
+  }
+  return { win, calls, nodes, tokenResult, submissionResult, savedSetup, mutationPath, button, click, start, settle, unmount, replaceRoute, close,
+    counts: () => ({ mounts, tokenCalls, submissions, destroys }) };
+}
+for (const mode of ['setup', 'payment'] as const) {
+  test(`deferred ${mode} token survives same-batch double click with exactly one scoped API submission`, async () => {
+    const f = await mountEnrollment(mode);
+    try {
+      await f.start();
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 0, destroys: 0 });
+      for (const node of Object.values(f.nodes)) assert.equal(node.isConnected, true);
+      assert.equal(f.button('Check this enrollment’s status').disabled, true);
+      await React.act(async () => f.tokenResult.resolve(syntheticCardResult)); await f.settle();
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 1, destroys: 0 });
+      for (const node of Object.values(f.nodes)) assert.equal(node.isConnected, true);
+      const submission = f.calls.find(v => v.path === f.mutationPath)!;
+      assert.equal(submission.request.method, 'POST'); assert.equal(submission.request.credentials, 'same-origin');
+      const headers = submission.request.headers as Record<string, string>;
+      assert.equal(headers['X-Mulch-Customer-CSRF'], csrf); assert.equal(headers['X-Mulch-Checkout-Token'], token);
+      const body = JSON.parse(String(submission.request.body));
+      if (mode === 'setup') {
+        assert.deepEqual(Object.keys(body).sort(), ['accepted', 'allowOffSession', 'confirmationToken', 'requestId', 'termsHash']);
+        assert.equal(body.accepted, true); assert.equal(body.allowOffSession, true); assert.equal(body.termsHash, termsHash);
+      } else assert.deepEqual(Object.keys(body), ['confirmationToken']);
+      assert.equal(body.confirmationToken, syntheticCardResult.confirmationToken);
+      await React.act(async () => f.submissionResult.resolve(mode === 'setup' ? f.savedSetup : { id: subscriptionId, state: 'enrolled' })); await f.settle();
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 1, destroys: 1 });
+      for (const node of Object.values(f.nodes)) assert.equal(node.isConnected, false);
+      await f.click(f.button('Check this enrollment’s status')); await f.click(f.button('Check this enrollment’s status'));
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 1, destroys: 1 });
+      assert.ok(f.calls.every(v => !/\/pay$|\/enrollments$|\/customer-auth\/.*\/start$/.test(v.path)));
+    } finally { await f.close(); }
+  });
+  test(`failed deferred ${mode} token preserves the safe error and permits only read-only recovery`, async () => {
+    const f = await mountEnrollment(mode);
+    try {
+      await f.start(); assert.equal(f.counts().destroys, 0);
+      await React.act(async () => f.tokenResult.reject(new Error('Synthetic private provider failure'))); await f.settle();
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 0, destroys: 1 });
+      assert.match(f.win.document.body.textContent!, /No replacement payment will be submitted/);
+      assert.doesNotMatch(f.win.document.body.textContent!, /Synthetic private provider failure/);
+      await f.click(f.button('Check this enrollment’s status')); await f.click(f.button('Check this enrollment’s status'));
+      assert.match(f.win.document.body.textContent!, /No replacement payment will be submitted/);
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 0, destroys: 1 });
+      for (const node of Object.values(f.nodes)) assert.equal(node.isConnected, false);
+      assert.ok(f.calls.every(v => v.request.method === 'GET' || v.path.endsWith('/prepare')));
+    } finally { await f.close(); }
+  });
+  test(`route replacement cleans up a pending ${mode} SDK and ignores its late token`, async () => {
+    const f = await mountEnrollment(mode);
+    try {
+      await f.start(); assert.equal(f.counts().destroys, 0); await f.replaceRoute();
+      assert.equal(f.counts().destroys, 1);
+      await React.act(async () => f.tokenResult.resolve(syntheticCardResult)); await f.settle();
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 0, destroys: 1 });
+      assert.equal(f.win.document.body.textContent, 'Fixture destination');
+    } finally { await f.close(); }
+  });
+  test(`unmount cleans up a pending ${mode} SDK and ignores its late rejection`, async () => {
+    const f = await mountEnrollment(mode);
+    try {
+      await f.start(); assert.equal(f.counts().destroys, 0); await f.unmount();
+      assert.equal(f.counts().destroys, 1);
+      await React.act(async () => f.tokenResult.reject(new Error('Synthetic late provider failure'))); await f.settle();
+      assert.deepEqual(f.counts(), { mounts: 1, tokenCalls: 1, submissions: 0, destroys: 1 });
+      assert.equal(f.win.document.getElementById('root')!.textContent, '');
+    } finally { await f.close(); }
+  });
+  test(`persisted ${mode} attempt cannot remount or resubmit after reload`, async () => {
+    const f = await mountEnrollment(mode, true);
+    try {
+      assert.deepEqual(f.counts(), { mounts: 0, tokenCalls: 0, submissions: 0, destroys: 0 });
+      assert.doesNotMatch(f.win.document.body.textContent!, /Save card — no charge|Confirm .* USD first payment/);
+      await f.click(f.button('Check this enrollment’s status'));
+      assert.deepEqual(f.counts(), { mounts: 0, tokenCalls: 0, submissions: 0, destroys: 0 });
+    } finally { await f.close(); }
+  });
+}

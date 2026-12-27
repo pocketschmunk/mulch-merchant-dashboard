@@ -2,6 +2,7 @@ import { isComplimentaryStore } from './complimentary-access.js';
 import { fail, uuid } from './security.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
 import { SHOP_QUERY, shopIdentity } from './shopify-provider.js';
+import { SCOPES, shopifyConfiguration } from './shopify-security.js';
 
 const changed = () => fail('shopper_binding_changed', 'The checkout store ownership changed. No mapping was reassigned.', 409);
 const remaining = deadline => {
@@ -34,8 +35,9 @@ export function createShopperAuthority({ pool, models, entitlements, shopify, me
   if (!pool?.query || !models?.storeRow || !entitlements?.access) {
     throw new TypeError('Durable store models and leased owner entitlements are required.');
   }
-  // Environment cannot grant shopper authority or choose an owner/account.
-  void env;
+  // Trusted environment only selects the existing scope policy; it cannot
+  // grant shopper authority or choose an owner/account.
+  const scopes = shopifyConfiguration(env).scopes || SCOPES;
   async function durable(storeId) {
     const result = await pool.query('SELECT id,owner_id,shop_domain,country FROM mulch_app_stores WHERE id=$1', [storeId]);
     if (result.rows.length !== 1) fail('not_found', 'Store not found.', 404);
@@ -99,7 +101,7 @@ export function createShopperAuthority({ pool, models, entitlements, shopify, me
           await authorize();
           // Verify native identity/scopes again before consequential downstream
           // work. This read is guarded by the same lock/generation/deadline.
-          const identity = shopIdentity(await native.read(SHOP_QUERY, {}), native.shop);
+          const identity = shopIdentity(await native.read(SHOP_QUERY, {}), native.shop, scopes);
           if (identity.id !== native.shopId) changed();
           const fresh = await merchantOnboarding.checkoutPaymentBinding(initial.row, native, authorize);
           sameBinding(binding, fresh);

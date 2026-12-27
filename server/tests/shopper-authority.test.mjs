@@ -6,7 +6,7 @@ import { createShopperAuthority } from '../src/shopper-authority.js';
 import { createShopify } from '../src/shopify.js';
 import { createMerchantOnboarding } from '../src/merchant-onboarding.js';
 import { merchantCreateBody, MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
-import { SCOPES, TEST_SHOP, shopifyConfiguration, encryptToken, decryptToken } from '../src/shopify-security.js';
+import { SCOPES, PAID_ORDER_SCOPES, TEST_SHOP, shopifyConfiguration, encryptToken, decryptToken } from '../src/shopify-security.js';
 import { merchantUse } from '../src/shopify-merchant-apps.js';
 import { SHOP_QUERY, PRODUCTS_QUERY } from '../src/shopify-provider.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from '../src/owner-admin.js';
@@ -22,11 +22,12 @@ test.beforeEach(t => {
   t.mock.method(net.Socket.prototype, 'connect', () => assert.fail('Database/network sockets are forbidden'));
 });
 
-function fixture({ admin = false, merchantApps = true, refresh = false } = {}) {
+function fixture({ admin = false, merchantApps = true, refresh = false, enabled } = {}) {
   const env = {
     APP_ORIGIN: 'https://merchant.example.test', SHOPIFY_SYNC_ENABLED: 'yes',
     SHOPIFY_ALLOWED_SHOPS: merchantApps ? 'paid-owned' : TEST_SHOP,
     SHOPIFY_MERCHANT_APPS_ENABLED: merchantApps ? 'yes' : undefined,
+    MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED: enabled,
     MULCH_SHOPIFY_CLIENT_ID: 'fixture-global-client-1111', MULCH_SHOPIFY_CLIENT_SECRET: 'fixture-global-secret-1111',
     MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     MULCH_MERCHANT_WHOP_ONBOARDING_ENABLED: 'yes', MULCH_MERCHANT_WHOP_PARENT_ACCOUNT_ID: MERCHANT_WHOP_PARENT,
@@ -52,7 +53,7 @@ function fixture({ admin = false, merchantApps = true, refresh = false } = {}) {
     owners: [], requested_information: [], private: 'PRIVATE_PROFILE' }];
   const config = shopifyConfiguration(env);
   const current = { store_id: row.id, owner_id: row.owner_id, shop_domain: row.shop_domain, shop_id: native.shopId,
-    status: 'connected', generation: 7, scopes: [...SCOPES], active_merchant_generation: merchantApps ? 5 : undefined,
+    status: 'connected', generation: 7, scopes: [...config.scopes], active_merchant_generation: merchantApps ? 5 : undefined,
     merchant_client_id: merchantApps ? 'fixture-merchant-client-1111' : undefined,
     access_expires_at: new Date(BASE + (refresh ? 10000 : 3600000)), refresh_expires_at: new Date(BASE + 86400000) };
   const credential = { owner_id: user.id, client_id: current.merchant_client_id, generation: current.active_merchant_generation };
@@ -62,7 +63,8 @@ function fixture({ admin = false, merchantApps = true, refresh = false } = {}) {
   current.refresh_ciphertext = encryptToken(config.key, 'PRIVATE_REFRESH_TOKEN', row.shop_domain, row.id, use('refresh'));
   const state = { current: structuredClone(row), durable: structuredClone(row), user: { ...user, verified: true, provider: 'email' },
     saved: structuredClone(saved), account: structuredClone(account), profiles: structuredClone(profiles), connection: current,
-    hasAccess: true, schema: true, accessHook: null, modelHook: null, queryHook: null, providerHook: null, nativeHook: null };
+    hasAccess: true, schema: true, accessHook: null, modelHook: null, queryHook: null, providerHook: null, nativeHook: null,
+    nativeScopes: null, refreshScopes: null };
   const calls = { queries: [], access: [], models: [], provider: [], native: [], connect: 0, release: 0, work: 0, sessions: 0 };
   let transactionSnapshot;
   const pool = {
@@ -135,14 +137,14 @@ function fixture({ admin = false, merchantApps = true, refresh = false } = {}) {
       assert.equal(body.client_secret, merchantApps ? 'PRIVATE_MERCHANT_SECRET' : env.MULCH_SHOPIFY_CLIENT_SECRET);
       if (state.nativeHook) await state.nativeHook('refresh');
       return { access_token: 'PRIVATE_ROTATED_ACCESS', refresh_token: 'PRIVATE_ROTATED_REFRESH', expires_in: 3600,
-        refresh_token_expires_in: 86400, scope: SCOPES.join(',') };
+        refresh_token_expires_in: 86400, scope: (state.refreshScopes || config.scopes).join(',') };
     },
     async graphql({ shop, accessToken, query, variables, signal }) {
       calls.native.push(query === SHOP_QUERY ? 'identity' : 'read');
       assert.equal(shop, row.shop_domain); assert.match(accessToken, /^PRIVATE_/); assert.equal(signal.aborted, false);
       if (state.nativeHook) await state.nativeHook(query === SHOP_QUERY ? 'identity' : 'read');
       return { data: query === SHOP_QUERY ? { shop: { id: state.connection.shop_id, myshopifyDomain: state.connection.shop_domain },
-        currentAppInstallation: { accessScopes: state.connection.scopes.map(handle => ({ handle })) } } : { products: { nodes: [] } } };
+        currentAppInstallation: { accessScopes: (state.nativeScopes || state.connection.scopes).map(handle => ({ handle })) } } : { products: { nodes: [] } } };
     }
   };
   const shopify = createShopify({ pool, env, models, transport });
@@ -371,6 +373,109 @@ test('withStore supplies trusted row/user/native/binding/assertCurrent and reche
   ]) {
     now = BASE; const x = fixture();
     await rejects(x.authority.withStore(x.row.id, async scope => { mutate(x); await scope.assertCurrent(); }), code);
+  }
+});
+
+test('withStore/assertCurrent accepts the paid-order policy with either saved and native scope representation', async () => {
+  const canonical = ['read_products', 'write_orders'];
+  for (const merchantApps of [true, false]) {
+    for (const savedScopes of [canonical, PAID_ORDER_SCOPES]) {
+      for (const nativeScopes of [canonical, PAID_ORDER_SCOPES]) {
+        const f = fixture({ enabled: 'true', merchantApps });
+        assert.equal(f.config.scopes, PAID_ORDER_SCOPES);
+        f.state.connection.scopes = [...savedScopes]; f.state.nativeScopes = [...nativeScopes];
+        const result = await f.authority.withStore(f.row.id, async scope => {
+          f.calls.work++;
+          const current = await scope.assertCurrent();
+          assert.equal(current.native.shopId, f.native.shopId);
+          assert.equal(current.binding.accountId, f.saved.account_id);
+          assert.deepEqual(current.user, f.user);
+          return { connected: true };
+        });
+        assert.deepEqual(result, { connected: true }); assert.equal(f.calls.work, 1);
+        assert.deepEqual(f.calls.native, ['identity', 'identity']);
+        assert.deepEqual(f.state.connection.scopes, savedScopes);
+        assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+      }
+    }
+  }
+});
+
+test('withStore/assertCurrent retains paid-order scope policy after credential refresh without adding implied handles', async () => {
+  const canonical = ['read_products', 'write_orders'];
+  for (const merchantApps of [true, false]) {
+    for (const refreshedScopes of [canonical, PAID_ORDER_SCOPES]) {
+      for (const nativeScopes of [canonical, PAID_ORDER_SCOPES]) {
+        const f = fixture({ enabled: 'true', merchantApps, refresh: true });
+        f.state.connection.scopes = [...canonical];
+        f.state.refreshScopes = [...refreshedScopes]; f.state.nativeScopes = [...nativeScopes];
+        await f.authority.withStore(f.row.id, async scope => {
+          f.calls.work++;
+          assert.equal((await scope.assertCurrent()).binding.accountId, f.saved.account_id);
+        });
+        assert.equal(f.calls.work, 1); assert.deepEqual(f.calls.native, ['refresh', 'identity', 'identity']);
+        assert.deepEqual(f.state.connection.scopes, refreshedScopes);
+        assert.equal(decryptToken(f.config.key, f.state.connection.access_ciphertext, f.row.shop_domain, f.row.id, f.use('access')), 'PRIVATE_ROTATED_ACCESS');
+        assert.equal(decryptToken(f.config.key, f.state.connection.refresh_ciphertext, f.row.shop_domain, f.row.id, f.use('refresh')), 'PRIVATE_ROTATED_REFRESH');
+        assert.equal(f.state.connection.active_merchant_generation, merchantApps ? 5 : undefined);
+        assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+      }
+    }
+  }
+});
+
+test('paid-order withStore rejects missing required or unexpected saved/native scopes before work', async () => {
+  for (const invalidScopes of [SCOPES, ['write_orders'], [...PAID_ORDER_SCOPES, 'write_products'], [...PAID_ORDER_SCOPES, 'read_all_orders']]) {
+    for (const source of ['saved', 'native']) {
+      const f = fixture({ enabled: 'true' });
+      if (source === 'saved') f.state.connection.scopes = [...invalidScopes];
+      else f.state.nativeScopes = [...invalidScopes];
+      await rejects(f.authority.withStore(f.row.id, async () => assert.fail('Invalid scopes must not reach shopper work')), 'shopify_scope_invalid');
+      assert.deepEqual(f.calls.provider, []);
+      assert.deepEqual(f.calls.native, source === 'saved' ? [] : ['identity']);
+      assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+    }
+  }
+});
+
+test('assertCurrent freshly enforces the pinned paid-order policy when native scopes change after initial identity', async () => {
+  const canonical = ['read_products', 'write_orders'];
+  for (const initialScopes of [canonical, PAID_ORDER_SCOPES]) {
+    const accepted = fixture({ enabled: 'true' }); accepted.state.nativeScopes = [...initialScopes];
+    await accepted.authority.withStore(accepted.row.id, async scope => {
+      accepted.env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED = 'false';
+      accepted.state.nativeScopes = [...(initialScopes === canonical ? PAID_ORDER_SCOPES : canonical)];
+      assert.equal((await scope.assertCurrent()).binding.accountId, accepted.saved.account_id);
+    });
+    assert.deepEqual(accepted.calls.native, ['identity', 'identity']); noShopperMutations(accepted);
+    for (const invalidScopes of [SCOPES, ['write_orders'], [...canonical, 'write_products'], [...canonical, 'read_all_orders']]) {
+      const f = fixture({ enabled: 'true' }); f.state.nativeScopes = [...initialScopes];
+      await rejects(f.authority.withStore(f.row.id, async scope => {
+        f.calls.work++; assert.deepEqual(f.calls.native, ['identity']);
+        f.state.nativeScopes = [...invalidScopes];
+        await scope.assertCurrent(); assert.fail('Changed native scopes must not authorize downstream work');
+      }), 'shopify_scope_invalid');
+      assert.equal(f.calls.work, 1); assert.deepEqual(f.calls.native, ['identity', 'identity']);
+      assert.deepEqual(f.calls.provider, ['root', 'account', 'verifications'], 'Invalid native recheck cannot refresh the payment binding');
+      assert.equal(f.calls.connect, f.calls.release); noShopperMutations(f);
+    }
+  }
+});
+
+test('default and non-exact paid-order flags keep withStore/assertCurrent strictly read-only', async () => {
+  for (const enabled of [undefined, '', 'false', 'yes', 'TRUE', true]) {
+    const initial = fixture({ enabled }); assert.equal(initial.config.scopes, SCOPES);
+    initial.state.nativeScopes = [...PAID_ORDER_SCOPES];
+    await rejects(initial.authority.withStore(initial.row.id, async () => assert.fail('Read-only policy rejects native writes')), 'shopify_scope_invalid');
+    assert.deepEqual(initial.calls.provider, []); noShopperMutations(initial);
+    const changed = fixture({ enabled });
+    await rejects(changed.authority.withStore(changed.row.id, async scope => {
+      changed.env.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED = 'true';
+      changed.state.nativeScopes = ['read_products', 'write_orders'];
+      await scope.assertCurrent(); assert.fail('Environment mutation cannot widen the pinned policy');
+    }), 'shopify_scope_invalid');
+    assert.deepEqual(changed.calls.native, ['identity', 'identity']);
+    assert.deepEqual(changed.calls.provider, ['root', 'account', 'verifications']); noShopperMutations(changed);
   }
 });
 

@@ -10,7 +10,14 @@ import { expectedCheckout, reference, requestHash } from './payment-contract.js'
  * attempt. FeeService explicitly selects Whop; no runtime registry/fallback exists.
  */
 export class FeeEngine {
-  constructor({repository,adapter,vault}) { this.repository = repository; this.adapter = adapter; this.vault = vault; }
+  constructor({repository,adapter,vault,paymentOperation = 'one_time',paymentBinding = {}}) {
+    this.repository = repository; this.adapter = adapter; this.vault = vault;
+    this.paymentOperation = paymentOperation; this.paymentBinding = paymentBinding;
+  }
+
+  authorizationInput(storeId, extra = {}) {
+    return { ...this.paymentBinding, storeId, operation:this.paymentOperation, ...extra };
+  }
 
   async charge(storeId, key, intent, {requestHash: originalHash} = {}) {
     if (!intent || typeof intent !== 'object' || Array.isArray(intent)) throw new FeeError('invalid_input', 'A normalized payment intent is required.');
@@ -27,6 +34,9 @@ export class FeeEngine {
     }
     const store = start.store;
     try {
+      // Production entrypoints install this policy. Unit adapters may supply
+      // their own repository; the native payment and reconciliation contract is unchanged.
+      if (this.repository.paymentAuthorization) await this.repository.paymentAuthorization.assertAllowed(this.authorizationInput(storeId,{attemptId:attempt.id}));
       const preparation = this.adapter.prepare({store,intent,attempt});
       const first = await this.adapter.baseQuote(preparation,`${attempt.id}-quote-base`);
       this.validateQuote(first,store.account_id);
@@ -67,7 +77,13 @@ export class FeeEngine {
     const claimed = await this.repository.claim(attemptId);
     if (!claimed) return publicAttempt(await this.repository.getAttempt(attemptId));
     try {
-      const payment = await this.adapter.submit(this.vault.open(claimed.payload_ciphertext,attemptId),`mulch-payment-${attemptId}`);
+      const submit = () => this.adapter.submit(this.vault.open(claimed.payload_ciphertext,attemptId),`mulch-payment-${attemptId}`);
+      // A permanent reservation precedes native POST. Unknown outcomes retain
+      // their budget and original command; revocation never authorizes a replay.
+      const payment = this.repository.paymentAuthorization
+        ? await this.repository.paymentAuthorization.withPayment(this.authorizationInput(claimed.store_id,
+          {attemptId,grossMinor:claimed.gross_minor}),submit)
+        : await submit();
       reference(payment?.id);
       await this.repository.submitted(attemptId,payment.id);
     } catch (error) {

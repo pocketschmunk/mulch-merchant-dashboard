@@ -1,4 +1,5 @@
 import { FeeError, moneyMinor } from './policy.js';
+import { nativeProductionApproved, productionPaymentApproved } from './payment-transport.js';
 export const API_VERSION_DATE = '2026-11-23-3';
 const ORIGINS = Object.freeze({ sandbox:'https://sandbox-api.whop.com/api/v1', production:'https://api.whop.com/api/v1' });
 const NO_CHARGE_REFUSALS = new Set(['quote_expired','quote_tax_unavailable','quote_preview_only','quote_mismatch','quote_rate_expired','payment_method_currency_unsupported','quote_processor_unsupported']);
@@ -9,14 +10,16 @@ export class WhopProvider {
     if (!this.env.WHOP_API_KEY || !/^biz_[A-Za-z0-9]+$/.test(this.env.WHOP_PLATFORM_ACCOUNT_ID || '')) {
       throw new FeeError('provider_not_configured', 'Platform credentials and account ID are required.', 503);
     }
-    if (this.mode === 'production' && [
-      'LIVE_PAYMENT_ACTIVATION_APPROVED','TAX_INCLUSIVE_SANDBOX_VERIFIED','ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE','BUYER_FEES_DISABLED_VERIFIED'
-    ].some(name => this.env[name] !== 'true')) {
+    if (this.mode === 'production' && !productionPaymentApproved(this.env)) {
       throw new FeeError('production_not_approved', 'Production requires owner activation and verified tax, buyer-fee and controlled-flow gates.', 503);
     }
   }
   async request(method, path, body, idempotencyKey, legacy = false) {
     this.guard();
+    if (this.mode === 'production' && !nativeProductionApproved(this.env) && method !== 'GET'
+      && !['/payment_quotes','/payments'].includes(path)) {
+      throw new FeeError('verification_operation_forbidden','Scoped payment verification cannot create accounts or hosted payout links.',403);
+    }
     if (!/^\/[a-z_]+(?:\/pay_[A-Za-z0-9]+(?:\/fees)?|\/biz_[A-Za-z0-9]+)?$/.test(path)) throw new FeeError('invalid_provider_path', 'Provider path is not allowed.');
     let response;
     try {

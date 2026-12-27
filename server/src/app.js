@@ -22,6 +22,7 @@ import { buildCheckoutLoader } from './checkout-loader.js';
 import { merchantEmbedBinding } from './shopify-merchant-apps.js';
 import { createShopperOperations } from './shopper-operations.js';
 import { createProductRuntimes, isProductRuntimePublicPath } from './product-runtimes.js';
+import { createMerchantPaymentActivation } from './merchant-payment-activation.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const AUTH_PATHS = new Set(['signup', 'login', 'logout', 'forgot-password', 'resend-verification', 'verify-email', 'reset-password'].map(value => `/api/auth/${value}`));
@@ -70,6 +71,7 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
   productRuntimes = createProductRuntimes({ pool, env, models, shopify, merchantOnboarding, provider: shopperProvider,
     shopperCheckout, shopperOrders, entitlements, authority: shopperAuthority, review: shopperReview,
     completion: shopperCompletion, adapters: runtimeAdapters });
+  const paymentActivation = createMerchantPaymentActivation({pool,env,models,authority:shopperAuthority,review:shopperReview,checkout:shopperCheckout});
   const shopperRoutes = createShopperRoutes({ checkout: productRuntimes.checkout, env });
   const transactionBridge = createMerchantTransactionFees({ pool, models, shopify, merchantOnboarding,
     checkout: transactionCheckout ?? shopperCheckout.checkoutAdapter, review: storeReview ?? shopperReview, env });
@@ -178,6 +180,14 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (url.search) fail('invalid_input', 'Checkout review accepts no query parameters.');
         return send(res, 200, await shopperReview.revoke(session.user, await readBody(req)));
       }
+      if (pathname === '/api/admin/payment-activations' && req.method === 'POST') {
+        if (url.search) fail('invalid_input','Payment authorization accepts no query parameters.');
+        return send(res,201,await paymentActivation.approve(session.user,await readBody(req)));
+      }
+      if (pathname === '/api/admin/payment-activations/revoke' && req.method === 'POST') {
+        if (url.search) fail('invalid_input','Payment authorization accepts no query parameters.');
+        return send(res,200,await paymentActivation.revoke(session.user,await readBody(req)));
+      }
       if (pathname === '/api/stores') {
         if (req.method === 'GET') return send(res, 200, { stores: await models.stores(session.user) });
         if (req.method === 'POST') return send(res, 201, { store: await models.createStore(session.user, await readBody(req)) });
@@ -187,6 +197,12 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       const [, storeId, section, part, resourceId, action] = match;
       const row = await models.storeRow(session.user.id, storeId);
       if (await productRuntimes.handle(req, res, url, { session, row })) return;
+      if (section === 'payment-activation') {
+        if (req.method !== 'GET' || part || resourceId || action || url.search) fail('not_found','Payment activation status route not found.',404);
+        const activation = await paymentActivation.status(row);
+        await models.storeRow(session.user.id,row.id);
+        return send(res,200,{activation});
+      }
       if (section === 'shopper-operations') {
         if (req.method !== 'GET' || part || resourceId || action) fail('not_found', 'API route not found.', 404);
         if (url.search) fail('invalid_input', 'Payment operations accepts no query parameters.');
@@ -210,9 +226,10 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (url.search) fail('invalid_input', 'Checkout review accepts no query parameters.');
         const status = await shopperReview.status(row, session.user);
         const store = await models.publicStore(row);
+        const activation = await paymentActivation.status(row);
         await models.storeRow(session.user.id, row.id);
         return send(res, 200, { ...status, reviewCurrent: store.readiness.storeReview === 'approved',
-          paymentsEnabled: shopperCheckout.configured === true });
+          paymentsEnabled: activation.enabled,activation });
       }
       if (section === 'subscriptions' && part === 'setup' && !action) {
         premium(row.plan);

@@ -12,9 +12,9 @@ import { SHOPPER_CART_QUERY } from './shopper-checkout.js';
 import { openOrderSnapshot, snapshotMac, verifyCapturedCheckout } from './shopper-order-contract.js';
 import { discountedGoodsMinor, offerDiscountBasisPoints } from './shopper-offer-pricing.js';
 import { createCustomerSubscriptionProvider, CustomerSubscriptionPaymentAdapter, CUSTOMER_SUBSCRIPTION_SCOPES } from './customer-subscriptions-provider.js';
+import { productionPaymentApproved } from '@mulch/merchant-fees/src/payment-transport.js';
 
 export { createCustomerSubscriptionProvider, CustomerSubscriptionPaymentAdapter } from './customer-subscriptions-provider.js';
-const GATES = ['LIVE_PAYMENT_ACTIVATION_APPROVED', 'TAX_INCLUSIVE_SANDBOX_VERIFIED', 'ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE', 'BUYER_FEES_DISABLED_VERIFIED'];
 const PERIOD = Object.freeze({ weekly: 7, monthly: 30, quarterly: 90 });
 const MAX_CYCLES = 120, MAX_READS = 12, BATCH = 5;
 const canonical = v => v && typeof v === 'object' ? Array.isArray(v) ? v.map(canonical)
@@ -119,7 +119,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     && settings.WHOP_PLATFORM_ACCOUNT_ID === MERCHANT_WHOP_PARENT && typeof settings.WHOP_API_KEY === 'string' && !!settings.WHOP_API_KEY
     && settings.WHOP_API_KEY !== settings.MULCH_MERCHANT_WHOP_API_KEY && settings.WHOP_API_KEY !== settings.MULCH_BILLING_API_KEY
     && /^[a-fA-F0-9]{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY || '') && !/^0{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY)
-    && GATES.every(k => settings[k] === 'true') && provider instanceof WhopProvider
+    && productionPaymentApproved(settings) && provider instanceof WhopProvider
     && typeof customers?.authenticate === 'function' && typeof storeAuthority?.withStore === 'function'
     && typeof storeAuthority?.context === 'function' && !!pool?.connect && !!repository
     && typeof review?.current === 'function' && typeof review?.verify === 'function'
@@ -533,7 +533,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       return reconcileCycle(row, await cycle(row, 0), lockClient);
     });
   }
-  async function currentRenewal(context, row, checkoutRow, snapshot, { readCatalog = true, buyer, retained, savedCycle } = {}) {
+  async function currentRenewal(context, row, checkoutRow, snapshot, { readCatalog = true, buyer, retained, savedCycle, attemptId } = {}) {
     const fresh = await context.assertCurrent();
     assertBinding({ ...context, ...fresh }, row);
     if (!samePermanent(fresh?.binding ?? context.binding, snapshot.binding)) conflict();
@@ -581,6 +581,13 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     if (retained) await retention.guardAcceptedCycle(row, savedCycle, checkoutRow, snapshot, retained.adjustment, { context, readCatalog });
     await ledgerBinding(row); pin(); const last = await context.assertCurrent(); assertBinding({ ...context, ...last }, row);
     if (Math.min(context.native.deadline, context.binding.expiresAt, time(proof.expiresAt), time(checkoutRow.expires_at)) <= Date.now()) conflict();
+    if (repository.paymentAuthorization) {
+      const input = {storeId:row.store_id,ownerId:row.owner_id,shopId:row.shop_id,shopDomain:row.shop_domain,
+        parentAccountId:MERCHANT_WHOP_PARENT,accountId:row.account_id,productId:row.product_id,reviewId:checkoutRow.review_id,
+        shippingResourceId:snapshot.review.shipping_resource_id ?? null,shippingVersion:snapshot.review.shipping_version ?? null,
+        grossMinor:snapshot.cart.grossMinor,operation:retained ? 'retention' : 'subscription',...(attemptId ? {attemptId} : {})};
+      await repository.paymentAuthorization.assertAllowed(input);
+    }
   }
   async function renewLocked(row, lockClient) {
     route(row);
@@ -614,7 +621,9 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     const selectedOffer = row.terms.discountBasisPoints > 0 ? { offerId: row.offer_id, offerVersion: row.offer_version } : null;
     const created = retained?.created ?? (delivery
       ? await shopperCheckout.createForSubscription(row.store_id, cycleInput, { offer: selectedOffer, delivery: delivery.fulfillment })
-      : selectedOffer ? await shopperCheckout.createWithOffer(row.store_id, cycleInput, selectedOffer) : await shopperCheckout.create(row.store_id, cycleInput));
+      : selectedOffer ? await shopperCheckout.createWithOffer(row.store_id, cycleInput, selectedOffer)
+        : typeof shopperCheckout.createForSubscription === 'function' ? await shopperCheckout.createForSubscription(row.store_id,cycleInput)
+          : await shopperCheckout.create(row.store_id, cycleInput));
     if (delivery) await futureDeliveries.bindCycleCheckout({ ...scope, cycleId: next.id, checkoutId: created.id }, { client: lockClient });
     await storeAuthority.withStore(row.store_id, async context => {
       const buyer = await renewalBuyer(row, context.binding.expiresAt);
@@ -669,11 +678,16 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       found.row = { ...found.row, command_hash: commandHash, engine_input_ciphertext: sealed };
       const guarded = {
         quote: async (body, key) => { await currentRenewal(context, row, found.row, found.snapshot, { ...guards, readCatalog: false }); const value = await provider.quote(body, key); await currentRenewal(context, row, found.row, found.snapshot, { ...guards, readCatalog: false }); return value; },
-        createPayment: async (body, key) => { await currentRenewal(context, row, found.row, found.snapshot, guards); pin(); return provider.createPayment(body, key); },
+        createPayment: async (body, key) => { await currentRenewal(context, row, found.row, found.snapshot,
+          {...guards,attemptId:body.metadata?.mulch_attempt_id}); pin(); return provider.createPayment(body, key); },
         payment: async id => verifiedBuyer(await provider.payment(id), row, buyer), applicationFee: id => provider.applicationFee(id)
       };
       const adapter = new CustomerSubscriptionPaymentAdapter({ provider: guarded, env: { PUBLIC_APP_ORIGIN: settings.APP_ORIGIN } });
-      try { await new FeeEngine({ repository, adapter, vault }).charge(row.store_id, `mulch-checkout-${created.id}`, intent, { requestHash: commandHash }); }
+      try { await new FeeEngine({ repository, adapter, vault,paymentOperation:retained ? 'retention' : 'subscription',
+        paymentBinding:{ownerId:row.owner_id,shopId:row.shop_id,shopDomain:row.shop_domain,parentAccountId:MERCHANT_WHOP_PARENT,
+          accountId:row.account_id,productId:row.product_id,reviewId:found.row.review_id,
+          shippingResourceId:found.snapshot.review.shipping_resource_id ?? null,shippingVersion:found.snapshot.review.shipping_version ?? null}
+      }).charge(row.store_id, `mulch-checkout-${created.id}`, intent, { requestHash: commandHash }); }
       catch { await pool.query("UPDATE mulch_customer_subscription_cycles SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting'", [next.id]); }
     });
     const latest = await load(row.id);

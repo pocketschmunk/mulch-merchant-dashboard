@@ -29,7 +29,7 @@ test('controlled portal resume and exact action receipts work in real disposable
     for (const file of ['000_auth', '001_entitlements']) await pool.query(await readFile(new URL('../../server/migrations/' + file + '.sql', import.meta.url), 'utf8'));
     await pool.query(await readFile(new URL('../../fee-service/migrations/001_fee_ledger.sql', import.meta.url), 'utf8'));
     for (const file of ['002_app', '005_merchant_whop_onboarding', '006_shopper_checkout', '007_shopper_orders', '008_shopper_completion',
-      '009_customer_subscriptions', '010_customer_portal', '018_customer_subscription_portal_changes']) {
+      '009_customer_subscriptions', '010_customer_portal', '018_customer_subscription_portal_changes', '021_subscription_offer_extensions']) {
       await pool.query(await readFile(new URL('../../server/migrations/' + file + '.sql', import.meta.url), 'utf8'));
     }
     await pool.query(await readFile(new URL('../../server/migrations/018_customer_subscription_portal_changes.sql', import.meta.url), 'utf8'));

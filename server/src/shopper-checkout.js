@@ -10,9 +10,9 @@ import { validateConfig } from './validation.js';
 import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { discountedGoodsMinor, offerPricingIdentity, resolveOwnedOfferPricing } from './shopper-offer-pricing.js';
 import { createCustomerUpsellPaymentAdapter } from './customer-upsells-provider.js';
+import { nativeProductionApproved, productionPaymentApproved } from '@mulch/merchant-fees/src/payment-transport.js';
 
 export const SHOPPER_TABLES = Object.freeze({ reviews: 'mulch_shopper_checkout_reviews', checkouts: 'mulch_shopper_checkouts', rateLimits: 'mulch_shopper_rate_limits' });
-const GATES = ['LIVE_PAYMENT_ACTIVATION_APPROVED', 'TAX_INCLUSIVE_SANDBOX_VERIFIED', 'ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE', 'BUYER_FEES_DISABLED_VERIFIED'];
 const VARIANT = /^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/;
 const conflict = () => fail('shopper_checkout_changed', 'The original checkout or permanent store binding changed. Reconcile the original payment; do not replace it.', 409);
 const blocked = () => fail('shopper_checkout_unavailable', 'Shopper payments require explicit production approval, dedicated credentials, current review and the installed checkout schema.', 503);
@@ -124,8 +124,9 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     && typeof settings.WHOP_API_KEY === 'string' && settings.WHOP_API_KEY.length > 0
     && settings.WHOP_API_KEY !== settings.MULCH_MERCHANT_WHOP_API_KEY && settings.WHOP_API_KEY !== settings.MULCH_BILLING_API_KEY
     && /^[a-fA-F0-9]{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY || '') && !/^0{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY)
-    && GATES.every(key => settings[key] === 'true') && !!origin && typeof authority?.withStore === 'function'
+    && productionPaymentApproved(settings) && !!origin && typeof authority?.withStore === 'function'
     && typeof review?.current === 'function' && typeof review?.verify === 'function' && !!repository
+    && (nativeProductionApproved(settings) || typeof repository.paymentAuthorization?.withPayment === 'function')
     && provider instanceof WhopProvider && ['readProduct', 'verifyToken', 'quote', 'createPayment', 'payment', 'applicationFee', 'guard'].every(key => typeof provider[key] === 'function');
   const mac = (domain, value) => createHmac('sha256', Buffer.from(settings.PAYLOAD_ENCRYPTION_KEY, 'hex'))
     .update(`mulch-shopper-v1:${domain}\0`).update(typeof value === 'string' ? value : JSON.stringify(canonical(value))).digest('hex');
@@ -254,7 +255,28 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     if (value?.id !== approved.product_id || value.accountId !== context.binding.accountId || value.taxCodeId !== approved.tax_code_id
       || value.collectShippingAddress !== true) conflict();
   }
-  async function current(context, snapshot, checkoutRow, { readCatalog = true } = {}) {
+  function paymentOperation(config, fallback = 'one_time') {
+    if (config?.offerPricing?.retentionAgreementId) return 'retention';
+    if (config?.offerPricing?.kind === 'subscription-rule') return 'subscription';
+    if (config?.offerPricing?.kind === 'offer') return 'upsell';
+    return config?.paymentOperation ?? fallback;
+  }
+  function paymentBinding(row, snapshot) {
+    return { ownerId:row.owner_id,shopId:row.shop_id,shopDomain:snapshot.binding.shopDomain,
+      parentAccountId:row.parent_account_id ?? MERCHANT_WHOP_PARENT,accountId:row.account_id,productId:row.product_id,
+      reviewId:row.review_id,shippingResourceId:snapshot.review.shipping_resource_id ?? null,
+      shippingVersion:snapshot.review.shipping_version ?? null };
+  }
+  async function paymentScope(row, snapshot, operation = paymentOperation(snapshot.config), attemptId) {
+    if (!repository.paymentAuthorization) return;
+    const input = { ...paymentBinding(row,snapshot),storeId:row.store_id,operation,
+      ...(attemptId ? {attemptId} : {}),
+      ...(snapshot.cart.grossMinor ? {grossMinor:snapshot.cart.grossMinor} : {}) };
+    // The shared policy requires subscription AND retention scopes, with one
+    // immutable retention receipt rather than a second subscription payment.
+    await repository.paymentAuthorization.assertAllowed(input);
+  }
+  async function current(context, snapshot, checkoutRow, { readCatalog = true, operation, attemptId } = {}) {
     const fresh = await context.assertCurrent();
     const active = fresh?.row ? { ...context, ...fresh, assertCurrent: context.assertCurrent } : context;
     validContext(active);
@@ -266,6 +288,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       const latest = await catalog(active, approved, snapshot.input, selectedOffer ? { offerId: selectedOffer.offerId, offerVersion: selectedOffer.offerVersion,
         ...(selectedOffer.retentionAgreementId ? { retentionAgreementId: selectedOffer.retentionAgreementId } : {}) } : null);
       if (snapshot.config.delivery) latest.config.delivery = deliveryMetadata(snapshot.config.delivery);
+      if (snapshot.config.paymentOperation) latest.config.paymentOperation = snapshot.config.paymentOperation;
       if (!sameHash(mac('catalog', latest.catalog), checkoutRow.cart_hash) || !sameHash(mac('config', latest.config), checkoutRow.config_hash)
         || latest.priceMinor !== snapshot.cart.priceMinor) conflict();
       await product(active, approved);
@@ -277,6 +300,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const final = await context.assertCurrent();
     if (final?.binding && !sameHash(mac('binding', permanent(final.binding)), checkoutRow.binding_hash)) conflict();
     if (Math.min(active.native.deadline, timestamp(active.binding.expiresAt), proofExpiry, timestamp(checkoutRow.expires_at)) <= Date.now()) expired();
+    await paymentScope(checkoutRow,snapshot,operation,attemptId);
     return consentId;
   }
   function quoteNative(native) {
@@ -284,7 +308,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const adapter = new WhopPaymentAdapter({ provider, env: { PUBLIC_APP_ORIGIN: origin } });
     return adapter.normalizeQuote(native);
   }
-  async function createCheckout(storeId, input, selectedOffer = null, requestedDelivery = null) {
+  async function createCheckout(storeId, input, selectedOffer = null, requestedDelivery = null, requestedOperation = 'one_time') {
     uuid(storeId); const clean = checkoutInput(input); await ready();
     const offerIdentity = selectedOffer ? privateOfferIdentity(selectedOffer) : null;
     const delivery = requestedDelivery ? deliveryMetadata(requestedDelivery) : null;
@@ -304,6 +328,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
         const approved = reviewSnapshot(await review.current(context.row), context);
         const priced = await catalog(context, approved, clean, offerIdentity); await product(context, approved);
         if (delivery) priced.config.delivery = delivery;
+        if (repository.paymentAuthorization) priced.config.paymentOperation = paymentOperation(priced.config,requestedOperation);
         const id = randomUUID(), now = Date.now(), expiresAt = new Date(now + 15 * 60000).toISOString();
         const cart = { id, storeId, ownerId: context.row.owner_id, shopDomain: context.binding.shopDomain, shopId: context.binding.shopId,
           accountId: context.binding.accountId, parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: priced.priceMinor,
@@ -313,6 +338,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
         if (!sameHash(mac('review', reviewSnapshot(await review.current(context.row), context)), mac('review', approved))) conflict();
         await context.assertCurrent(); pin();
         if (Math.min(context.native.deadline, timestamp(context.binding.expiresAt), timestamp(approved.expires_at), timestamp(expiresAt)) <= Date.now()) expired();
+        await paymentScope({store_id:storeId,owner_id:cart.ownerId,shop_id:cart.shopId,account_id:cart.accountId,
+          product_id:cart.productId,review_id:cart.reviewId},{binding:permanent(context.binding),review:approved,config:priced.config,cart});
         const native = await provider.quote({ account_id: cart.accountId, variant: { product_id: cart.productId, currency: 'usd', billing_type: 'one_time',
           initial_price: major(cart.priceMinor), override_tax_type: cart.overrideTaxType, title: 'Mulch shopper order' },
           address: cart.billingAddress, shipping_address: cart.shippingAddress, presentment_currency: 'usd' }, `mulch-shopper-${id}-quote-base`);
@@ -345,7 +372,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
   const createWithOffer = (storeId, input, offer) => createCheckout(storeId, input, offer);
   const createForSubscription = (storeId, input, options = {}) => {
     object(options, ['offer','delivery'], []);
-    return createCheckout(storeId, input, options.offer ?? null, options.delivery ?? null);
+    return createCheckout(storeId, input, options.offer ?? null, options.delivery ?? null, 'subscription');
   };
   /** Private lifecycle pricing: a genuine native tax quote, not a checkout,
    * fee attempt, payment, order, enrollment or native Shopify order proof. */
@@ -357,6 +384,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       const approved = reviewSnapshot(await review.current(context.row), context);
       const priced = await catalog(context, approved, clean, selector);
       await product(context, approved);
+      if (repository.paymentAuthorization) priced.config.paymentOperation = paymentOperation(priced.config,'subscription');
       const id = randomUUID(), expiresAt = new Date(Date.now() + 15 * 60000).toISOString();
       const cart = { id, storeId, ownerId: context.row.owner_id, shopDomain: context.binding.shopDomain,
         shopId: context.binding.shopId, accountId: context.binding.accountId,
@@ -366,9 +394,11 @@ export function createShopperCheckout({ pool, models, authority, review, provide
         shippingAddress: clean.shippingAddress, expiresAt, reviewId: approved.id };
       await consent(context.row); await context.assertCurrent(); pin();
       if (Math.min(context.native.deadline, timestamp(context.binding.expiresAt), timestamp(approved.expires_at), timestamp(expiresAt)) <= Date.now()) expired();
+      await paymentScope({store_id:storeId,owner_id:cart.ownerId,shop_id:cart.shopId,account_id:cart.accountId,
+        product_id:cart.productId,review_id:cart.reviewId},{binding:permanent(context.binding),review:approved,config:priced.config,cart},paymentOperation(priced.config,'subscription'));
       const native = await provider.quote({ account_id: cart.accountId,
         variant: { product_id: cart.productId, currency: 'usd', billing_type: 'one_time',
-          initial_price: major(cart.priceMinor), override_tax_type: cart.overrideTaxType, title: 'Mulch subscription review' },
+        initial_price: major(cart.priceMinor), override_tax_type: cart.overrideTaxType, title: 'Mulch subscription review' },
         address: cart.billingAddress, shipping_address: cart.shippingAddress, presentment_currency: 'usd'
       }, `mulch-subscription-review-${id}`);
       const quoted = quoteNative(native);
@@ -414,7 +444,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     await pool.query('UPDATE mulch_shopper_checkouts SET action_ciphertext=$2,updated_at=clock_timestamp() WHERE id=$1',
       [row.id, vault.seal(action, `mulch-shopper-action:${row.id}`)]);
   }
-  function engine(row, snapshot, guard, serverAuthorization) {
+  function engine(row, snapshot, guard, serverAuthorization, operation = paymentOperation(snapshot.config)) {
     const guarded = {
       quote: async (body, key) => { if (!guard) blocked(); await guard('quote-before'); pin(); const native = await provider.quote(body, key); quoteNative(native); await guard('quote-after'); return native; },
       createPayment: async (body, key) => { if (!guard) blocked(); await guard('payment-post'); pin(); return provider.createPayment(body, key); },
@@ -442,7 +472,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     const original = adapter.paymentPayload.bind(adapter);
     // Shopper-only override. Existing merchant adapter and ciphertext remain untouched.
     adapter.paymentPayload = (preparation, quote, calculation) => ({ ...original(preparation, quote, calculation), return_url: checkoutUrl(row.id) });
-    return new FeeEngine({ repository, adapter, vault });
+    return new FeeEngine({ repository, adapter, vault, paymentOperation:operation,paymentBinding:paymentBinding(row,snapshot) });
   }
   async function register(context, snapshot, row, consentId) {
     await repository.transaction(async client => {
@@ -561,9 +591,16 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     if (saved?.payment_id) { await engine(row, snapshot).reconcile(saved.id); return publicState(row); }
     if (saved && !['quoting', 'prepared', 'unknown', 'submitting'].includes(saved.status)) return publicState(row);
     if (timestamp(row.expires_at) <= Date.now()) expired();
+    let operation = paymentOperation(snapshot.config);
+    if (repository.paymentAuthorization && operation === 'one_time') {
+      // An initial subscription may have originated as an ordinary cart. Its
+      // actual durable enrollment, never a browser field, determines scope.
+      const enrolled = await pool.query('SELECT id FROM mulch_customer_subscriptions WHERE initial_checkout_id=$1 AND store_id=$2 LIMIT 1',[row.id,row.store_id]);
+      if (enrolled.rows.length) operation = 'subscription';
+    }
     return authority.withStore(row.store_id, async context => {
       validContext(context);
-      const consentId = await current(context, snapshot, row);
+      const consentId = await current(context, snapshot, row, {operation,...(saved ? {attemptId:saved.id} : {})});
       await register(context, snapshot, row, consentId);
       if (!intent) {
         let savedBuyer;
@@ -595,9 +632,10 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       // quote still brackets current owner/account/review/consent/expiry checks.
       // This uses at most 16 scoped native reads, matching checkout authority's
       // bounded query budget rather than disabling its ownership guards.
-      const guard = stage => current(context, snapshot, row, { readCatalog: stage === 'payment-post' });
+      const guard = async stage => current(context, snapshot, row, { readCatalog: stage === 'payment-post',operation,
+        ...(repository.paymentAuthorization ? {attemptId:(await attempt(row))?.id} : {}) });
       await guard();
-      await engine(row, snapshot, guard, serverAuthorization).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
+      await engine(row, snapshot, guard, serverAuthorization,operation).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
       return publicState(row);
     });
   }
@@ -629,7 +667,11 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     if (!row) fail('not_found', 'Store not found.', 404);
     const installed = await schemaReady(pool);
     let available = false;
-    if (configured && installed) { try { pin(); available = true; } catch { /* Honest blocked status; never activate a provider. */ } }
+    if (configured && installed) { try {
+      pin();
+      if (repository.paymentAuthorization) await repository.paymentAuthorization.assertAllowed({storeId,operation:'one_time'});
+      available = true;
+    } catch { /* Honest blocked status; never activate a provider. */ } }
     // Public status never reveals account, owner, email or claims untested activation.
     return { storeName: row.name, sourceImplemented: true, paymentsEnabled: available, schemaReady: installed,
       message: available ? 'Checkout is configured; each cart still requires current store, catalog, tax and shipping verification.'

@@ -3,6 +3,7 @@ import { FeeService } from '@mulch/merchant-fees/src/service.js';
 import { WhopProvider } from '@mulch/merchant-fees/src/whop.js';
 import { POLICY_VERSION, TIERS, feeFor } from '@mulch/merchant-fees/src/policy.js';
 import { Vault } from '@mulch/merchant-fees/src/vault.js';
+import { createScopedPaymentAuthorization } from '@mulch/merchant-fees/src/payment-transport.js';
 import { fail } from './security.js';
 
 export { POLICY_VERSION, TIERS, feeFor };
@@ -17,6 +18,8 @@ export class FeeAdapter {
     this.pool = pool;
     this.env = { ...env, PUBLIC_APP_ORIGIN: env.APP_ORIGIN };
     this.repository = new Repository(pool);
+    this.paymentAuthorization = createScopedPaymentAuthorization({ pool, env:this.env });
+    this.repository.paymentAuthorization = this.paymentAuthorization;
     this.provider = new WhopProvider(this.env);
     this.service = new FeeService({ repository: this.repository, provider: this.provider, env: this.env });
   }

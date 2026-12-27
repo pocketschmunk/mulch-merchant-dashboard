@@ -9,6 +9,7 @@ import { validateConfig } from './validation.js';
 import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { discountedGoodsMinor } from './shopper-offer-pricing.js';
 import { openOrderSnapshot, verifyCapturedCheckout, buildShopperOrderPayload, snapshotMac } from './shopper-order-contract.js';
+import { productionPaymentApproved } from '@mulch/merchant-fees/src/payment-transport.js';
 
 // Official contracts visited 2026-12-20:
 // https://docs.whop.com/api-reference/payment-quotes/create-payment-quote
@@ -58,7 +59,7 @@ export function createCustomerRetention({pool,env={},models,provider,review,auth
   const configured=!!pool?.query && !!pool?.connect && /^[a-fA-F0-9]{64}$/.test(key||'') && !/^0{64}$/.test(key)
     && settings.MULCH_CUSTOMER_UPSELLS_ENABLED==='yes' && settings.MULCH_SHOPPER_CHECKOUT_ENABLED==='yes'
     && settings.MULCH_TRANSACTION_FEES_ENABLED==='yes' && settings.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED==='true'
-    && ['LIVE_PAYMENT_ACTIVATION_APPROVED','TAX_INCLUSIVE_SANDBOX_VERIFIED','ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE','BUYER_FEES_DISABLED_VERIFIED'].every(k=>settings[k]==='true')
+    && productionPaymentApproved(settings)
     && provider instanceof WhopProvider && provider.mode==='production' && settings.WHOP_ENVIRONMENT==='production'
     && settings.WHOP_PLATFORM_ACCOUNT_ID===MERCHANT_WHOP_PARENT && typeof provider.readProduct==='function'
     && typeof authority?.withStore==='function' && typeof review?.current==='function' && typeof review?.verify==='function'

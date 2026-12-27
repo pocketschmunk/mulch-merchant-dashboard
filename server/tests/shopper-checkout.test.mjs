@@ -122,6 +122,93 @@ function fixture(extraEnv = {}, extraDeps = {}) {
 }
 const paid = f => f.checkout.create(f.row.id, f.input).then(created => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }));
 
+function scopedPolicy(f, scopes = ['one_time'], limits = null) {
+  const state = { revoked:false, assertions:[], reservations:[] };
+  const assertAllowed = async input => {
+    state.assertions.push(input);
+    if (state.revoked || input.storeId !== f.row.id || !scopes.includes(input.operation)
+      || input.operation === 'retention' && !scopes.includes('subscription')) {
+      throw new FeeError('merchant_payment_not_authorized','This merchant operation is not approved.',409);
+    }
+    if (limits && !state.reservations.some(r=>r.attemptId===input.attemptId)) {
+      const used=state.reservations.reduce((sum,r)=>sum+BigInt(r.grossMinor),0n);
+      if (state.reservations.length>=limits.maxPayments || used+BigInt(input.grossMinor ?? '0')>BigInt(limits.maxGrossMinor)) {
+        throw new FeeError('payment_authorization_budget_exhausted','Approved payment limit exhausted.',409);
+      }
+    }
+    if (input.ownerId) assert.equal(input.ownerId,f.row.owner_id);
+    if (input.accountId) assert.equal(input.accountId,f.binding.accountId);
+  };
+  f.ledger.paymentAuthorization = {assertAllowed,async withPayment(input,work) {
+    await assertAllowed(input); state.reservations.push(input); return work();
+  }};
+  return state;
+}
+
+test('shared per-merchant policy denies an unapproved store before native quote and public availability', async () => {
+  const f = fixture(), policy = scopedPolicy(f); policy.revoked = true;
+  assert.equal((await f.checkout.storeInfo(f.row.id)).paymentsEnabled,false);
+  await assert.rejects(()=>f.checkout.create(f.row.id,f.input),e=>e.code==='merchant_payment_not_authorized');
+  assert.equal(f.provider.native.quoteCalls.length,0); assert.equal(f.provider.native.chargeCount,0);
+});
+
+test('two unrelated merchants share production code but cannot use each other’s activation', async () => {
+  const a=fixture(),b=fixture(); const policy=scopedPolicy(a);
+  b.ledger.paymentAuthorization=a.ledger.paymentAuthorization;
+  assert.equal((await a.checkout.storeInfo(a.row.id)).paymentsEnabled,true);
+  assert.equal((await b.checkout.storeInfo(b.row.id)).paymentsEnabled,false);
+  await assert.rejects(()=>b.checkout.create(b.row.id,b.input),e=>e.code==='merchant_payment_not_authorized');
+  assert.equal(b.provider.native.quoteCalls.length,0); assert.ok(policy.assertions.length>=3);
+});
+
+test('one-time grant cannot create a subscription cart or subscription quote', async () => {
+  const f=fixture();scopedPolicy(f);
+  await assert.rejects(()=>f.checkout.createForSubscription(f.row.id,f.input),e=>e.code==='merchant_payment_not_authorized');
+  await assert.rejects(()=>f.checkout.quoteForSubscription(f.row.id,f.input),e=>e.code==='merchant_payment_not_authorized');
+  assert.equal(f.provider.native.quoteCalls.length,0);assert.equal(f.ledger.attempts.size,0);
+});
+
+test('exact full tax-inclusive amount is reserved for the original fee attempt before native payment', async () => {
+  const f=fixture(),policy=scopedPolicy(f);const result=await paid(f);
+  assert.equal(result.status,'succeeded');assert.equal(policy.reservations.length,1);
+  const saved=[...f.ledger.attempts.values()][0], reservation=policy.reservations[0];
+  assert.equal(reservation.attemptId,saved.id);assert.equal(reservation.grossMinor,'11340');
+  assert.equal(reservation.operation,'one_time');assert.equal(reservation.reviewId,f.reviewed.id);
+  assert.equal(f.provider.native.chargeCount,1);assert.equal(saved.fee_minor,'170');
+});
+
+test('an exact-cap one-payment grant survives nested POST guards using only its original reservation',async()=>{
+  const f=fixture(),policy=scopedPolicy(f,['one_time'],{maxGrossMinor:'11340',maxPayments:1});
+  const result=await paid(f);assert.equal(result.status,'succeeded');
+  assert.equal(policy.reservations.length,1);assert.equal(f.provider.native.chargeCount,1);
+  const original=policy.reservations[0];
+  assert.ok(policy.assertions.some(input=>input.attemptId===original.attemptId && input.grossMinor===original.grossMinor));
+  assert.equal((await f.checkout.storeInfo(f.row.id)).paymentsEnabled,false);
+});
+
+test('scoped-only verification transport is not configured without a shared reservation policy',()=>{
+  const f=fixture({MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED:'yes',TAX_INCLUSIVE_SANDBOX_VERIFIED:undefined,
+    ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE:undefined,BUYER_FEES_DISABLED_VERIFIED:undefined});
+  assert.equal(f.checkout.configured,false);scopedPolicy(f);
+  assert.equal(createShopperCheckout(f.deps).configured,true);
+  assert.equal(f.provider.native.chargeCount,0);
+});
+
+test('grant revoked after native quote cannot save or charge a new checkout', async () => {
+  const f=fixture(),policy=scopedPolicy(f);f.provider.afterQuote=()=>{policy.revoked=true;};
+  await assert.rejects(()=>f.checkout.create(f.row.id,f.input),e=>e.code==='merchant_payment_not_authorized');
+  assert.equal(f.state.checkouts.size,0);assert.equal(f.provider.native.chargeCount,0);
+});
+
+test('revocation cannot prevent original captured-payment reads or create another reservation', async () => {
+  const f=fixture(),policy=scopedPolicy(f),created=await f.checkout.create(f.row.id,f.input);
+  await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Fixture'});
+  policy.revoked=true;const assertions=policy.assertions.length;
+  assert.equal((await f.checkout.get(created.id,created.token)).status,'succeeded');
+  assert.equal(policy.assertions.length,assertions);assert.equal(policy.reservations.length,1);
+  assert.equal(f.provider.native.chargeCount,1);
+});
+
 test('create -> capability -> actual shared engine -> verified gross and native collected fee, no merchant session or buyer surcharge', async () => {
   const f = fixture(), created = await f.checkout.create(f.row.id, f.input);
   assert.equal(created.summary.priceMinor, '10500'); assert.equal(created.summary.grossMinor, '11340'); assert.equal(created.summary.taxMinor, '840');

@@ -9,6 +9,7 @@ import { FeeService } from './service.js';
 import { WhopProvider, API_VERSION_DATE } from './whop.js';
 import { Vault } from './vault.js';
 import { FeeError, TIERS, POLICY_VERSION, feeFor, minor } from './policy.js';
+import { createScopedPaymentAuthorization } from './payment-transport.js';
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
 function only(object, fields) {
   if (!object || typeof object !== 'object' || Array.isArray(object) || Object.keys(object).some(key => !fields.includes(key))) {
@@ -53,6 +54,7 @@ function authorized(req, token) {
   return typeof token === 'string' && token.length >= 32 && timingSafeEqual(digest(req.headers.authorization || ''),digest(`Bearer ${token}`));
 }
 export function createApp({repository,service,env = process.env,verifyWebhook = unwrapWebhook}) {
+  if (repository instanceof Repository) repository.paymentAuthorization = createScopedPaymentAuthorization({pool:repository.pool,env});
   return createServer(async (req,res) => {
     res.setHeader('Content-Type','application/json; charset=utf-8');
     res.setHeader('Cache-Control','no-store'); res.setHeader('X-Content-Type-Options','nosniff');

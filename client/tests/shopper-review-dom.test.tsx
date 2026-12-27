@@ -16,9 +16,11 @@ const { createRoot } = await import('react-dom/client');
 const { ShopperReview } = await import('../src/pages/ShopperReview');
 const review = { id: 'review-a', storeId: 'store-a', accountId: 'biz_Fixture', productId: 'prod_Fixture', taxCodeId: 'ptc_Fixture', taxMode: 'exclusive', allowedVariants: ['gid://shopify/ProductVariant/1'], shippingResourceId: 'shipping-a', shippingVersion: 3, expiresAt: '2027-01-01T00:00:00Z' };
 const base = { sourceImplemented: true, schemaReady: true, canApprove: false, review: null as typeof review | null, reviewCurrent: false, paymentsEnabled: false, storefrontUrl: 'https://review-fixture.example/checkout/store/store-a', message: 'Review does not activate payments.' };
+type ActivationFixture = { schemaReady: boolean; enabled: boolean; current: boolean; mode: 'verification' | 'live' | null; scopes: string[]; maxGrossMinor: string | null; reservedGrossMinor: string; reservedPayments: number; maxPayments: number | null; expiresAt: string | null; reason: string | null };
+const activation: ActivationFixture = { schemaReady: true, enabled: true, current: true, mode: 'verification', scopes: ['one_time'], maxGrossMinor: '10000', reservedGrossMinor: '2401', reservedPayments: 2, maxPayments: 5, expiresAt: '2027-01-01T00:00:00Z', reason: null };
 async function settle() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); }
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { resolve, promise }; }
-async function mount(status = base, pending?: ReturnType<typeof deferred<unknown>>) {
+async function mount(status: typeof base & { activation?: ActivationFixture } = base, pending?: ReturnType<typeof deferred<unknown>>) {
   let value = structuredClone(status);
   const calls: { path: string; options?: Parameters<Requester>[1] }[] = [];
   const api: Requester = async <T,>(path: string, options?: Parameters<Requester>[1]) => {
@@ -86,5 +88,96 @@ test('a late approval from another store cannot update the selected store or tri
     assert.doesNotMatch(win.document.body.textContent!, /Approved through|Exact native store review saved/);
     assert.equal(f.calls.filter(call => call.path === storePath('store-a', 'shopper-checkout')).length, 1);
   } finally { await f.close(); }
+});
+function activationBlock() {
+  const block = win.document.querySelector('[aria-label="Staged activation"]');
+  assert.ok(block, 'Every merchant should see the staged activation block');
+  assert.equal(block.querySelectorAll('button,input,select,textarea,form,iframe').length, 0);
+  return block;
+}
+function assertActivationReadOnly(f: Awaited<ReturnType<typeof mount>>) {
+  assert.deepEqual(f.calls, [{ path: storePath('store-a', 'shopper-checkout'), options: undefined }]);
+}
+test('absent activation policy remains disabled even when global customer payments are configured', async () => {
+  const f = await mount({ ...base, paymentsEnabled: true });
+  try {
+    const text = activationBlock().textContent!;
+    assert.match(text, /Activation statusDisabled/);
+    assert.doesNotMatch(text, /One-time payments enabled|Approved scope|Remaining spend|Remaining payment attempts/);
+    assert.match(win.document.body.textContent!, /Customer paymentsConfigured — each cart is verified separately/);
+    assert.match(text, /One-time checkout is verified first\. Subscriptions, saved-card upsells and retention stay disabled until separately approved\./);
+    assertActivationReadOnly(f);
+  } finally { await f.close(); }
+});
+test('active one-time scope enables only one-time payments and makes no all-features-live claim', async () => {
+  const f = await mount({ ...base, paymentsEnabled: true, activation });
+  try {
+    const text = activationBlock().textContent!;
+    assert.match(text, /Activation statusOne-time payments enabled/);
+    assert.match(text, /One-time checkout \(one_time\)Approved scope/);
+    assert.match(text, /Subscriptions \(subscription\)Disabled/);
+    assert.match(text, /Saved-card upsells \(upsell\)Disabled/);
+    assert.match(text, /Retention \(retention\)Disabled/);
+    assert.doesNotMatch(text, /all features (?:live|enabled)|Subscriptions enabled|upsells enabled|Retention enabled/i);
+    assert.match(win.document.body.textContent!, /Store reviewNot approved/);
+    assertActivationReadOnly(f);
+  } finally { await f.close(); }
+});
+test('armed verification scope with runtime payments disabled never claims enabled or native proof', async () => {
+  const f = await mount({ ...base, activation });
+  try {
+    const text = activationBlock().textContent!;
+    assert.match(text, /Activation statusDisabled/);
+    assert.match(text, /Activation modeControlled verification/);
+    assert.doesNotMatch(text, /One-time payments enabled/);
+    assert.match(text, /Scope approval does not verify a cart or payment/);
+    assert.match(win.document.body.textContent!, /Customer payments are still disabled/);
+    assert.match(win.document.body.textContent!, /Store reviewNot approved/);
+    assertActivationReadOnly(f);
+  } finally { await f.close(); }
+});
+test('remaining activation spend uses exact cents and payment attempts subtract reservations', async () => {
+  for (const [policy, amount, attempts] of [
+    [activation, '$75.99', '3'],
+    [{ ...activation, maxGrossMinor: '9007199254740993', reservedGrossMinor: '1' }, '$90,071,992,547,409.92', '3'],
+    [{ ...activation, reservedGrossMinor: '10001', reservedPayments: 6 }, '$0.00', '0'],
+  ] as const) {
+    const f = await mount({ ...base, activation: policy });
+    try {
+      const rows = [...activationBlock().querySelectorAll('.data-row')].map(row => row.textContent);
+      assert.ok(rows.includes(`Remaining spend (USD)${amount}`));
+      assert.ok(rows.includes(`Remaining payment attempts${attempts}`));
+      assertActivationReadOnly(f);
+    } finally { await f.close(); }
+  }
+});
+test('separately approved scopes are explicit and live mode is labeled without promising other features are enabled', async () => {
+  const f = await mount({ ...base, paymentsEnabled: true, activation: { ...activation, mode: 'live', scopes: ['one_time', 'subscription', 'upsell', 'retention'] } });
+  try {
+    const text = activationBlock().textContent!;
+    assert.match(text, /Activation modeApproved live scope/);
+    for (const label of ['One-time checkout (one_time)', 'Subscriptions (subscription)', 'Saved-card upsells (upsell)', 'Retention (retention)']) {
+      assert.ok([...activationBlock().querySelectorAll('.data-row')].some(row => row.textContent === `${label}Approved scope`));
+    }
+    assert.doesNotMatch(text, /all features (?:live|enabled)|Subscriptions enabled|upsells enabled|Retention enabled/i);
+    assertActivationReadOnly(f);
+  } finally { await f.close(); }
+});
+test('disabled or stale policies and invalid or absent limits never invent enabled state or remaining capacity', async () => {
+  for (const policy of [
+    { ...activation, enabled: false, current: false, maxGrossMinor: null, maxPayments: null },
+    { ...activation, enabled: false, maxGrossMinor: '100.00', reservedPayments: -1 },
+    { ...activation, enabled: false, reservedGrossMinor: '-1', maxPayments: 1.5 },
+    { ...activation, enabled: false, reservedGrossMinor: 'invalid', reservedPayments: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
+    const f = await mount({ ...base, paymentsEnabled: true, activation: policy });
+    try {
+      const text = activationBlock().textContent!;
+      assert.match(text, /Activation statusDisabled/);
+      assert.doesNotMatch(text, /One-time payments enabled|Remaining spend|Remaining payment attempts|NaN|Infinity/);
+      if (!policy.current) assert.doesNotMatch(text, /Approved scope/);
+      assertActivationReadOnly(f);
+    } finally { await f.close(); }
+  }
 });
 after(() => { globalThis.fetch = originalFetch; dom.window.close(); });

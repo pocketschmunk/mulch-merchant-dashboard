@@ -158,6 +158,6 @@ test('retained readiness and additive schema registry contain only supported fea
     '019_customer_portal_whop_auth.sql', '020_customer_portal_updates.sql', '021_subscription_offer_extensions.sql',
     '022_customer_offer_extensions.sql', '023_customer_refund_reconciliation.sql', '024_customer_payment_methods.sql',
     '025_customer_delivery_execution.sql', '026_customer_retention_execution.sql', '027_customer_refund_posting.sql',
-    '028_customer_tracking_destinations.sql', '029_customer_domain_provisioning.sql'
+    '028_customer_tracking_destinations.sql', '029_customer_domain_provisioning.sql', '030_merchant_payment_authorizations.sql'
   ]);
 });

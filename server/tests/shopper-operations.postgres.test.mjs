@@ -32,7 +32,7 @@ test('shopper operations: real SELECTs on disposable PostgreSQL, no providers or
   const schema = `operations_${randomBytes(8).toString('hex')}`;
   const admin = new pg.Pool({ connectionString: connection, max: 1 });
   await admin.query(`CREATE SCHEMA ${schema}`);
-  const pool = new pg.Pool({ connectionString: connection, options: `-c search_path=${schema},public`, max: 3 });
+  const pool = new pg.Pool({ connectionString: connection, options: `-c search_path=${schema}`, max: 3 });
   const now = Date.now(), clock = () => now, at = minutes => new Date(now + minutes * 60000).toISOString();
   let nativeOrder = 1000;
   const codes = [], queries = [];

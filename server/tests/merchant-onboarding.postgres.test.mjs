@@ -32,7 +32,10 @@ test('neutral merchant onboarding: disposable PostgreSQL and supplied fixture pr
     return socketConnect.apply(this, args);
   });
   t.mock.method(globalThis, 'fetch', () => assert.fail('All native fetch calls are forbidden'));
-  const pool = new pg.Pool({ connectionString: connection, max: 10 });
+  const schema = `merchant_onboarding_${randomBytes(8).toString('hex')}`;
+  const admin = new pg.Pool({connectionString:connection,max:1});
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: connection, options:`-c search_path=${schema}`, max: 10 });
   const models = new Models(pool);
   const env = fixtureEnv();
   async function owner() {
@@ -346,5 +349,5 @@ test('neutral merchant onboarding: disposable PostgreSQL and supplied fixture pr
       const markers = (await pool.query('SELECT version FROM mulch_schema_migrations ORDER BY version')).rows.map(row => row.version);
       assert.ok(markers.includes(5)); assert.equal(markers.includes(6), false);
     });
-  } finally { await pool.end(); }
+  } finally { await pool.end(); await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); }
 });

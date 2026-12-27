@@ -46,9 +46,19 @@ export class Models {
     let review;
     try { review = typeof this.shopperReview?.current === 'function' ? await this.shopperReview.current(row) : null; }
     catch { review = null; }
-    const approved = review?.enabled === true && review.store_id === row.id && review.owner_id === row.owner_id
+    let approved = review?.enabled === true && review.store_id === row.id && review.owner_id === row.owner_id
       && review.shop_domain === row.shop_domain && review.approved_by === OWNER_ADMIN_USER_ID
       && Number.isFinite(new Date(review.expires_at).getTime()) && new Date(review.expires_at).getTime() > Date.now();
+    if (approved) {
+      // Reading the guide is not completion. Changed/deleted shipping must not
+      // hide setup using approval for an older configuration.
+      try {
+        const shipping = (await this.pool.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='shipping'", [review.shipping_resource_id, row.id])).rows[0];
+        approved = shipping?.id === review.shipping_resource_id && shipping.store_id === row.id
+          && shipping.version === review.shipping_version && ['draft', 'configured', 'active'].includes(shipping.status)
+          && validateConfig('shipping', shipping.config, row.plan).zones.length > 0;
+      } catch { approved = false; }
+    }
     return {
       id: row.id, name: row.name, shopDomain: row.shop_domain, country: row.country,
       plan: row.plan, planStatus: 'active',

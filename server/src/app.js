@@ -208,7 +208,11 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
       }
       if (section === 'shopper-checkout' && !part && req.method === 'GET') {
         if (url.search) fail('invalid_input', 'Checkout review accepts no query parameters.');
-        return send(res, 200, await shopperReview.status(row, session.user));
+        const status = await shopperReview.status(row, session.user);
+        const store = await models.publicStore(row);
+        await models.storeRow(session.user.id, row.id);
+        return send(res, 200, { ...status, reviewCurrent: store.readiness.storeReview === 'approved',
+          paymentsEnabled: shopperCheckout.configured === true });
       }
       if (section === 'subscriptions' && part === 'setup' && !action) {
         premium(row.plan);

@@ -36,12 +36,13 @@ export function ShopifyOrdersTable({ items }: { items: ShopifyOrder[] }) {
 export { ShopifySetupWalkthrough as ShopifyMerchantAppGuide } from '../components/ShopifySetupWalkthrough';
 
 // A presentational surface supports fixture-only SSR tests without API/provider calls.
-export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, paymentsContent, reviewContent, embedContent, storefrontContent, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
+export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null, error = '', message = '', clientId = '', clientSecret = '', credentialsOpen = false, paymentsContent, reviewContent, embedContent, storefrontContent, walkthroughOnly = false, onWalkthroughClose, onOpenCredentials, onCloseCredentials, onClientId, onClientSecret, onConnect, onRefresh, onSync }: {
   shopDomain: string; storeId?: string; view: ShopifyView | null; operation?: Operation; error?: string; message?: string;
   clientId?: string; clientSecret?: string; onClientId?: (value: string) => void; onClientSecret?: (value: string) => void;
   paymentsContent?: ReactNode; reviewContent?: ReactNode; embedContent?: ReactNode; storefrontContent?: ReactNode;
   credentialsOpen?: boolean; onOpenCredentials?: () => void; onCloseCredentials?: () => void;
   onConnect?: () => void; onRefresh?: () => void; onSync?: () => void;
+  walkthroughOnly?: boolean; onWalkthroughClose?: () => void;
 }) {
   const [wizardOpen, setWizardOpen] = useState(false);
   const status = view?.status ?? null;
@@ -67,7 +68,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   const incompatibleApp = scopeError && !restoredAuthorization;
   const pendingCredentials = status?.status === 'authorization_pending';
   const reusableCredentials = Boolean(app?.saved || pendingCredentials);
-  const showCredentials = credentialsOpen || Boolean(wizardOpen && app && !reusableCredentials);
+  const showCredentials = credentialsOpen || Boolean((wizardOpen || walkthroughOnly) && app && !reusableCredentials);
   const duplicateCredentials = Boolean(app && showCredentials && clientId.trim() && clientSecret === clientId.trim());
   const connectionContent = <form id="shopify-connection" className="form-stack" method="post" autoComplete="off" onSubmit={event => { event.preventDefault(); onConnect?.(); }}>
     {app && <>
@@ -91,6 +92,23 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
       {!wizardOpen && <button type="button" className="button" data-shopify-sync="true" disabled={!canSyncShopify(status, busy)} onClick={onSync}>{operation === 'syncing' ? 'Syncing Shopify…' : 'Sync now'}</button>}
     </div>
   </form>;
+  if (walkthroughOnly) {
+    // Wait for real app metadata before restoring its strict store-scoped progress.
+    // Never mount the settings connection form or snapshot tables behind the popup.
+    if (!status) return <Panel title="Shopify setup instructions">
+      <p className="muted">{shopDomain}</p>
+      {error ? <Notice error>{error} Setup status could not be loaded; your setup banner remains until the server confirms completion.</Notice> : <Loading text="Loading Shopify server evidence…" />}
+      <div className="row wrap"><button type="button" className="button" disabled={busy} onClick={onRefresh}>Retry setup status</button><button type="button" className="button" onClick={onWalkthroughClose}>Close instructions</button></div>
+    </Panel>;
+    const setupError = error || (redacted ? 'This Shopify connection was redacted. Authorization and sync are disabled for this binding.'
+      : app && !app.ready ? 'Merchant-created Shopify apps are unavailable. Contact Mulch support before connecting; credentials cannot be submitted.'
+      : !status.configured ? 'Shopify authorization is not configured on the server. Connection and sync are unavailable.'
+      : revoked ? 'Shopify access has expired, been revoked or the app was uninstalled. Reconnect before requesting another sync.' : '');
+    return <ShopifySetupWalkthrough key={storeId || shopDomain} app={app} status={busy || setupError ? null : status} shopDomain={shopDomain} storeId={storeId}
+      hiddenEntry onClosed={onWalkthroughClose} onOpenChange={setWizardOpen} autoOpen={false}
+      connectionContent={connectionContent} paymentsContent={paymentsContent} reviewContent={reviewContent} embedContent={embedContent} storefrontContent={storefrontContent}
+      onRefresh={onRefresh} onSync={onSync} busy={busy} error={setupError} message={busy ? 'Loading Shopify server evidence…' : message} />;
+  }
   return <div className="stack">
     <Panel title="Shopify Store Sync" action={<button className="button small" disabled={busy} onClick={onRefresh}>Refresh status</button>}>
       <p><strong>{shopDomain}</strong></p>
@@ -161,7 +179,7 @@ export function ShopifyPanel({ shopDomain, storeId = '', view, operation = null,
   </div>;
 }
 
-export function ShopifyIntegration({ store, csrf, api, paymentsContent, reviewContent, embedContent, storefrontContent }: { store: Store; csrf: string; api: Requester; paymentsContent?: ReactNode; reviewContent?: ReactNode; embedContent?: ReactNode; storefrontContent?: ReactNode }) {
+export function ShopifyIntegration({ store, csrf, api, paymentsContent, reviewContent, embedContent, storefrontContent, walkthroughOnly = false, onWalkthroughClose }: { store: Store; csrf: string; api: Requester; paymentsContent?: ReactNode; reviewContent?: ReactNode; embedContent?: ReactNode; storefrontContent?: ReactNode; walkthroughOnly?: boolean; onWalkthroughClose?: () => void }) {
   const key = JSON.stringify([store.id, store.shopDomain, csrf]);
   const scope = useRef({ key, api, version: 0, pending: false, active: false });
   // Invalidate during render as well as effect cleanup: an old response must not
@@ -235,5 +253,6 @@ export function ShopifyIntegration({ store, csrf, api, paymentsContent, reviewCo
     credentialsOpen={draft?.scope === scope.current} onOpenCredentials={openCredentials} onCloseCredentials={() => setDraft(null)}
     clientId={fields.clientId} clientSecret={fields.clientSecret} onClientId={value => editCredential('clientId', value)} onClientSecret={value => editCredential('clientSecret', value)}
     paymentsContent={paymentsContent} reviewContent={reviewContent} embedContent={embedContent} storefrontContent={storefrontContent}
+    walkthroughOnly={walkthroughOnly} onWalkthroughClose={onWalkthroughClose}
     onConnect={() => void connect()} onRefresh={() => void refresh()} onSync={() => void refresh(true, view?.status ?? null)} />;
 }

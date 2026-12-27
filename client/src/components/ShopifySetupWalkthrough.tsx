@@ -25,6 +25,10 @@ export interface ShopifyWizardControls {
   message?: string;
   onOpenChange?: (open: boolean) => void;
   onStartConnection?: () => void;
+  /** Hide only the settings entry, never the modal or its inline controls. */
+  hiddenEntry?: boolean;
+  /** A user close, not effect cleanup or reading progress. */
+  onClosed?: () => void;
 }
 function storage(): Storage | null { try { return window.sessionStorage; } catch { return null; } }
 export function openShopifyWalkthrough() {
@@ -161,7 +165,7 @@ export function ShopifyWalkthroughDialog({ app, status, shopDomain, storeId = ''
 }
 
 type WizardState = { key: string; index: number; stepId: string; open: boolean; loaded: boolean; explicit: boolean };
-export function ShopifySetupWalkthrough({ app, status = null, shopDomain = '', storeId = '', onOpenChange, autoOpen = false, ...controls }: { app: App | null; status?: ShopifyStatus | null; shopDomain?: string; storeId?: string } & ShopifyWizardControls) {
+export function ShopifySetupWalkthrough({ app, status = null, shopDomain = '', storeId = '', onOpenChange, autoOpen = false, hiddenEntry = false, onClosed, ...controls }: { app: App | null; status?: ShopifyStatus | null; shopDomain?: string; storeId?: string } & ShopifyWizardControls) {
   const steps = useMemo(() => shopifyWalkthroughSteps(app), [app?.saved, app?.scopes.join(',')]);
   const pages = useMemo(() => shopifyWizardPages(app), [app?.saved, app?.scopes.join(',')]);
   const key = walkthroughStorageKey(storeId || shopDomain, shopDomain);
@@ -199,6 +203,7 @@ export function ShopifySetupWalkthrough({ app, status = null, shopDomain = '', s
   function close() {
     writeWalkthroughProgress(storage(), key, shopifyWizardStepId(pages, current.index, current.stepId) ?? '', false, steps);
     onOpenChange?.(false); setState(previous => ({ ...previous, open: false })); removeWalkthroughHash();
+    onClosed?.();
   }
   function move(index: number) {
     if (!Number.isInteger(index) || index < 0 || index >= pages.length) return;
@@ -211,5 +216,7 @@ export function ShopifySetupWalkthrough({ app, status = null, shopDomain = '', s
     if (value === 'payments') { navigate('/dashboard/settings/payments'); return; }
     requestAnimationFrame(() => { const form = document.getElementById('shopify-connection'); form?.scrollIntoView({ block: 'center', behavior: 'auto' }); const target = value === 'sync' ? form?.querySelector<HTMLButtonElement>('button[data-shopify-sync]') : form?.querySelector<HTMLElement>('button:not(:disabled), input:not([readonly]):not(:disabled)'); target?.focus(); });
   }
-  return <section id="shopify-app-setup" className="walkthrough-entry" aria-label="Shopify setup instructions"><div><h3>Shopify setup</h3><p className="fine-print">{pages.length} pages</p></div><a className="button" href={SHOPIFY_WALKTHROUGH_HASH} aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>{current.loaded && current.index > 0 ? 'Resume instructions' : 'Get instructions'}</a>{current.open && <ShopifyWalkthroughDialog key={context} app={app} status={status} shopDomain={shopDomain} storeId={storeId} steps={steps} pages={pages} index={current.index} onClose={close} onStep={move} onAction={action} {...controls} />}</section>;
+  const popup = current.open && <ShopifyWalkthroughDialog key={context} app={app} status={status} shopDomain={shopDomain} storeId={storeId} steps={steps} pages={pages} index={current.index} onClose={close} onStep={move} onAction={action} {...controls} />;
+  if (hiddenEntry) return popup;
+  return <section id="shopify-app-setup" className="walkthrough-entry" aria-label="Shopify setup instructions"><div><h3>Shopify setup</h3><p className="fine-print">{pages.length} pages</p></div><a className="button" href={SHOPIFY_WALKTHROUGH_HASH} aria-haspopup="dialog" onClick={event => { event.preventDefault(); openShopifyWalkthrough(); }}>{current.loaded && current.index > 0 ? 'Resume instructions' : 'Get instructions'}</a>{popup}</section>;
 }

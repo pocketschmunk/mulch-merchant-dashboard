@@ -4,6 +4,7 @@ import type { Requester } from '../lib/api';
 import { isPremium } from '../lib/routes';
 import { Badge, Empty, Notice, Panel } from '../components/UI';
 import { ResourceManager } from '../components/ResourceManager';
+import { HomeSetupBanner } from '../components/HomeSetupBanner';
 import { Connections, Overview, Records, SetupCheck } from './Operations';
 import { HelpPage, ToolsPage } from './Help';
 import { ShopifyIntegration } from './Shopify';
@@ -42,14 +43,17 @@ export function DashboardPage({ route, bootstrap, access, stores, csrf, api, onC
     {route.path === 'settings/integrations' && <CustomerTracking key={`tracking-${storeId}`} storeId={storeId} csrf={csrf} requester={api} />}
     {route.path === 'settings/general' && <CheckoutDomains key={`domains-${storeId}`} storeId={storeId} csrfToken={csrf} api={api} />}
   </div>;
+  // These are React elements only: the real controls mount on the active wizard page, not behind Home.
+  const shopifySetupContent = {
+    paymentsContent: <Connections key={storeId} bootstrap={bootstrap} csrf={csrf} api={api} type="payments" compact onChanged={onChanged} />,
+    reviewContent: <div className="stack"><ResourceManager key={`shipping-${storeId}`} kind="shipping" storeId={storeId} csrf={csrf} api={api} premium={premium} designs={bootstrap.resources['checkout-design'] ?? []} onChanged={onChanged} /><ShopperReview key={`review-${storeId}`} storeId={storeId} shopDomain={bootstrap.store.shopDomain} csrf={csrf} api={api} showConnector={false} /></div>,
+  };
   switch (route.path) {
-    case '': case 'analytics/overview': return <div className="stack"><ShopifySales key={storeId} store={bootstrap.store} csrf={csrf} api={api} /><Panel title="Mulch-verified payment activity"><p className="muted">The figures below are independently verified Mulch payment evidence, not imported Shopify sales. The two sources are not added together.</p><Overview bootstrap={bootstrap} full={route.path !== ''} /></Panel></div>;
+    case '': case 'analytics/overview': return <div className="stack">{route.path === '' && <HomeSetupBanner store={bootstrap.store} csrf={csrf} api={api} onChanged={onChanged} {...shopifySetupContent} />}<ShopifySales key={storeId} store={bootstrap.store} csrf={csrf} api={api} /><Panel title="Mulch-verified payment activity"><p className="muted">The figures below are independently verified Mulch payment evidence, not imported Shopify sales. The two sources are not added together.</p><Overview bootstrap={bootstrap} full={route.path !== ''} /></Panel></div>;
     case 'analytics/orders': return <div className="stack"><ShopifySales key={storeId} store={bootstrap.store} csrf={csrf} api={api} showOrders /><Notice>Shopify-reported orders above remain separate from Mulch-verified payment records below. Matching references are not added together or treated as proof of Mulch capture, fee collection or fulfillment. Refunds remain owner-issued after a customer contacts support.</Notice><Records storeId={storeId} api={api} endpoint="orders" title="Mulch-verified payments" description="Confirmed fee-ledger payment records will appear here when available." /></div>;
     case 'analytics/abandoned': return <Records storeId={storeId} api={api} endpoint="abandoned" title="Abandoned checkouts" description="Recorded checkout sessions without confirmed payment appear here." />;
     case 'subscriptions/subscribers': return <CustomerSubscriptionRecords key={storeId} storeId={storeId} api={api} />;
-    case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api}
-      paymentsContent={<Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" compact onChanged={onChanged} />}
-      reviewContent={<div className="stack"><ResourceManager kind="shipping" storeId={storeId} csrf={csrf} api={api} premium={premium} designs={bootstrap.resources['checkout-design'] ?? []} onChanged={onChanged} /><ShopperReview storeId={storeId} shopDomain={bootstrap.store.shopDomain} csrf={csrf} api={api} showConnector={false} /></div>} />;
+    case 'settings/shopify': return <ShopifyIntegration key={storeId} store={bootstrap.store} csrf={csrf} api={api} {...shopifySetupContent} />;
     case 'settings/payments': return <div className="stack"><Connections bootstrap={bootstrap} csrf={csrf} api={api} type="payments" onChanged={onChanged} /><CustomerRefundReconciliation key={`refunds-${storeId}`} storeId={storeId} csrf={csrf} api={api} /></div>;
     case 'settings/setup-check': return <SetupCheck storeId={storeId} api={api} />;
     case 'settings/billing': return <MerchantBillingPage key={storeId} store={stores.find(item => item.id === storeId) ?? bootstrap.store} api={api} refreshAccess={refreshAccess} />;

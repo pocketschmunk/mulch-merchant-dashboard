@@ -6,6 +6,7 @@ import { createShopperAuthority } from './shopper-authority.js';
 import { verifyCapturedCheckout, openOrderSnapshot } from './shopper-order-contract.js';
 import { shopperSummary, shopperResult } from './shopper-routes.js';
 import { createCustomerUpsellsProvider, customerOfferDiscount } from './customer-upsells-provider.js';
+import { createCustomerPaymentReadiness } from './customer-payment-readiness.js';
 
 // Contract sources (read-only research):
 // https://docs.whop.com/api-reference/payments/create-payment
@@ -154,14 +155,19 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
   const authority = shopperAuthority ?? (pool?.query && models?.storeRow && entitlements?.access
     ? createShopperAuthority({ pool, models, shopify, merchantOnboarding, entitlements, env: settings }) : null);
   const key = settings.PAYLOAD_ENCRYPTION_KEY;
+  const paymentReadiness = createCustomerPaymentReadiness({ env: settings, models });
   const configured = settings.MULCH_CUSTOMER_UPSELLS_ENABLED === 'yes' && /^[a-fA-F0-9]{64}$/.test(key || '')
-    && !/^0{64}$/.test(key) && !!authority?.withStore && !!models?.storeRow;
+    && !/^0{64}$/.test(key) && !!authority?.withStore && !!models?.storeRow
+    && (!paymentReadiness.scoped || (paymentReadiness.configured && settings.WHOP_ENVIRONMENT === 'production'
+      && settings.MULCH_SHOPPER_CHECKOUT_ENABLED === 'yes' && settings.MULCH_TRANSACTION_FEES_ENABLED === 'yes'
+      && settings.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED === 'true'));
   const extensions = upsellsProvider ?? createCustomerUpsellsProvider({ pool, env: settings, models, customers, shopperCheckout, provider, subscriptionProvider, authority, review, retentionRuntime });
   const retentionProvider = suppliedRetention ?? extensions.retentionProvider;
   const savedConfigured = () => configured && extensions?.savedMethodConfigured === true
     && ['authorizeSavedMethod', 'paySavedMethod'].every(name => typeof extensions[name] === 'function');
   const discountConfigured = () => checkoutConfigured() && typeof shopperCheckout.createWithOffer === 'function';
   const checkoutConfigured = () => configured && shopperCheckout?.configured === true
+    && (!paymentReadiness.scoped || typeof shopperCheckout.createWithOffer === 'function')
     && ['create', 'authorize', 'pay', 'get', 'rateLimit', 'schemaReady'].every(name => typeof shopperCheckout[name] === 'function');
   const retentionConfigured = () => configured && retentionProvider?.configured === true
     && ['authorizeIntent', 'capabilities', 'quoteRetention', 'acceptRetention', 'readRetention'].every(name => typeof retentionProvider[name] === 'function');
@@ -170,7 +176,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
   const seal = (value, id) => { vault ??= new Vault(key); return vault.seal(value, `mulch-customer-upsells:${id}`); };
   const open = row => { vault ??= new Vault(key); return vault.open(row.prepared_ciphertext, `mulch-customer-upsells:${row.id}`); };
   async function ready(kind) {
-    if (!configured || !(await repo.ready()) || (kind === 'post_purchase' && (!checkoutConfigured() || !(await shopperCheckout.schemaReady())))
+    if (!configured || (paymentReadiness.scoped && !(await paymentReadiness.ready())) || !(await repo.ready()) || (kind === 'post_purchase' && (!checkoutConfigured() || !(await shopperCheckout.schemaReady())))
       || (kind === 'retention' && !retentionConfigured())) unavailable();
   }
   function origin(req) {
@@ -181,7 +187,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     if (req.headers.origin !== parsed.origin) fail('csrf_invalid', 'The request origin does not match this application.', 403);
   }
   async function status(row) {
-    const schemaReady = configured && await repo.ready();
+    const schemaReady = configured && (!paymentReadiness.scoped || await paymentReadiness.ready()) && await repo.ready();
     const checkoutReady = schemaReady && checkoutConfigured() && await shopperCheckout.schemaReady();
     await models?.storeRow?.(row.owner_id, row.id);
     return { implemented: true, schemaReady: !!schemaReady, externallyVerified: false,
@@ -277,6 +283,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     try { proof = verifyCapturedCheckout(row, attempt, store); snapshot = openOrderSnapshot(row, key); } catch { changed(); }
     if (result.id !== id || result.status !== 'succeeded' || attempt.status !== 'succeeded'
       || minor(attempt.actual_fee_minor) !== minor(attempt.fee_minor)) changed();
+    await paymentReadiness.assertReserved(row, attempt, snapshot);
     // No new offers on a stale completed purchase, even if the longer status token survives.
     if (Date.now() - time(attempt.counted_at) > 24 * 60 * 60000) hidden();
     return { row, proof, snapshot, deadline: Math.min(time(row.capability_expires_at), time(attempt.counted_at) + 24 * 60 * 60000) };
@@ -355,7 +362,9 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
             const clean = { requestId: record.id,
               items: [{ variantId: p.terms.variantId, quantity: p.terms.quantity }], billing: purchase.snapshot.input.billing,
               shippingAddress: purchase.snapshot.input.shippingAddress };
-            const created = p.terms.discountPercent === 0 ? await shopperCheckout.create(bound.store_id, clean)
+            // Scoped zero-discount purchases still need the server-owned offer
+            // identity, so the core seals operation upsell, never one_time.
+            const created = p.terms.discountPercent === 0 && !paymentReadiness.scoped ? await shopperCheckout.create(bound.store_id, clean)
               : await shopperCheckout.createWithOffer(bound.store_id, clean, { offerId: p.offer_id, offerVersion: p.offer_version });
             const child = await shopperCheckout.authorize(created.id, created.token);
             sameBinding({ ...child, shop_domain: bound.shop_domain }, record);
@@ -448,6 +457,7 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     try { proof = verifyCapturedCheckout(originalRow, attempt, store); snapshot = openOrderSnapshot(originalRow, key); } catch { changed(); }
     sameBinding({ ...originalRow, shop_domain: proof.shopDomain }, row);
     if (attempt.status !== 'succeeded' || minor(attempt.actual_fee_minor) !== minor(attempt.fee_minor)) changed();
+    await paymentReadiness.assertReserved(originalRow, attempt, snapshot);
     return extensions.authorizeSavedMethod(req, { row: originalRow, proof, snapshot }, prepared.savedMethod);
   }
   async function read(id, bearer, req) {

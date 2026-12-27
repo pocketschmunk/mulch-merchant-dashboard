@@ -716,3 +716,42 @@ test('parent submitted and unknown GET/event reconciliation uses the sealed orig
     });
   }
 });
+
+test('scoped renewal retains subscription operation on actual shared engine assertions, reservation and historical capture proof', async () => {
+  for (const allowed of [true, false]) {
+    const f = fixture(); await http(f, async request => {
+      const { id } = await started(f, request); const assertions = [], reservations = new Map(), historical = [];
+      const authorization = { async schemaReady() { return true; }, async assertAllowed(input) {
+        assertions.push(input); assert.equal(input.operation, 'subscription'); assert.equal(input.storeId, f.appRow.id);
+        if (!allowed) throw new FeeError('payment_authorization_operation_not_approved', 'Synthetic scope denied', 409);
+      }, async withPayment(input, work) {
+        assert.equal(input.operation, 'subscription'); assert.equal(input.grossMinor, f.terms.grossMinor);
+        assert.equal(input.reviewId, f.approved.id); assert.equal(input.accountId, f.binding.accountId);
+        reservations.set(input.attemptId, input); return work();
+      }, async assertReserved(input) {
+        historical.push(input); assert.equal(input.operation, 'subscription'); assert.equal(input.mode, 'verification');
+        assert.equal(input.grossMinor, reservations.get(input.attemptId)?.grossMinor);
+        assert.equal(input.reviewId, f.approved.id);
+      } };
+      const scopedEnv = { ...env, MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED: 'yes',
+        TAX_INCLUSIVE_SANDBOX_VERIFIED: undefined, ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: undefined, BUYER_FEES_DISABLED_VERIFIED: undefined };
+      f.provider.env = scopedEnv; f.ledger.paymentAuthorization = authorization;
+      f.controller = createCustomerSubscriptions({ ...f.options, env: scopedEnv,
+        models: { ...f.options.models, fees: { repository: f.ledger, paymentAuthorization: authorization } } });
+      assert.equal(f.controller.configured, true); assert.equal(await f.controller.ready(), true);
+      // Schedule manipulation here is an existing isolated fixture pattern only;
+      // no live worker, real card, native date or production row is involved.
+      f.subscriptions.get(id).next_renewal_at = new Date(Date.now() - 1000).toISOString();
+      const result = await f.controller.processSubscription(id);
+      if (allowed) {
+        assert.equal(result.state, 'active'); assert.equal(f.provider.fixture.chargeCount, 2);
+        assert.equal(reservations.size, 1); assert.equal(historical.length, 1); assert.equal(f.orders.length, 2);
+        assert.ok(assertions.length >= 4); assert.ok(assertions.some(input => reservations.has(input.attemptId)));
+        await f.controller.processSubscription(id); assert.equal(f.provider.fixture.chargeCount, 2); assert.equal(reservations.size, 1);
+      } else {
+        assert.equal(result.state, 'blocked'); assert.equal(f.provider.fixture.chargeCount, 1);
+        assert.equal(reservations.size, 0); assert.equal(historical.length, 0); assert.equal(f.orders.length, 1);
+      }
+    });
+  }
+});

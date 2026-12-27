@@ -120,11 +120,12 @@ function fixture(extra = {}) {
     async readRetention() { return { status: controls.retentionStatus, intentId, subscriptionId: intent.subscriptionId, storeId,
       accountId: b.accountId, discountPercent: 15, operationId: 'retention_operation_fixture' }; }
   };
-  const controller = createCustomerUpsells({ env: ENV, models: { async storeRow(id, s) { assert.equal(id, ownerId); assert.equal(s, storeId);
+  const options = { env: ENV, models: { async storeRow(id, s) { assert.equal(id, ownerId); assert.equal(s, storeId);
     if (!controls.paid) throw new Error('paid store gate'); return row; } }, shopperAuthority: authority, shopperCheckout: checkout,
     shopperOrders: { async status() { return { state: 'pending', inventoryPolicy: 'shopify', fulfillmentSource: 'shopify' }; }, async complete() { calls.orderWrites++; } },
-    upsellsRepository: repo, retentionProvider: retention, ...extra });
-  const f = { controller, repo, controls, calls, row, user, original, attempt, feeStore, resources, publications, acceptances, b, offerId, flowId, originalId, intentId, intent, customerToken, checkout, retention };
+    upsellsRepository: repo, retentionProvider: retention, ...extra };
+  const controller = createCustomerUpsells(options);
+  const f = { options, controller, repo, controls, calls, row, user, original, attempt, feeStore, resources, publications, acceptances, b, offerId, flowId, originalId, intentId, intent, customerToken, checkout, retention };
   f.publish = () => controller.publish({ user }, row, offerId, { version: 1, variantId: 'gid://shopify/ProductVariant/12', quantity: 1 });
   f.prepare = () => controller.prepare('post_purchase', originalId, offerId, 'O'.repeat(43), {});
   f.consent = { accepted: true, consentVersion: CUSTOMER_UPSELLS_CONSENT_VERSION, expectedGrossMinor: '650', confirmationToken: 'ctok_FreshBuyerToken' };
@@ -384,4 +385,47 @@ test('saved-card mode is honestly unavailable without default shared saved-metho
   await assert.rejects(f.controller.prepare('post_purchase',f.originalId,f.offerId,'O'.repeat(43),{paymentMode:'saved_card'},{}),{code:'customer_saved_method_unavailable'});
   assert.equal(f.calls.create+f.calls.pay,0);
   const p = await f.prepare(); assert.equal(p.trueOneClick,false); assert.equal(p.paymentMode,'confirmation_token');
+});
+
+test('scoped zero-discount upsell proves original reservation and uses the existing offer-bound creator, never an ordinary cart', async () => {
+  for (const reserved of [true, false]) {
+    const f = fixture(); let historical = 0, offered = 0;
+    const originalSnapshot = new Vault(KEY).open(f.original.snapshot_ciphertext, `mulch-shopper-snapshot:${f.original.id}`);
+    const authorization = { async schemaReady() { return true; }, assertAllowed() { assert.fail('Controller never directly charges'); },
+      withPayment() { assert.fail('Controller never directly reserves'); }, async assertReserved(input) {
+        historical++; assert.equal(input.storeId, f.row.id); assert.equal(input.attemptId, f.attempt.id);
+        assert.equal(input.grossMinor, '1000'); assert.equal(input.mode, 'verification');
+        assert.equal(input.reviewId, f.original.review_id); assert.equal(input.shippingResourceId, originalSnapshot.review.shipping_resource_id);
+        assert.equal(input.shippingVersion, originalSnapshot.review.shipping_version);
+        assert.equal(input.accountId, f.original.account_id); assert.equal('operation' in input, false);
+        if (!reserved) throw Object.assign(new Error('Unreserved original capture'), { code: 'payment_authorization_attempt_conflict' });
+      } };
+    f.options.models.fees = { paymentAuthorization: authorization, repository: { paymentAuthorization: authorization } };
+    f.checkout.createWithOffer = async (storeId, clean, selector) => { offered++;
+      assert.deepEqual(selector, { offerId: f.offerId, offerVersion: 1 }); return f.checkout.create(storeId, clean); };
+    const controller = createCustomerUpsells({ ...f.options, env: { ...ENV, WHOP_ENVIRONMENT: 'production',
+      MULCH_SHOPPER_CHECKOUT_ENABLED: 'yes', MULCH_TRANSACTION_FEES_ENABLED: 'yes', MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED: 'true',
+      LIVE_PAYMENT_ACTIVATION_APPROVED: 'true', MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED: 'yes' } });
+    assert.equal(controller.configured, true);
+    await controller.publish({ user: f.user }, f.row, f.offerId, { version: 1, variantId: 'gid://shopify/ProductVariant/12', quantity: 1 });
+    const prepared = controller.prepare('post_purchase', f.originalId, f.offerId, 'O'.repeat(43), {});
+    if (reserved) { assert.equal((await prepared).acceptance.state, 'prepared'); assert.equal(offered, 1); }
+    else { await assert.rejects(prepared, { code: 'payment_authorization_attempt_conflict' }); assert.equal(offered, 0); assert.equal(f.acceptances.size, 0); }
+    assert.equal(historical, 1); assert.equal(f.calls.pay, 0); assert.equal(f.calls.orderWrites, 0);
+  }
+});
+
+test('scoped zero-discount upsell fails closed without operation-aware offer creation or policy schema', async () => {
+  for (const mode of ['creator', 'schema']) {
+    const f = fixture(); const authorization = { async schemaReady() { return mode !== 'schema'; },
+      assertAllowed() { assert.fail('No approval'); }, withPayment() { assert.fail('No reservation'); }, assertReserved() { assert.fail('No original read'); } };
+    f.options.models.fees = { paymentAuthorization: authorization, repository: { paymentAuthorization: authorization } };
+    if (mode !== 'creator') f.checkout.createWithOffer = () => assert.fail('No quote');
+    const controller = createCustomerUpsells({ ...f.options, env: { ...ENV, WHOP_ENVIRONMENT: 'production',
+      MULCH_SHOPPER_CHECKOUT_ENABLED: 'yes', MULCH_TRANSACTION_FEES_ENABLED: 'yes', MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED: 'true',
+      LIVE_PAYMENT_ACTIVATION_APPROVED: 'true', MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED: 'yes' } });
+    await assert.rejects(controller.publish({ user: f.user }, f.row, f.offerId,
+      { version: 1, variantId: 'gid://shopify/ProductVariant/12', quantity: 1 }), { code: 'customer_upsells_unavailable' });
+    assert.equal(f.calls.create + f.calls.pay, 0);
+  }
 });

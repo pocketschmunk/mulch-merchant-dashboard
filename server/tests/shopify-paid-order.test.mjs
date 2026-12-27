@@ -8,6 +8,7 @@ import { SCOPES, PAID_ORDER_SCOPES, REQUESTED_SCOPES, REQUESTED_PAID_ORDER_SCOPE
 import { merchantUse } from '../src/shopify-merchant-apps.js';
 import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
 import { AppError } from '../src/security.js';
+import { ShopperOrderIssue, orderIssue, safeOrderIssue, verifyNativeOrder } from '../src/shopper-order-contract.js';
 
 const BASE = Date.now(); let now = BASE;
 const variables = () => ({ order: { currency: 'USD', sourceIdentifier: 'synthetic-reference', lineItems: [{ variantId: 'gid://shopify/ProductVariant/4', quantity: 1 }] },
@@ -89,6 +90,62 @@ function fixture({ enabled = 'true', merchantApps = false, refresh = false } = {
   const shopify = createShopify({ pool, env, models, transport });
   return { bound, config, env, state, calls, pool, models, transport, use, shopify, run: work => shopify.withPaidOrderOwnership(bound, work) };
 }
+
+test('genuine native proof mismatch keeps only its server-owned classification through paid ownership', async () => {
+  for (const merchantApps of [false, true]) {
+    const f = fixture({ merchantApps }); let original;
+    await assert.rejects(f.run(() => {
+      try { verifyNativeOrder({ id: 'gid://shopify/Order/1', billingAddress: null, shippingAddress: null }, { order: {} }); }
+      catch (error) {
+        original = error;
+        Object.assign(error, { message: 'PRIVATE@example.test Bearer PRIVATE', stack: 'PRIVATE_STACK', cause: new Error('PRIVATE_CAUSE'),
+          userData: { address: 'PRIVATE_ADDRESS' }, providerResponse: 'PRIVATE_BODY' });
+        throw error;
+      }
+    }), error => {
+      assert.ok(error instanceof ShopperOrderIssue); assert.notEqual(error, original);
+      assert.equal(error.orderIssue, 'native_proof_mismatch'); assert.equal(error.message, 'Shopper order requires reconciliation.');
+      assert.deepEqual(Object.keys(error), ['orderIssue']); assert.equal(error.userData, undefined); assert.equal(error.cause, undefined);
+      assert.doesNotMatch(String(error.stack) + JSON.stringify(error), /PRIVATE|@|Bearer/); return true;
+    });
+    assert.deepEqual(f.calls.native, ['identity']); assert.equal(f.calls.release, f.calls.connect);
+  }
+});
+
+test('closed shared orderIssue factory remains compatible with all original server classifications', async () => {
+  const codes = ['capture_pending', 'capture_review', 'identity_mismatch', 'snapshot_mismatch', 'refund_review',
+    'native_access_unavailable', 'native_lookup_unavailable', 'native_lookup_ambiguous', 'native_proof_mismatch',
+    'native_outcome_unknown', 'native_rejected', 'development_store_blocked', 'native_identity_mismatch'];
+  for (const code of codes) {
+    const original = orderIssue(code); assert.ok(original instanceof Error);
+    const f = fixture(); await assert.rejects(f.run(() => { throw original; }), error => {
+      assert.ok(error instanceof ShopperOrderIssue); assert.notEqual(error, original); assert.equal(error.orderIssue, code); return true;
+    });
+    assert.throws(() => { original.orderIssue = 'PRIVATE'; }, TypeError);
+  }
+  for (const code of [undefined, null, {}, 'PRIVATE@example.test', 'native_proof_mismatch ', 'toString']) {
+    assert.throws(() => orderIssue(code), error => error instanceof TypeError && !error.message.includes('PRIVATE'));
+    assert.throws(() => new ShopperOrderIssue(code), TypeError);
+  }
+});
+
+test('unbranded, spoofed and arbitrary callback errors are sanitized even with recognized orderIssue strings', async () => {
+  const throwingGetter = Object.defineProperty(new Error('PRIVATE_EMAIL@example.test'), 'orderIssue', { get() { assert.fail('Untrusted classification getter'); } });
+  const errors = [new Error('PRIVATE ordinary callback failure'), Object.assign(new Error('PRIVATE native mismatch'), { orderIssue: 'native_proof_mismatch', userData: 'PRIVATE' }),
+    Object.assign(new Error('PRIVATE arbitrary classification'), { orderIssue: 'PRIVATE@example.test' }),
+    { orderIssue: 'native_lookup_ambiguous', message: 'PRIVATE', userData: 'PRIVATE' },
+    Object.assign(Object.create(ShopperOrderIssue.prototype), { orderIssue: 'native_proof_mismatch', message: 'PRIVATE' }),
+    throwingGetter, null, undefined, 'PRIVATE'];
+  for (const original of errors) {
+    assert.equal(safeOrderIssue(original), null);
+    const f = fixture(); await assert.rejects(f.run(() => { throw original; }), error => {
+      assert.ok(error instanceof AppError); assert.equal(error.code, 'shopify_provider_unavailable');
+      assert.equal(error.orderIssue, undefined); assert.equal(error.userData, undefined);
+      assert.doesNotMatch(String(error.stack) + JSON.stringify(error), /PRIVATE|@/); return true;
+    });
+    assert.deepEqual(f.calls.native, ['identity']); assert.equal(f.calls.release, f.calls.connect);
+  }
+});
 
 test('only exact true requests paid writes plus history; readonly native policy still denies writes', async () => {
   for (const enabled of [undefined, '', 'false', 'yes', 'TRUE', true]) {

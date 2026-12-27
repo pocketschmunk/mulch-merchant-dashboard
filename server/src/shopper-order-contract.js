@@ -9,7 +9,25 @@ const VARIANT = /^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/;
 const canonical = value => value && typeof value === 'object' ? (Array.isArray(value) ? value.map(canonical)
   : Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))) : value;
 const iso = value => value instanceof Date ? value.toISOString() : value;
-export function orderIssue(code) { const error = new Error('Shopper order requires reconciliation.'); error.orderIssue = code; return error; }
+const ORDER_ISSUES = new Set(['capture_pending','capture_review','identity_mismatch','snapshot_mismatch','refund_review',
+  'native_access_unavailable','native_lookup_unavailable','native_lookup_ambiguous','native_proof_mismatch',
+  'native_outcome_unknown','native_rejected','development_store_blocked','native_identity_mismatch']);
+const ownedOrderIssues = new WeakMap();
+/** Server-owned classification only: no message, cause, provider body or customer payload input. */
+export class ShopperOrderIssue extends Error {
+  constructor(code) {
+    if (!ORDER_ISSUES.has(code)) throw new TypeError('Use a recognized shopper order issue.');
+    super('Shopper order requires reconciliation.');
+    Object.defineProperty(this, 'orderIssue', { value: code, enumerable: true });
+    ownedOrderIssues.set(this, code);
+  }
+}
+export function orderIssue(code) { return new ShopperOrderIssue(code); }
+/** Reconstruct the closed classification, never propagate even a branded error's raw fields. */
+export function safeOrderIssue(error) {
+  const code = ownedOrderIssues.get(error);
+  return code ? orderIssue(code) : null;
+}
 function check(ok, code = 'snapshot_mismatch') { if (!ok) throw orderIssue(code); }
 function cents(value) { check(typeof value === 'string' && /^(0|[1-9][0-9]{0,15})$/.test(value)); return BigInt(value); }
 export function orderDecimal(value) { const amount = cents(value); return `${amount / 100n}.${String(amount % 100n).padStart(2, '0')}`; }

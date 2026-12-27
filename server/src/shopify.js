@@ -3,6 +3,7 @@ import { AppError, fail, uuid } from './security.js';
 import { API_VERSION, SCOPES, PAID_ORDER_SCOPES, digest, opaque, validOpaque, exactShop, shopifyConfiguration, requireConfigured, validateOAuth, parseOAuth, encryptToken, decryptToken, signedWebhook } from './shopify-security.js';
 import { createProvider, SHOP_QUERY, tokenPair, grantedScopes, orderHistoryAccess, verifiedTokenPair, shopIdentity, snapshot, remaining, providerFail, safeProviderError, paidOrderVariables, PAID_SCOPE_MESSAGE, ORDER_DATA_ACCESS_MESSAGE } from './shopify-provider.js';
 import { paidOrderBinding, assertPaidOrderBinding } from './shopify-paid-order-access.js';
+import { safeOrderIssue } from './shopper-order-contract.js';
 import { filterSuppressedOrders, queuePrivacyRequest, redactCustomerOrders, purgeShopPrivacy } from './shopify-privacy.js';
 import { createMerchantApps, merchantUse } from './shopify-merchant-apps.js';
 import { summarizeShopifySales } from './shopify-sales.js';
@@ -479,6 +480,8 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
         if (!mutationUsed) await check();
         return result;
       } catch (error) {
+        const issue = safeOrderIssue(error);
+        if (issue) throw issue;
         if (error instanceof AppError) throw error;
         throw safeProviderError(error);
       } finally { active = false; }

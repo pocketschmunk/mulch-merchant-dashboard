@@ -10,6 +10,7 @@ import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { discountedGoodsMinor } from './shopper-offer-pricing.js';
 import { openOrderSnapshot, verifyCapturedCheckout, buildShopperOrderPayload, snapshotMac } from './shopper-order-contract.js';
 import { productionPaymentApproved } from '@mulch/merchant-fees/src/payment-transport.js';
+import { createCustomerPaymentReadiness } from './customer-payment-readiness.js';
 
 // Official contracts visited 2026-12-20:
 // https://docs.whop.com/api-reference/payment-quotes/create-payment-quote
@@ -56,10 +57,11 @@ export const customerRetentionTermsHash = hash;
  */
 export function createCustomerRetention({pool,env={},models,provider,review,authority,shopperCheckout}={}) {
   const settings=Object.freeze({...env}), key=settings.PAYLOAD_ENCRYPTION_KEY;
+  const paymentReadiness=createCustomerPaymentReadiness({env:settings,models});
   const configured=!!pool?.query && !!pool?.connect && /^[a-fA-F0-9]{64}$/.test(key||'') && !/^0{64}$/.test(key)
     && settings.MULCH_CUSTOMER_UPSELLS_ENABLED==='yes' && settings.MULCH_SHOPPER_CHECKOUT_ENABLED==='yes'
     && settings.MULCH_TRANSACTION_FEES_ENABLED==='yes' && settings.MULCH_SHOPIFY_PAID_ORDER_WRITES_ENABLED==='true'
-    && productionPaymentApproved(settings)
+    && productionPaymentApproved(settings) && paymentReadiness.configured
     && provider instanceof WhopProvider && provider.mode==='production' && settings.WHOP_ENVIRONMENT==='production'
     && settings.WHOP_PLATFORM_ACCOUNT_ID===MERCHANT_WHOP_PARENT && typeof provider.readProduct==='function'
     && typeof authority?.withStore==='function' && typeof review?.current==='function' && typeof review?.verify==='function'
@@ -74,8 +76,8 @@ export function createCustomerRetention({pool,env={},models,provider,review,auth
       || receipt.contract.subscriptionTermsHash!==q.subscription_terms_hash || receipt.contract.basisPoints!==q.basis_points
       || !sameBinding(receipt.contract.binding,q)) changed();return receipt;};
   async function ready(){
-    if(!configured)return false;
-    try {const r=await first(`SELECT to_regclass('mulch_customer_retention_quotes') AS quotes,
+    if(!configured || !(await paymentReadiness.ready()))return false;
+    try {pin();const r=await first(`SELECT to_regclass('mulch_customer_retention_quotes') AS quotes,
       to_regclass('mulch_customer_retention_agreements') AS agreements,to_regclass('mulch_customer_retention_consumptions') AS consumptions,
       EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=26) AS installed`);
       return !!r?.quotes && !!r?.agreements && !!r?.consumptions && r.installed===true;}catch{return false;}
@@ -380,6 +382,7 @@ export function createCustomerRetention({pool,env={},models,provider,review,auth
       const feeStore=await first('SELECT * FROM mulch_fee_stores WHERE id=$1',[a.store_id]);
       const capture=verifyCapturedCheckout(checkout,attempt,feeStore),snapshot=openOrderSnapshot(checkout,key);
       const row=await first('SELECT * FROM mulch_customer_subscriptions WHERE id=$1',[a.subscription_id]);
+      await paymentReadiness.assertReserved(checkout,attempt,snapshot,'retention');
       // Receipt verification never depends on current native grant/catalog or expiry.
       assertCheckout(row,cycle,checkout,snapshot,adjustment,{allowExpired:true});
       const payload=buildShopperOrderPayload(checkout,attempt,snapshot);

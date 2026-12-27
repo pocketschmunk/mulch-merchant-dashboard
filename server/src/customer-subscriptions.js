@@ -13,6 +13,7 @@ import { openOrderSnapshot, snapshotMac, verifyCapturedCheckout } from './shoppe
 import { discountedGoodsMinor, offerDiscountBasisPoints } from './shopper-offer-pricing.js';
 import { createCustomerSubscriptionProvider, CustomerSubscriptionPaymentAdapter, CUSTOMER_SUBSCRIPTION_SCOPES } from './customer-subscriptions-provider.js';
 import { productionPaymentApproved } from '@mulch/merchant-fees/src/payment-transport.js';
+import { createCustomerPaymentReadiness } from './customer-payment-readiness.js';
 
 export { createCustomerSubscriptionProvider, CustomerSubscriptionPaymentAdapter } from './customer-subscriptions-provider.js';
 const PERIOD = Object.freeze({ weekly: 7, monthly: 30, quarterly: 90 });
@@ -109,6 +110,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
   const settings = Object.freeze({ ...env });
   const native = subscriptionProvider ?? createCustomerSubscriptionProvider({ paymentProvider: provider, env: settings });
   const repository = models?.fees?.repository;
+  const paymentReadiness = createCustomerPaymentReadiness({ env: settings, models });
   let storeAuthority = authority;
   if (!storeAuthority && pool?.query && models?.storeRow && entitlements?.access) {
     storeAuthority = createShopperAuthority({ pool, models, entitlements, shopify, merchantOnboarding, env: settings });
@@ -119,7 +121,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     && settings.WHOP_PLATFORM_ACCOUNT_ID === MERCHANT_WHOP_PARENT && typeof settings.WHOP_API_KEY === 'string' && !!settings.WHOP_API_KEY
     && settings.WHOP_API_KEY !== settings.MULCH_MERCHANT_WHOP_API_KEY && settings.WHOP_API_KEY !== settings.MULCH_BILLING_API_KEY
     && /^[a-fA-F0-9]{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY || '') && !/^0{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY)
-    && productionPaymentApproved(settings) && provider instanceof WhopProvider
+    && productionPaymentApproved(settings) && paymentReadiness.configured && provider instanceof WhopProvider
     && typeof customers?.authenticate === 'function' && typeof storeAuthority?.withStore === 'function'
     && typeof storeAuthority?.context === 'function' && !!pool?.connect && !!repository
     && typeof review?.current === 'function' && typeof review?.verify === 'function'
@@ -137,7 +139,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
   }
   async function ready() {
     if (!configured) return false;
-    try { pin(); return await customerSubscriptionsSchemaReady(pool); } catch { return false; }
+    try { pin(); return await paymentReadiness.ready() && await customerSubscriptionsSchemaReady(pool); } catch { return false; }
   }
   async function requireReady() { if (!(await ready())) unavailable(); vault ??= new Vault(settings.PAYLOAD_ENCRYPTION_KEY); }
   async function transaction(work, afterCommit) {
@@ -466,6 +468,8 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       return projection(await load(row.id)); // Never POST to recover an unknown or missing payment ID.
     }
     await ledgerBinding(row); pin();
+    await paymentReadiness.assertReserved(found.row, payment, found.snapshot,
+      found.snapshot.config?.offerPricing?.retentionAgreementId ? 'retention' : 'subscription');
     await readEngine(row, found.row).reconcile(payment.id); // Original sealed buyer/payment and collected fees, never POST.
     const latest = await attempt(found.row);
     if (savedCycle.payment_id && savedCycle.payment_id !== latest.payment_id) conflict();
@@ -734,6 +738,8 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       const found = await checkout(savedCycle.checkout_id), saved = await attempt(found.row);
       if (!saved || !saved.first_submit_at || (saved.payment_id && saved.payment_id !== event.paymentId)
         || (event.storeId && event.storeId !== row.store_id)) conflict();
+      await paymentReadiness.assertReserved(found.row, saved, found.snapshot,
+        found.snapshot.config?.offerPricing?.retentionAgreementId ? 'retention' : 'subscription');
       pin(); const payment = await provider.payment(event.paymentId);
       verifiedBuyer(payment, row, cycleBuyer(row, found.row));
       const proof = new WhopPaymentAdapter({ provider }).normalizePayment(payment);

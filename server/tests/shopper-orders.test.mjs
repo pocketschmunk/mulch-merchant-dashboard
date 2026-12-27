@@ -8,6 +8,10 @@ import { join } from 'node:path';
 import pg from 'pg';
 import { Vault } from '../../fee-service/src/vault.js';
 import { createShopperOrderWriteback } from '../src/shopper-orders.js';
+import { createShopify } from '../src/shopify.js';
+import { SHOP_QUERY, ORDER_CREATE_MUTATION } from '../src/shopify-provider.js';
+import { shopifyConfiguration, encryptToken } from '../src/shopify-security.js';
+import { merchantUse } from '../src/shopify-merchant-apps.js';
 import { snapshotMac, checkoutTag, orderDecimal, openOrderSnapshot, verifyCapturedCheckout,
   buildShopperOrderPayload, verifyNativeOrder, SHOPPER_ORDER_LOOKUP } from '../src/shopper-order-contract.js';
 
@@ -126,7 +130,8 @@ test('full native proof rejects incomplete, edited, foreign, unpaid or refunded 
     o => {o.lineItems.nodes[0].variant.id='gid://shopify/ProductVariant/999';},o => {o.lineItems.nodes[0].originalUnitPriceSet=money('10.02');},
     o => {o.shippingLines.nodes[0].originalPriceSet=money('5.00');},o => {o.transactions=[];},o => {o.transactionsCount.precision='AT_LEAST';},
     o => {o.transactions[0].authorizationCode='pay_Foreign';},o => {o.transactions[0].status='PENDING';},o => {o.transactions[0].kind='AUTHORIZATION';},
-    o => {o.transactions[0].amountSet=money('37.79');},o => {o.shippingAddress.firstName='Retained Other Name';},o => {o.email='foreign@example.test';}]) {
+    o => {o.transactions[0].amountSet=money('37.79');},o => {o.shippingAddress.firstName='Retained Other Name';},o => {o.email='foreign@example.test';},
+    o => {o.billingAddress=null;},o => {o.shippingAddress=null;},o => {o.billingAddress=null;o.shippingAddress=null;}]) {
     const order=nativeOrder(payload); mutate(order); assert.throws(() => verifyNativeOrder(order,payload),{orderIssue:'native_proof_mismatch'});
   }
   const order=nativeOrder(payload); order.name='Unsafe merchant-defined free text';
@@ -154,12 +159,14 @@ test('disposable Unix-socket PostgreSQL: journal, concurrency, uncertainty recov
   const bin='/usr/lib/postgresql/16/bin';
   if (!existsSync(join(bin,'initdb')) || process.getuid?.()===0) return t.skip('Nonroot disposable PostgreSQL 16 is unavailable.');
   const root=mkdtempSync(join(tmpdir(),'mulch-shopper-orders-')), data=join(root,'data');
+  const port=Number(process.env.TEST_PG_PORT || 6546);
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535);
   let started=false,pool;
   // This test NEVER reads a DSN/environment file. Only this unique temporary Unix socket is used.
   try {
     execFileSync(join(bin,'initdb'),['-D',data,'-A','trust','-U','fixture','--no-locale'],{stdio:'pipe'});
-    execFileSync(join(bin,'pg_ctl'),['-D',data,'-l',join(root,'postgres.log'),'-o',`-F -c listen_addresses='' -k ${root} -p 6546`,'-w','start'],{stdio:'pipe'}); started=true;
-    pool=new pg.Pool({host:root,port:6546,user:'fixture',database:'postgres',max:8});
+    execFileSync(join(bin,'pg_ctl'),['-D',data,'-l',join(root,'postgres.log'),'-o',`-F -c listen_addresses='' -k ${root} -p ${port}`,'-w','start'],{stdio:'pipe'}); started=true;
+    pool=new pg.Pool({host:root,port,user:'fixture',database:'postgres',max:8});
     t.mock.method(globalThis,'fetch',() => assert.fail('No native network calls are allowed'));
     await pool.query(readFileSync(new URL('../../fee-service/migrations/001_fee_ledger.sql',import.meta.url),'utf8'));
     await pool.query(`CREATE TABLE mulch_users(id uuid PRIMARY KEY); CREATE TABLE mulch_app_stores(id uuid PRIMARY KEY);
@@ -210,6 +217,85 @@ test('disposable Unix-socket PostgreSQL: journal, concurrency, uncertainty recov
       return {service:createShopperOrderWriteback({pool,env,shopify}),calls,orders,native,options};
     }
     const journal=async f=>(await pool.query('SELECT * FROM mulch_shopper_orders WHERE checkout_id=$1',[f.row.id])).rows[0];
+    await t.test('real paid-owned adapter safely classifies original proof mismatch and transient lookup in legacy and scoped modes',async()=>{
+      for (const scoped of [false,true]) for (const failure of ['both_addresses_null','billing_null','shipping_null','transient']) {
+        const f=fixture('inclusive'); f.snapshot.config.paymentOperation='one_time';
+        f.snapshot.input.items=[{variantId:'gid://shopify/ProductVariant/11',quantity:1}];
+        f.snapshot.catalog.items=clone(f.snapshot.input.items);
+        f.snapshot.catalog.variants=[{...f.snapshot.catalog.variants[0],priceMinor:'200'}];
+        f.snapshot.config.shipping.config.zones[0].rateMinor='0';
+        Object.assign(f.snapshot.cart,{priceMinor:'200',grossMinor:'200',taxMinor:'0'});
+        Object.assign(f.row,{price_minor:'200',gross_minor:'200',tax_minor:'0',cart_hash:snapshotMac(env.PAYLOAD_ENCRYPTION_KEY,'catalog',f.snapshot.catalog)});
+        Object.assign(f.attempt,{gross_minor:'200',tax_minor:'0'});
+        f.row.config_hash=snapshotMac(env.PAYLOAD_ENCRYPTION_KEY,'config',f.snapshot.config);
+        f.row.snapshot_ciphertext=new Vault(env.PAYLOAD_ENCRYPTION_KEY).seal(f.snapshot,`mulch-shopper-snapshot:${f.row.id}`);
+        await seed(f);
+        const inert=provider(f,{noGrant:true}); await inert.service.complete(f.row.id);
+        await pool.query("UPDATE mulch_shopper_orders SET state='submitting',issue=NULL,write_started_at=clock_timestamp() WHERE checkout_id=$1",[f.row.id]);
+        const before=await journal(f), captureBefore=(await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0];
+        const runtime={...env,APP_ORIGIN:'https://merchant.example.test',SHOPIFY_SYNC_ENABLED:'yes',SHOPIFY_ALLOWED_SHOPS:'paid-owned',
+          SHOPIFY_MERCHANT_APPS_ENABLED:'yes',MULCH_SHOPIFY_TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,7).toString('base64')};
+        const config=shopifyConfiguration(runtime), credential={owner_id:f.row.owner_id,client_id:'fixture-merchant-client-1111',generation:5};
+        const current={store_id:f.row.store_id,owner_id:f.row.owner_id,shop_domain:f.binding.shopDomain,shop_id:f.binding.shopId,
+          status:'connected',generation:7,active_merchant_generation:5,merchant_client_id:credential.client_id,scopes:config.scopes,
+          access_expires_at:new Date(Date.now()+3600000),refresh_expires_at:new Date(Date.now()+86400000)};
+        for (const [field,use,value] of [['merchant_secret_ciphertext','client-secret','SYNTHETIC_PRIVATE_MERCHANT_SECRET'],
+          ['access_ciphertext','access','SYNTHETIC_PRIVATE_ACCESS'],['refresh_ciphertext','refresh','SYNTHETIC_PRIVATE_REFRESH']])
+          current[field]=encryptToken(config.key,value,f.binding.shopDomain,f.row.store_id,merchantUse(credential,use));
+        // Only adapter infrastructure is stubbed. Captured checkout/attempt/fee reads,
+        // journal updates and the immutable trigger use this disposable PostgreSQL.
+        const adapterQuery=async(reader,sql,values)=>{
+          const q=sql.replace(/\s+/g,' ').trim();
+          if(q.startsWith('SELECT EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=4)'))return {rows:[{ready:true,inherited:true}]};
+          if(q.startsWith('SELECT c.active_merchant_generation'))return {rows:[]};
+          if(q.includes('FROM mulch_shopify_connections'))return {rows:[structuredClone(current)]};
+          if(q.startsWith('SELECT id,owner_id,shop_domain FROM mulch_app_stores'))return {rows:[{id:f.row.store_id,owner_id:f.row.owner_id,shop_domain:f.binding.shopDomain}]};
+          if(q.includes('FROM mulch_merchant_whop_accounts'))return {rows:[{store_id:f.row.store_id,owner_id:f.row.owner_id,parent_account_id:parent,
+            external_id:`mulch-store:${f.row.store_id}`,shop_domain:f.binding.shopDomain,shop_id:f.binding.shopId,account_id:f.row.account_id,state:'bound'}]};
+          return reader.query(sql,values);
+        };
+        const adapterPool={query:(sql,values)=>adapterQuery(pool,sql,values),async connect(){const client=await pool.connect();
+          return {query:(sql,values)=>adapterQuery(client,sql,values),release:discard=>client.release(discard)};}};
+        let lookups=0,posts=0,reservations=0;
+        const payload=payloadFor(f), native=nativeOrder(payload);
+        assert.equal(native.customAttributes.length,7); assert.equal(verifyNativeOrder(native,payload).shopifyOrderId,native.id);
+        assert.equal(native.displayFinancialStatus,'PAID');assert.equal(native.totalPriceSet.shopMoney.amount,'2.00');
+        assert.equal(native.totalTaxSet.shopMoney.amount,'0.00');assert.equal(native.transactions[0].gateway,'Whop');
+        assert.equal(native.lineItems.nodes[0].quantity,1);
+        if(failure==='billing_null'||failure==='both_addresses_null')native.billingAddress=null;
+        if(failure==='shipping_null'||failure==='both_addresses_null')native.shippingAddress=null;
+        const transport={oauth:()=>assert.fail('No token refresh or authorization'),async graphql({query,variables}){
+          if(query===SHOP_QUERY)return {data:{shop:{id:f.binding.shopId,myshopifyDomain:f.binding.shopDomain},
+            currentAppInstallation:{accessScopes:config.scopes.map(handle=>({handle}))}}};
+          if(query===ORDER_CREATE_MUTATION){posts++;assert.fail('Existing original marker forbids another POST');}
+          assert.equal(query,SHOPPER_ORDER_LOOKUP);assert.deepEqual(variables,{query:`tag:${checkoutTag(f.row.id)}`});lookups++;
+          if(failure==='transient')throw Object.assign(new Error('SYNTHETIC_PRIVATE_PROVIDER@example.test Bearer PRIVATE'),{userData:{address:'SYNTHETIC_PRIVATE_ADDRESS'}});
+          return {data:{shop:{id:f.binding.shopId,myshopifyDomain:f.binding.shopDomain,plan:{partnerDevelopment:false}},
+            orders:{pageInfo:{hasNextPage:false},nodes:[structuredClone(native)]}}};
+        }};
+        const models={storeRow:()=>assert.fail('No synthesized merchant session or SaaS authority'),fees:{paymentAuthorization:{
+          schemaReady:async()=>true,async assertReserved(value,client){reservations++;assert.ok(client);assert.equal(value.attemptId,f.attempt.id);
+            assert.equal(value.operation,'one_time');assert.equal(value.grossMinor,f.attempt.gross_minor);}}}};
+        const shopify=createShopify({pool:adapterPool,env:runtime,models,transport});
+        const settings=scoped?{...env,MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED:'yes',LIVE_PAYMENT_ACTIVATION_APPROVED:'false'}:env;
+        const service=createShopperOrderWriteback({pool,env:settings,models,shopify});
+        for(let repeat=0;repeat<2;repeat++){
+          const result=await service.complete(f.row.id);
+          assert.equal(result.state,failure==='transient'?'unknown':'review');
+          assert.equal(result.issue,failure==='transient'?'native_lookup_unavailable':'native_proof_mismatch');
+          assert.equal(result.shopifyOrderId,undefined);assert.equal(result.userData,undefined);
+          assert.equal((await journal(f)).shopify_order_id,null);
+          assert.doesNotMatch(JSON.stringify(result)+JSON.stringify(await service.status(f.row.id))+JSON.stringify(await journal(f)),
+            /synthetic-private-buyer|Original Full|SYNTHETIC_PRIVATE|PRIVATE ADDRESS|PRIVATE_MERCHANT|ENCRYPTED_COMMAND|Bearer/);
+        }
+        assert.equal(lookups,2);assert.equal(posts,0);assert.equal(scoped?reservations>0:reservations===0,true);
+        const after=await journal(f),mutable=['state','issue','updated_at'];
+        const immutable=row=>Object.fromEntries(Object.entries(row).filter(([key])=>!mutable.includes(key)));
+        assert.deepEqual(immutable(after),immutable(before),'Original marker, binding, payload hash and native identity are unchanged');
+        assert.deepEqual((await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0],captureBefore,'No financial ledger mutation');
+        await assert.rejects(pool.query('UPDATE mulch_shopper_orders SET write_started_at=NULL WHERE checkout_id=$1',[f.row.id]),{code:'23514'});
+      }
+    });
     await t.test('duplicate/concurrent delivery commits exactly one POST and durable original identity',async()=>{
       const f=await seed(),p=provider(f,{beforePost:()=>new Promise(resolve=>setTimeout(resolve,30))});
       const before=(await pool.query('SELECT * FROM mulch_fee_attempts WHERE id=$1',[f.attempt.id])).rows[0];

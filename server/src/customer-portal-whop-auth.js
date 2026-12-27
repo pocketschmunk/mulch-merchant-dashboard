@@ -4,6 +4,7 @@ import { AppError, fail, object, readBody, send, uuid } from './security.js';
 import { premium } from './validation.js';
 import { CUSTOMER_PORTAL_POLICY } from './customer-portal.js';
 import { createCustomerPaymentMethods } from './customer-payment-methods.js';
+import { customerOAuthCallbackIssue, validCustomerOAuthCode } from './customer-oauth-callback.js';
 
 export { CUSTOMER_PORTAL_POLICY };
 const APP = 'app_kvKMQEHEskWmPe', PARENT = 'biz_9mMz04b8KEJcd7', API = 'https://api.whop.com';
@@ -265,16 +266,10 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       if (!flow && hash && !states.some(token)) flow = (await pool.query(`SELECT * FROM ${FLOWS} WHERE cookie_hash=$1`, [hash])).rows[0];
       if (!flow) return false;
       await requireReady(); await rateLimit(req, 'callback', 30);
-      const keys = [...url.searchParams.keys()], state = url.searchParams.get('state'), code = url.searchParams.get('code');
-      if (req.method !== 'GET' || url.search.length > 4096 || keys.length > 16 || new Set(keys).size !== keys.length)
-        callbackDenied('callback_shape_invalid');
-      if (keys.some(k => ['error', 'error_description', 'error_uri'].includes(k))) callbackDenied('provider_authorization_error');
-      // RFC 6749 section 4.1.2 requires ignoring unrecognized response metadata.
-      // Only code/state are used below; metadata can never select a store, issuer,
-      // scope, account, token or customer. Known alternate authority is rejected.
-      if (keys.some(k => ['iss', 'access_token', 'id_token', 'token_type', 'response'].includes(k))) callbackDenied('unsupported_callback_authority');
+      const issue = customerOAuthCallbackIssue(url, req.method); if (issue) callbackDenied(issue);
+      const state = url.searchParams.get('state'), code = url.searchParams.get('code');
       if (!token(state) || !equal(sha(state), flow.state_hash)) callbackDenied('state_invalid');
-      if (!/^[A-Za-z0-9_.~-]{1,2048}$/.test(code || '')) callbackDenied('code_invalid');
+      if (!validCustomerOAuthCode(code)) callbackDenied('code_invalid');
       if (!hash) {
         const present = typeof req.headers.cookie === 'string' && req.headers.cookie.split(';').some(s => s.trim().startsWith(`${STATE_COOKIE}=`));
         callbackDenied(present ? 'state_cookie_invalid' : 'state_cookie_missing');

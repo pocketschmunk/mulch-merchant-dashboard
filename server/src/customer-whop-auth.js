@@ -4,6 +4,7 @@ import { AppError, fail, object, readBody, send, uuid } from './security.js';
 import { premium } from './validation.js';
 import { customerSubscriptionTerms } from './customer-subscriptions.js';
 import { openOrderSnapshot } from './shopper-order-contract.js';
+import { customerOAuthCallbackIssue, validCustomerOAuthCode } from './customer-oauth-callback.js';
 
 const ORIGIN = 'https://mulch-merchant-dashboard.onrender.com', APP = 'app_kvKMQEHEskWmPe';
 const PARENT = 'biz_9mMz04b8KEJcd7', API = 'https://api.whop.com', VERSION = '2026-11-23-3';
@@ -37,6 +38,26 @@ const denied = () => fail('customer_auth_required', 'Current customer access is 
 const conflict = () => fail('customer_auth_binding_changed', 'Customer checkout binding changed.', 409);
 const unavailable = () => fail('customer_auth_unavailable', 'Customer authentication configuration or schema is unavailable.', 503);
 const cleanPage = r => `/customer-subscriptions/checkouts/${r.checkout_id}/offers/${r.offer_id}`;
+const CALLBACK_REASONS = Object.freeze({
+  callback_shape_invalid: 'Whop returned an invalid sign-in response. Start a new sign-in from the subscription page.',
+  provider_authorization_error: 'Whop did not complete authorization. Return to the subscription page to start a new sign-in.',
+  unsupported_callback_authority: 'Whop returned an unsupported authorization response. No customer session was created.',
+  state_invalid: 'The returned sign-in state did not match this attempt. Start a new sign-in from the subscription page.',
+  code_invalid: 'Whop did not return a valid authorization code. Start a new sign-in from the subscription page.',
+  state_cookie_missing: 'The browser sign-in cookie was not returned. Start sign-in from the subscription page and finish in that same browser.',
+  state_cookie_invalid: 'The browser sign-in cookie was invalid. Start a new sign-in from the subscription page in the same browser.',
+  flow_expired_or_used: 'This browser has no matching live sign-in attempt, or it expired or was already used. Start a new sign-in from the subscription page.',
+  flow_not_started: 'This sign-in attempt was not started. Use Sign in with Whop on the subscription page.',
+  flow_binding_invalid: 'This sign-in attempt could not be verified. Start a new sign-in from the subscription page.',
+  token_response_invalid: 'Whop did not return a valid sign-in token response. No customer session was created.',
+  native_identity_invalid: 'Whop did not verify a customer identity. No customer session was created.',
+  session_expired: 'The returned customer authorization expired. Start a new sign-in from the subscription page.'
+});
+function callbackDenied(reason) {
+  // Fixed reason codes only: never log URLs, parameters, cookies or provider data.
+  console.warn(JSON.stringify({ event: 'customer_checkout_sign_in_rejected', reason }));
+  fail('customer_auth_required', CALLBACK_REASONS[reason], 401, { reason });
+}
 const terminal = s => ['succeeded', 'canceled', 'review', 'rejected'].includes(s);
 
 /** Optional public PKCE controller. No constructor I/O, refresh rotation, charges,
@@ -287,25 +308,32 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     catch { return dto(claimed); } // READ ONLY; a missing read permission cannot imply success.
   }
   async function callback(req, res, url) {
-    const keys = [...url.searchParams.keys()];
-    if (keys.length !== 2 || !keys.includes('state') || !keys.includes('code') || !token(url.searchParams.get('state'))
-      || !/^[A-Za-z0-9_.~-]{1,2048}$/.test(url.searchParams.get('code') || '')) denied();
-    const flow = await byCookie(req, 'flow'); if (!flow || !flow.started_at || !equal(flow.state_hash, sha(url.searchParams.get('state')))) denied();
+    const issue = customerOAuthCallbackIssue(url, req.method); if (issue) callbackDenied(issue);
+    const state = url.searchParams.get('state'), code = url.searchParams.get('code');
+    if (!token(state)) callbackDenied('state_invalid');
+    if (!validCustomerOAuthCode(code)) callbackDenied('code_invalid');
+    if (!cookie(req)) {
+      const present = typeof req.headers.cookie === 'string' && req.headers.cookie.split(';').some(s => s.trim().startsWith(`${COOKIE}=`));
+      callbackDenied(present ? 'state_cookie_invalid' : 'state_cookie_missing');
+    }
+    const flow = await byCookie(req, 'flow'); if (!flow) callbackDenied('flow_expired_or_used');
+    if (!flow.started_at) callbackDenied('flow_not_started');
+    if (!equal(flow.state_hash, sha(state))) callbackDenied('state_invalid');
     await fresh(flow);
     const consumed = await transaction(async db => (await db.query(`UPDATE mulch_customer_auth_flows SET consumed_at=clock_timestamp()
       WHERE id=$1 AND cookie_hash=$2 AND state_hash=$3 AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING *`, [flow.id, cookie(req), flow.state_hash])).rows[0]);
-    if (!consumed) denied(); // Committed consumption BEFORE exchange; never retry this code.
+    if (!consumed) callbackDenied('flow_expired_or_used'); // Committed consumption BEFORE exchange; never retry this code.
     const data = privateData(consumed, 'flow');
-    if (!token(data.verifier) || !equal(sha(data.state || ''), consumed.state_hash) || !equal(sha(data.nonce || ''), consumed.nonce_hash)) denied();
+    if (!token(data.verifier) || !equal(sha(data.state || ''), consumed.state_hash) || !equal(sha(data.nonce || ''), consumed.nonce_hash)) callbackDenied('flow_binding_invalid');
     const tokenAt = Date.now();
-    const result = await native('/oauth/token', null, { grant_type: 'authorization_code', code: url.searchParams.get('code'),
+    const result = await native('/oauth/token', null, { grant_type: 'authorization_code', code,
       redirect_uri: `${ORIGIN}/api/customer-auth/callback`, client_id: APP, code_verifier: data.verifier });
     const scopes = grantedScopes(result.scope);
-    if (result.token_type?.toLowerCase() !== 'bearer' || typeof result.access_token !== 'string' || !/^[\x21-\x7e]{1,8000}$/.test(result.access_token)
-      || !Number.isFinite(result.expires_in) || result.expires_in <= 0 || scopes === null) denied();
-    const info = await native('/oauth/userinfo', result.access_token); if (!prefix(info.sub, 'user')) denied();
+    if (typeof result.token_type !== 'string' || result.token_type.toLowerCase() !== 'bearer' || typeof result.access_token !== 'string' || !/^[\x21-\x7e]{1,8000}$/.test(result.access_token)
+      || !Number.isFinite(result.expires_in) || result.expires_in <= 0 || scopes === null) callbackDenied('token_response_invalid');
+    const info = await native('/oauth/userinfo', result.access_token); if (!prefix(info.sub, 'user')) callbackDenied('native_identity_invalid');
     await fresh(consumed); const id = randomUUID(), value = secret(), sessionCsrf = secret();
-    const expires = new Date(tokenAt + Math.min(3600, result.expires_in) * 1000).toISOString(); if (time(expires) <= Date.now()) denied();
+    const expires = new Date(tokenAt + Math.min(3600, result.expires_in) * 1000).toISOString(); if (time(expires) <= Date.now()) callbackDenied('session_expired');
     await insert(pool, tables[1], { id, flow_id: consumed.id, store_id: consumed.store_id, owner_id: consumed.owner_id, checkout_id: consumed.checkout_id,
       offer_id: consumed.offer_id, account_id: consumed.account_id, shop_id: consumed.shop_id, shop_domain: consumed.shop_domain, app_id: APP,
       subject: info.sub, cookie_hash: sha(value), csrf_hash: sha(sessionCsrf), capability_hash: consumed.capability_hash, expires_at: expires,
@@ -318,7 +346,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     if (!isCustomerWhopAuthPublicPath(url.pathname)) return false;
     try {
       await requireReady();
-      if (url.pathname === '/api/customer-auth/callback' && req.method === 'GET') { await callback(req, res, url); return true; }
+      if (url.pathname === '/api/customer-auth/callback') { await callback(req, res, url); return true; }
       if (url.search) fail('invalid_input', 'Query parameters are not accepted.', 400);
       if (req.method !== 'GET') origin(req);
       if (typeof shopperCheckout.rateLimit === 'function') await shopperCheckout.rateLimit(`customer-auth:${req.socket?.remoteAddress || 'unknown'}`, req.method === 'GET' ? 120 : 20, 60);
@@ -367,8 +395,11 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
         state: data.state, nonce: data.nonce, code_challenge: createHash('sha256').update(data.verifier).digest('base64url'), code_challenge_method: 'S256' })) authorize.searchParams.set(k, v);
       send(res, 200, { authorizeUrl: authorize.href }); return true;
     } catch (e) {
+      const reason = e instanceof AppError && e.code === 'customer_auth_required' && Object.hasOwn(CALLBACK_REASONS, e.details?.reason)
+        ? e.details.reason : null;
       send(res, e instanceof AppError ? e.status : 503, { error: e instanceof AppError ? e.code : 'customer_auth_unavailable',
-        message: e instanceof AppError && e.code === 'customer_setup_scope_required' ? e.message : 'Customer authentication request could not be completed. No provider success is implied.' }); return true;
+        message: reason ? CALLBACK_REASONS[reason] : e instanceof AppError && e.code === 'customer_setup_scope_required' ? e.message : 'Customer authentication request could not be completed. No provider success is implied.',
+        ...(reason ? { reason } : {}) }); return true;
     }
   }
   return Object.freeze({ configured, ready, handle, authenticate, verify, verifyCsrf, portalSession,

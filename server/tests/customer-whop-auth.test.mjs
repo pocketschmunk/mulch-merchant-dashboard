@@ -59,6 +59,10 @@ function fixture(overrides = {}) {
   const query = async (sql, p = []) => {
     logs.push({ sql, p: clone(p) });
     const result = rows => ({ rows: clone(rows), rowCount: rows.length });
+    if (sql === 'COMMIT') {
+      if (f.throwCommit) throw new Error('Synthetic failed COMMIT DO_NOT_EXPOSE');
+      f.commitCount = (f.commitCount || 0) + 1; return result([]);
+    }
     if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL)/.test(sql) || sql.includes('pg_advisory_xact_lock')) return result([]);
     if (sql.includes('pg_trigger')) return result([{ ready: f.schema }]);
     if (sql.includes('pg_attribute')) return result(names.flatMap((table_name, i) => fields[i].map(column_name => ({ table_name, column_name,
@@ -133,6 +137,7 @@ function fixture(overrides = {}) {
     let value;
     if (path === '/oauth/token') {
       assert.ok([...data[names[0]].values()].every(r => r.consumed_at));
+      assert.ok(f.commitCount > 0, 'Consumption COMMIT must finish before native token exchange');
       assert.equal(body.client_id, APP); assert.equal(body.redirect_uri, `${ORIGIN}/api/customer-auth/callback`);
       assert.equal(body.grant_type, 'authorization_code'); assert.equal(body.client_secret, undefined);
       if (f.throwToken) throw new Error(`DO_NOT_EXPOSE ${f.access}`);
@@ -261,6 +266,15 @@ test('lost token exchange is permanently consumed and errors never leak native m
   const failed = await f.call(`/api/customer-auth/callback?state=${state}&code=x`); assert.equal(failed.status, 503); noPrivate(failed.value);
   f.throwToken = false; assert.equal((await f.call(`/api/customer-auth/callback?state=${state}&code=x`)).status, 401);
   assert.equal(count(f, '/oauth/token'), 1); assert.equal(f.data[names[1]].size, 0);
+});
+
+test('callback COMMIT failure cannot exchange a code or insert a customer session', async () => {
+  const f = fixture(); await f.call('prepare'); const start = await f.call('start');
+  const state = new URL(start.value.authorizeUrl).searchParams.get('state'); f.throwCommit = true;
+  const result = await f.call('/api/customer-auth/callback?' + new URLSearchParams({ state, code: 'code_Commit' }));
+  assert.equal(result.status, 503); assert.equal(count(f, '/oauth/token'), 0); assert.equal(count(f, '/oauth/userinfo'), 0);
+  assert.equal(f.data[names[1]].size, 0); assert.equal(f.data[names[2]].size, 0); assert.equal(f.commitCount || 0, 0);
+  assert.ok(f.logs.some(v => v.sql === 'ROLLBACK')); noPrivate(result.value);
 });
 
 test('only native userinfo sub is identity, local sessions are at most one hour and recheck native proof', async () => {
@@ -491,4 +505,114 @@ test('portal CSRF proof rechecks same current cookie, native user and original o
   f.userinfo = { sub: 'user_Other', email: 'same-email@example.test' }; assert.equal(await f.controller.verifyCsrf(req, identity), false);
   f.userinfo = undefined; [...f.data[names[1]].values()][0].revoked_at = new Date().toISOString();
   assert.equal(await f.controller.verifyCsrf(req, identity), false);
+});
+
+
+test('checkout ignores bounded OAuth metadata without trusting forged scopes, account, store or subject', async () => {
+  const f = fixture(); f.scopes = 'openid'; await f.call('prepare');
+  const start = await f.call('start'), state = new URL(start.value.authorizeUrl).searchParams.get('state');
+  const query = new URLSearchParams({ state, code: 'code_Metadata', scope: 'openid member:payment_methods:use admin',
+    company_id: 'biz_Forged', account_id: 'biz_Forged', store_id: randomUUID(), customer_id: 'user_Forged', extra: '1' });
+  const result = await f.call('/api/customer-auth/callback?' + query);
+  assert.equal(result.status, 303); assert.equal(count(f, '/oauth/token'), 1);
+  const exchange = f.calls.find(c => c.path === '/oauth/token');
+  assert.deepEqual(Object.keys(exchange.body).sort(), ['grant_type','code','redirect_uri','client_id','code_verifier'].sort());
+  assert.equal(exchange.body.code, 'code_Metadata');
+  const row = [...f.data[names[1]].values()][0];
+  assert.equal(row.subject, f.subject); assert.equal(row.account_id, f.binding.accountId); assert.equal(row.store_id, f.store.id);
+  const data = new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY).open(row.private_ciphertext, `mulch-customer-session:${row.id}`);
+  assert.deepEqual(data.scopes, ['openid']);
+  assert.equal((await f.call('session')).value.signedIn, true);
+  assert.equal((await f.call('setup', { body: f.command() })).value.error, 'customer_setup_scope_required');
+  assert.equal(count(f, '/api/v1/setup_intents', 'POST'), 0); assert.equal(f.data[names[2]].size, 0);
+});
+
+test('checkout exchanges encoded opaque printable codes unchanged, never as identifiers', async () => {
+  for (const code of ['opaque+/=.%:~', 'opaque code', `opaque!\"#$%&'()*+,/:;<=>?@[\\]^\`{|}~`, 'a'.repeat(2048)]) {
+    const f = fixture(); await f.call('prepare'); const start = await f.call('start');
+    const state = new URL(start.value.authorizeUrl).searchParams.get('state');
+    const result = await f.call('/api/customer-auth/callback?' + new URLSearchParams({ state, code }));
+    assert.equal(result.status, 303); assert.equal(count(f, '/oauth/token'), 1);
+    assert.equal(f.calls.find(c => c.path === '/oauth/token').body.code, code);
+  }
+});
+
+test('checkout rejects duplicate or oversized metadata, provider errors and alternate authority before claim', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const f = fixture(); await f.call('prepare'); const start = await f.call('start');
+  const state = new URL(start.value.authorizeUrl).searchParams.get('state');
+  const path = '/api/customer-auth/callback?' + new URLSearchParams({ state, code: 'code_Test' });
+  for (const suffix of ['&state=' + state, '&code=other', '&extra=1&extra=2', '&extra=' + 'a'.repeat(4096),
+    '&' + Array.from({ length: 15 }, (_, i) => `extra${i}=1`).join('&'), '&error=access_denied',
+    '&error_description=DO_NOT_EXPOSE', '&error_uri=https://evil.example.test', '&iss=https://evil.example.test',
+    '&access_token=DO_NOT_EXPOSE', '&id_token=DO_NOT_EXPOSE', '&token_type=Bearer', '&response=DO_NOT_EXPOSE']) {
+    const result = await f.call(path + suffix); assert.equal(result.status, 401); noPrivate(result.value);
+    assert.ok(result.value.reason); assert.equal([...f.data[names[0]].values()][0].consumed_at, null);
+  }
+  assert.equal((await f.call(path, { method: 'POST' })).value.reason, 'callback_shape_invalid');
+  assert.equal(f.calls.length, 0); assert.equal(f.data[names[1]].size, 0); assert.equal(f.data[names[2]].size, 0);
+});
+
+test('checkout rejects control, non-ASCII and oversized opaque codes before consuming state', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const f = fixture(); await f.call('prepare'); const start = await f.call('start');
+  const state = new URL(start.value.authorizeUrl).searchParams.get('state');
+  for (const code of ['', 'code\n', 'code\r', 'code\t', 'code\0', 'code\u007f', 'code\u200b', 'codeé', 'a'.repeat(2049)]) {
+    const result = await f.call('/api/customer-auth/callback?' + new URLSearchParams({ state, code }));
+    assert.equal(result.status, 401); assert.equal(result.value.reason, 'code_invalid');
+    assert.equal([...f.data[names[0]].values()][0].consumed_at, null); noPrivate(result.value);
+  }
+  assert.equal(f.calls.length, 0); assert.equal(f.data[names[1]].size, 0);
+});
+
+test('checkout callback gives fixed safe cookie/state/flow diagnostics without logging private inputs', async t => {
+  const output = []; t.mock.method(console, 'warn', value => output.push(JSON.parse(value)));
+  const f = fixture(); await f.call('prepare'); const start = await f.call('start');
+  const state = new URL(start.value.authorizeUrl).searchParams.get('state'), originalCookie = f.cookie;
+  const path = '/api/customer-auth/callback?' + new URLSearchParams({ state, code: 'DO_NOT_EXPOSE_CODE' });
+  for (const [headers, reason] of [[{ cookie: '' }, 'state_cookie_missing'],
+    [{ cookie: `${COOKIE}=DO_NOT_EXPOSE` }, 'state_cookie_invalid'],
+    [{ cookie: originalCookie + '; ' + originalCookie }, 'state_cookie_invalid'],
+    [{ cookie: `${COOKIE}=${secret()}` }, 'flow_expired_or_used']]) {
+    const result = await f.call(path, { headers });
+    assert.deepEqual(Object.keys(result.value).sort(), ['error','message','reason']); assert.equal(result.value.reason, reason);
+    assert.deepEqual(output.at(-1), { event: 'customer_checkout_sign_in_rejected', reason }); noPrivate(result.value);
+  }
+  const wrong = await f.call('/api/customer-auth/callback?' + new URLSearchParams({ state: secret(), code: 'DO_NOT_EXPOSE_CODE' }));
+  assert.equal(wrong.value.reason, 'state_invalid');
+  const flow = [...f.data[names[0]].values()][0]; flow.expires_at = new Date(Date.now() - 1).toISOString();
+  assert.equal((await f.call(path)).value.reason, 'flow_expired_or_used');
+  assert.equal(flow.consumed_at, null); assert.equal(f.calls.length, 0);
+  assert.equal(JSON.stringify(output).includes(state), false); assert.equal(JSON.stringify(output).includes(originalCookie), false);
+  noPrivate(output);
+});
+
+test('checkout cannot authorize a prepared but unstarted flow and never consumes its state', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const f = fixture(); await f.call('prepare');
+  const result = await f.call('/api/customer-auth/callback?' + new URLSearchParams({ state: secret(), code: 'code_Test' }));
+  assert.equal(result.value.reason, 'flow_not_started'); assert.equal([...f.data[names[0]].values()][0].consumed_at, null);
+  assert.equal(f.calls.length, 0); assert.equal(f.data[names[1]].size, 0);
+});
+
+test('financially expired checkout permits genuine OAuth under unchanged buyer capability without setup or payment', async () => {
+  const f = fixture(), vault = new Vault(f.env.PAYLOAD_ENCRYPTION_KEY);
+  const snapshot = vault.open(f.c.snapshot_ciphertext, `mulch-shopper-snapshot:${f.c.id}`);
+  const expiredAt = new Date(Date.now() - 60000).toISOString(); snapshot.cart.expiresAt = expiredAt; f.c.expires_at = expiredAt;
+  f.c.snapshot_ciphertext = vault.seal(snapshot, `mulch-shopper-snapshot:${f.c.id}`);
+  const originalCapExpiry = f.c.capability_expires_at; await f.signIn();
+  assert.equal(f.c.expires_at, expiredAt); assert.equal(f.c.capability_expires_at, originalCapExpiry);
+  assert.equal(f.data[names[2]].size, 0);
+  assert.deepEqual([...new Set(f.calls.map(c => c.path))].sort(), ['/oauth/token','/oauth/userinfo']);
+  assert.ok(f.logs.filter(v => /\b(?:INSERT|UPDATE)\b/.test(v.sql)).every(v => /mulch_customer_auth_(?:flows|sessions)/.test(v.sql)));
+});
+
+test('checkout concurrent callbacks preserve one committed claim and exactly one token exchange', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const f = fixture(); await f.call('prepare'); const start = await f.call('start');
+  const state = new URL(start.value.authorizeUrl).searchParams.get('state');
+  const path = '/api/customer-auth/callback?' + new URLSearchParams({ state, code: 'code_Concurrent' });
+  const results = await Promise.all([f.call(path, { keepCookie: false }), f.call(path, { keepCookie: false })]);
+  assert.deepEqual(results.map(r => r.status).sort(), [303,401]); assert.equal(count(f, '/oauth/token'), 1);
+  assert.equal(f.data[names[1]].size, 1); assert.equal(f.data[names[2]].size, 0);
 });

@@ -550,3 +550,24 @@ test('buyer consent callback remains isolated from unrelated checkout state and 
   assert.equal((await f.call(f.callbackPath())).status, 401); assert.equal(count(f, '/oauth/token'), before);
   assert.ok(f.flow().consumed_at, 'Claimed flow cannot later replay after subscription changed');
 });
+
+
+test('portal shares opaque printable OAuth-code handling and preserves encoded code bytes', async () => {
+  for (const code of ['opaque+/=.%:~', 'opaque code', 'a'.repeat(2048)]) {
+    const f = fixture(); await f.start();
+    const result = await f.call('/api/customer-auth/callback?' + new URLSearchParams({ state: f.state, code }));
+    assert.equal(result.status, 303); assert.equal(count(f, '/oauth/token'), 1);
+    assert.equal(f.calls.find(c => c.path === '/oauth/token').body.code, code);
+  }
+});
+
+test('portal rejects control, non-ASCII and oversized opaque codes before consuming state', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const f = fixture(); await f.start();
+  for (const code of ['', 'code\n', 'code\r', 'code\t', 'code\0', 'code\u007f', 'code\u200b', 'codeé', 'a'.repeat(2049)]) {
+    const result = await f.call('/api/customer-auth/callback?' + new URLSearchParams({ state: f.state, code }));
+    assert.equal(result.status, 401); assert.equal(result.value.reason, 'code_invalid');
+    assert.equal(f.flow().consumed_at, null); noPrivate(result.value);
+  }
+  assert.equal(f.calls.length, 0); assert.equal(f.tables[SESSIONS].size, 0);
+});

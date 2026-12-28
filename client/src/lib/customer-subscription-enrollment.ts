@@ -7,8 +7,10 @@ export type EnrollmentSession = { signedIn: boolean; csrf: string; setupId?: str
 export type EnrollmentDeliveryPolicy = { version: 1; kind: 'requested-dispatch'; anchor: 'renewal-due-at'; leadDays: number; promisedArrival: false };
 export type EnrollmentTerms = { storeId: string; title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string; trialDays: number; discountPercent: number; quantity: number; deliveryPolicy?: EnrollmentDeliveryPolicy };
 export type SetupState = { setupId: string; termsHash: string; status: string; nativeSetupIntentId?: string; clientSecret?: string };
-export type SubscriptionState = { id: string; state: string; nextRenewalAt?: string | null; trialEndsAt?: string | null };
+export type SubscriptionState = { id: string; storeId?: string; state: string; nextRenewalAt?: string | null; trialEndsAt?: string | null };
 const invalid = () => new Error('Customer enrollment could not be verified. Contact the merchant; do not submit another payment.');
+class OfferCheckoutRequired extends Error {}
+export const enrollmentOfferCheckoutRequired = (error:unknown) => error instanceof OfferCheckoutRequired;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const string = (v: unknown, max = 512): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\p{Cc}\p{Cf}]/u.test(v);
 export function parseEnrollmentRoute(path: string): EnrollmentRoute | null {
@@ -46,7 +48,14 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
     const response = await fetcher(path, { method, credentials:'same-origin', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer', signal,
       headers:{Accept:'application/json','X-Mulch-Checkout-Token':token,...(requestCsrf?{'X-Mulch-Customer-CSRF':requestCsrf}:{}),...(method==='POST'?{'Content-Type':'application/json'}:{})},
       ...(body === undefined ? {} : {body:JSON.stringify(body)}) });
-    if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw invalid();
+    if (!response.headers.get('content-type')?.includes('application/json')) throw invalid();
+    if(!response.ok){
+      if(response.status===409&&method==='GET'&&path===`/api/customer-subscriptions/checkouts/${route.checkoutId}/offers/${route.offerId}`){
+        const rejection:unknown=await response.json();
+        if(record(rejection)&&['customer_subscription_offer_checkout_required','customer_subscription_discount_checkout_required'].includes(String(rejection.error)))throw new OfferCheckoutRequired();
+      }
+      throw invalid();
+    }
     const value: unknown = await response.json(); if (!record(value)) throw invalid(); return value;
   }
   function session(value: Record<string,unknown>): EnrollmentSession {
@@ -63,8 +72,9 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
   }
   function subscription(value: Record<string,unknown>): SubscriptionState {
     if (!string(value.id,36)||!UUID.test(value.id)||!['enrolled','trialing','active','paused','canceling','canceled','failed','review'].includes(String(value.state))) throw invalid();
+    if(value.storeId!==undefined&&(!string(value.storeId,36)||!UUID.test(value.storeId)))throw invalid();
     for (const key of ['nextRenewalAt','trialEndsAt']) if (value[key] != null && (typeof value[key] !== 'string' || !Number.isFinite(Date.parse(String(value[key]))))) throw invalid();
-    return{id:value.id,state:String(value.state),...(typeof value.nextRenewalAt==='string'?{nextRenewalAt:value.nextRenewalAt}:{}),...(typeof value.trialEndsAt==='string'?{trialEndsAt:value.trialEndsAt}:{})};
+    return{id:value.id,...(value.storeId?{storeId:String(value.storeId)}:{}),state:String(value.state),...(typeof value.nextRenewalAt==='string'?{nextRenewalAt:value.nextRenewalAt}:{}),...(typeof value.trialEndsAt==='string'?{trialEndsAt:value.trialEndsAt}:{})};
   }
   async function logoutState(signal:AbortSignal) {
     const value=await request('/api/customer-auth/logout','GET',signal);
@@ -104,8 +114,9 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
     },
     async save(input:{requestId:string;termsHash:string;confirmationToken:string;accepted:boolean;allowOffSession:boolean},signal:AbortSignal){if(input.accepted!==true||input.allowOffSession!==true||!UUID.test(input.requestId)||!/^ctok_[A-Za-z0-9]{1,512}$/.test(input.confirmationToken))throw invalid();return setup(await request(auth+'/setup','POST',signal,input));},
     async setup(id:string,signal:AbortSignal){if(!UUID.test(id))throw invalid();return setup(await request(`/api/customer-auth/setups/${id}`,'GET',signal));},
+    async enrollment(requestId:string,signal:AbortSignal){if(!UUID.test(requestId))throw invalid();const value=await request(`/api/customer-subscriptions/checkouts/${route.checkoutId}/offers/${route.offerId}/enrollments/${requestId}`,'GET',signal);if(value.enrollment===null)return null;if(!record(value.enrollment))throw invalid();return subscription(value.enrollment);},
     async enroll(requestId:string,termsHash:string,nativeId:string,signal:AbortSignal){if(!UUID.test(requestId)||!/^sint_[A-Za-z0-9]{1,100}$/.test(nativeId))throw invalid();return subscription(await request('/api/customer-subscriptions/enrollments','POST',signal,{requestId,checkoutId:route.checkoutId,offerId:route.offerId,setupIntentId:nativeId,termsHash,accepted:true,allowOffSession:true}));},
-    async start(id:string,confirmationToken:string,signal:AbortSignal){if(!UUID.test(id)||!/^ctok_[A-Za-z0-9]{1,512}$/.test(confirmationToken))throw invalid();return subscription(await request(`/api/customer-subscriptions/${id}/start`,'POST',signal,{confirmationToken}));},
+    async start(id:string,termsHash:string,signal:AbortSignal){if(!UUID.test(id)||!/^[a-f0-9]{64}$/.test(termsHash))throw invalid();return subscription(await request(`/api/customer-subscriptions/${id}/start`,'POST',signal,{confirmed:true,termsHash}));},
     async subscription(id:string,signal:AbortSignal){if(!UUID.test(id))throw invalid();return subscription(await request(`/api/customer-subscriptions/${id}`,'GET',signal));}
   };
 }

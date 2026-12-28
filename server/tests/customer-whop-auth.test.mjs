@@ -145,6 +145,7 @@ function fixture(overrides = {}) {
     } else if (path === '/oauth/userinfo') {
       assert.equal(init.headers.Authorization, `Bearer ${f.access}`);
       if (f.throwUserinfo) throw new Error('Synthetic lost native identity DO_NOT_EXPOSE');
+      if (f.onUserinfo) await f.onUserinfo();
       value = f.userinfo || { sub: f.subject, email: 'same-email@example.test', name: 'DO_NOT_EXPOSE' };
     }
     else if (path === '/oauth/revoke') { if (f.throwRevoke) throw new Error('DO_NOT_EXPOSE'); value = {}; }
@@ -167,6 +168,7 @@ function fixture(overrides = {}) {
     return new Response(JSON.stringify(value), { status: 200, headers: { 'Content-Type': 'application/json' } });
   };
   f.controller = createCustomerWhopAuth({ pool, models, env, shopperCheckout, authority, fetcher });
+  f.authority = authority;
   f.route = `/api/customer-auth/checkouts/${id}/offers/${offerId}`;
   f.call = async (suffix, options = {}) => {
     const path = suffix.startsWith('/') ? suffix : f.route + '/' + suffix;
@@ -747,4 +749,57 @@ test('checkout concurrent callbacks preserve one committed claim and exactly one
   const results = await Promise.all([f.call(path, { keepCookie: false }), f.call(path, { keepCookie: false })]);
   assert.deepEqual(results.map(r => r.status).sort(), [303,401]); assert.equal(count(f, '/oauth/token'), 1);
   assert.equal(f.data[names[1]].size, 1); assert.equal(f.data[names[2]].size, 0);
+});
+
+
+const initialExpected = f => ({ storeId:f.store.id,accountId:f.binding.accountId,checkoutId:f.c.id,offerId:f.offer.id,subject:f.subject });
+const heldCheckoutContext = f => ({ row:clone(f.store),user:{id:f.store.owner_id},binding:{...f.binding,expiresAt:Date.now()+24000},
+  native:{shop:f.store.shop_domain,shopId:f.binding.shopId,deadline:Date.now()+24000,read:async()=>assert.fail('The real checkout guard owns native read budget')},
+  assertCurrent:async()=>assert.fail('Auth must not take a second native capability or duplicate checkout ownership reads') });
+
+test('private initial-payment auth hook rechecks genuine cookie/MAC/userinfo/CSRF/capability with the real held checkout context and no nested lock',async()=>{
+  const f=fixture();await f.signIn();const ownership=heldCheckoutContext(f),req=f.authReq('POST',{'x-mulch-checkout-token':f.cap});
+  f.authority.context=async()=>assert.fail('Private recheck uses the current checkout context');
+  f.authority.withStore=async()=>assert.fail('Shopify ownership lock must not reenter');
+  const before=count(f,'/oauth/userinfo');
+  const principal=await f.controller.authenticateForCheckout(req,initialExpected(f),ownership);
+  assert.equal(principal.provider,'whop');assert.equal(principal.subject,f.subject);assert.equal(principal.accountId,f.binding.accountId);
+  assert.equal(count(f,'/oauth/userinfo'),before+1);
+  assert.equal(f.calls.filter(c=>c.init.method==='POST'&&c.path!=='/oauth/token').length,0);
+  await assert.rejects(f.controller.authenticateForCheckout(f.authReq('GET'),initialExpected(f),ownership));
+  await assert.rejects(f.controller.authenticateForCheckout(req,initialExpected(f),undefined));
+});
+
+test('private auth hook refuses manufactured identities, changed original checkout/offer/owner/account, bad origin/CSRF/capability and encrypted-session MAC',async()=>{
+  const f=fixture();await f.signIn();const expected=initialExpected(f),ownership=heldCheckoutContext(f);
+  for(const headers of [{cookie:undefined},{cookie:f.cookie+'; '+f.cookie},{origin:'https://evil.example.test'},
+    {'x-mulch-customer-csrf':undefined},{'x-mulch-customer-csrf':secret()},{'x-mulch-checkout-token':undefined},{'x-mulch-checkout-token':secret()}]){
+    const req=f.authReq('POST',{'x-mulch-checkout-token':f.cap,...headers,authorization:`Bearer ${f.access}`,'x-customer-id':f.subject});
+    await assert.rejects(f.controller.authenticateForCheckout(req,expected,ownership));
+  }
+  const req=f.authReq('POST',{'x-mulch-checkout-token':f.cap});
+  for(const replacement of [{subject:'user_Foreign'},{checkoutId:randomUUID()},{offerId:randomUUID()},{accountId:'biz_Foreign'},{storeId:randomUUID()}])
+    await assert.rejects(f.controller.authenticateForCheckout(req,{...expected,...replacement},ownership));
+  for(const replacement of [{user:{id:randomUUID()}},{binding:{...ownership.binding,accountId:'biz_Foreign'}},
+    {native:{...ownership.native,deadline:Date.now()-1}},{row:{...ownership.row,owner_id:randomUUID()}}])
+    await assert.rejects(f.controller.authenticateForCheckout(req,expected,{...ownership,...replacement}));
+  const row=[...f.data[names[1]].values()][0];row.private_ciphertext='tampered-session-ciphertext';
+  await assert.rejects(f.controller.authenticateForCheckout(req,expected,ownership));
+});
+
+test('private auth hook checks current expiry, revocation and session replacement after native userinfo before payment authority returns',async()=>{
+  for(const scenario of ['expired','revoked','native-subject','revoked-during-read','expired-during-read','ciphertext-during-read','subject-during-read']){
+    const f=fixture();await f.signIn();const row=[...f.data[names[1]].values()][0],req=f.authReq('POST',{'x-mulch-checkout-token':f.cap});
+    if(scenario==='expired')row.expires_at=new Date(0).toISOString();
+    if(scenario==='revoked')row.revoked_at=new Date().toISOString();
+    if(scenario==='native-subject')f.userinfo={sub:'user_Foreign'};
+    if(scenario.endsWith('during-read'))f.onUserinfo=async()=>{
+      if(scenario==='revoked-during-read')row.revoked_at=new Date().toISOString();
+      if(scenario==='expired-during-read')row.expires_at=new Date(0).toISOString();
+      if(scenario==='ciphertext-during-read')row.private_ciphertext='tampered';
+      if(scenario==='subject-during-read')row.subject='user_Foreign';
+    };
+    await assert.rejects(f.controller.authenticateForCheckout(req,initialExpected(f),heldCheckoutContext(f)));
+    assert.equal(f.calls.filter(c=>c.init.method==='POST'&&c.path!=='/oauth/token').length,0);
+  }
 });

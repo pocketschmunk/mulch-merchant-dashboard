@@ -130,7 +130,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     return row && Number.isFinite(time(row.expires_at)) && time(row.expires_at) > Date.now()
       && !(kind === 'flow' ? row.consumed_at : row.revoked_at) ? row : null;
   }
-  async function fresh(row, checkout) {
+  async function fresh(row, checkout, ownership) {
     checkout ??= (await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [row.checkout_id])).rows[0];
     if (!checkout || checkout.id !== row.checkout_id || checkout.store_id !== row.store_id || checkout.owner_id !== row.owner_id
       || checkout.account_id !== row.account_id || checkout.shop_id !== row.shop_id
@@ -138,19 +138,29 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
       || !Number.isFinite(time(checkout.capability_expires_at)) || row.app_id !== APP || row.account_id === PARENT || !prefix(row.account_id, 'biz')) conflict();
     const snapshot = openOrderSnapshot(checkout, settings.PAYLOAD_ENCRYPTION_KEY);
     if (snapshot.binding.shopDomain !== row.shop_domain) conflict();
-    const context = await authority.context(row.store_id), model = await models.storeRow(row.owner_id, row.store_id);
+    const context = ownership ?? await authority.context(row.store_id), model = await models.storeRow(row.owner_id, row.store_id);
     for (const s of [context.row, model]) {
       premium(s?.plan);
       if (s.id !== row.store_id || s.owner_id !== row.owner_id || s.shop_domain !== row.shop_domain || s.consent !== true) conflict();
     }
-    await authority.withStore(row.store_id, async scope => {
-      const current = await scope.assertCurrent(), b = current.binding, s = current.row;
+    const check = current => {
+      const b = current.binding, s = current.row;
       if (s?.id !== row.store_id || s.owner_id !== row.owner_id || s.shop_domain !== row.shop_domain || s.consent !== true
         || b?.storeId !== row.store_id || b.ownerId !== row.owner_id || b.accountId !== row.account_id || b.shopId !== row.shop_id
         || b.shopDomain !== row.shop_domain || b.parentAccountId !== PARENT || !Number.isFinite(b.expiresAt) || b.expiresAt <= Date.now()) conflict();
       if (['storeId', 'ownerId', 'shopDomain', 'shopId', 'parentAccountId', 'accountId', 'email', 'registeredCountry'].some(k => b[k] !== snapshot.binding[k])) conflict();
       premium(s.plan);
-    });
+    };
+    if (ownership) {
+      // Server-only context from the concrete payer's current ownership guard.
+      // That guard already revalidated native ownership under its Shopify lock;
+      // taking another lock here is not reentrant and would strand the payment.
+      if (ownership.user?.id !== row.owner_id || ownership.native?.shop !== row.shop_domain
+        || ownership.native.shopId !== row.shop_id || typeof ownership.native.read !== 'function'
+        || typeof ownership.assertCurrent !== 'function' || !Number.isFinite(ownership.native.deadline)
+        || ownership.native.deadline <= Date.now()) conflict();
+      check(ownership);
+    } else await authority.withStore(row.store_id, async scope => check(await scope.assertCurrent()));
   }
   async function native(path, credential, body, idempotencyKey, version = VERSION) {
     try {
@@ -163,13 +173,19 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
       const result = JSON.parse(text); if (!result || typeof result !== 'object' || Array.isArray(result)) unavailable(); return result;
     } catch { unavailable(); }
   }
-  async function verifySession(req, expected) {
+  async function verifySession(req, expected, ownership) {
     const row = await byCookie(req, 'session'); if (!row || !prefix(row.subject, 'user')) denied();
     if (expected && (row.store_id !== expected.storeId || (expected.accountId !== undefined && row.account_id !== expected.accountId))) denied();
-    await fresh(row); const data = privateData(row, 'session');
+    await fresh(row, undefined, ownership); const data = privateData(row, 'session');
     if (!token(data.csrf) || !equal(sha(data.csrf), row.csrf_hash) || typeof data.accessToken !== 'string') denied();
     const info = await native('/oauth/userinfo', data.accessToken);
     if (info.sub !== row.subject || time(row.expires_at) <= Date.now()) denied();
+    if (ownership) await fresh(row, undefined, ownership);
+    // Revocation/expiry/session replacement during provider IO is authoritative.
+    const current = await byCookie(req, 'session');
+    if (!current || current.id !== row.id || current.private_ciphertext !== row.private_ciphertext
+      || ['subject','account_id','store_id','owner_id','checkout_id','offer_id','csrf_hash','capability_hash'].some(k => current[k] !== row[k])
+      || time(current.expires_at) !== time(row.expires_at)) denied();
     return { row, data };
   }
   function checkCapability(req, row) {
@@ -180,6 +196,20 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     await requireReady(); if (!expected?.storeId || !expected.accountId) denied();
     const { row } = await verifySession(req, expected);
     if (req.method !== 'GET') { origin(req); csrf(req, row); }
+    checkCapability(req, row);
+    return { provider: 'whop', subject: row.subject, accountId: row.account_id, expiresAt: new Date(row.expires_at).toISOString() };
+  }
+  // Private composition only: no HTTP route accepts an ownership context or
+  // browser-selected identity. Keep the real cookie, encrypted session, native
+  // userinfo, exact checkout/offer, capability, origin and CSRF checks live.
+  async function authenticateForCheckout(req, expected, ownership) {
+    await requireReady();
+    if (req.method !== 'POST' || !expected?.storeId || !expected.accountId || !expected.checkoutId
+      || !expected.offerId || !prefix(expected.subject, 'user') || !ownership) denied();
+    const { row } = await verifySession(req, expected, ownership);
+    if (row.checkout_id !== expected.checkoutId || row.offer_id !== expected.offerId || row.subject !== expected.subject) denied();
+    origin(req); csrf(req, row);
+    if (!token(req.headers['x-mulch-checkout-token'])) denied();
     checkCapability(req, row);
     return { provider: 'whop', subject: row.subject, accountId: row.account_id, expiresAt: new Date(row.expires_at).toISOString() };
   }
@@ -411,7 +441,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
         ...(reason ? { reason } : {}) }); return true;
     }
   }
-  return Object.freeze({ configured, ready, handle, authenticate, verify, verifyCsrf, portalSession,
+  return Object.freeze({ configured, ready, handle, authenticate, authenticateForCheckout, verify, verifyCsrf, portalSession,
     matchesPublic: isCustomerWhopAuthPublicPath, sourceImplemented: true, nativeVerified: false });
 }
 export default createCustomerWhopAuth;

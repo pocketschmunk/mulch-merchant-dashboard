@@ -62,12 +62,13 @@ test('concrete saved-method verifier rejects missing/ambiguous prior consent, OA
 });
 test('concrete saved-card fee adapter omits ctok, guards quote/POST and matches native buyer before capture normalization',async()=>{
   const credential={memberId:'mber_SyntheticCard',paymentMethodId:'payt_SyntheticCard',offSession:false};let verifies=0,posts=0,foreign=false;
+  let nativeMember=credential.memberId,nativeMethod=credential.paymentMethodId;
   const proof={subject:'user_SyntheticCard',memberId:credential.memberId,paymentMethodId:credential.paymentMethodId,accountId:'biz_SyntheticChild'};
   const money=amount=>({currency:'usd',decimals:2,amount});
   const provider={async quote(){return {id:'pq_Synthetic',account_id:proof.accountId,currency:'usd',tax_status:'calculated',located_by:'address',total:money('10.00'),tax_amount:money('0.00'),expires_at:future()};},
     async createPayment(body,key){posts++;assert.equal(key,'unchanged-durable-key');assert.equal(body.member_id,credential.memberId);return {id:'pay_Synthetic'};},
-    async payment(id){return {id,account_id:proof.accountId,quote_id:'pq_Synthetic',member_id:credential.memberId,user:{id:foreign?'user_Foreign':proof.subject},
-      payment_method_id:credential.paymentMethodId,status:'paid',paid_at:new Date().toISOString(),amount_charged:money('10.00'),tax_amount:money('0.00'),presentment_refunded_amount:money('0.00')};},async applicationFee(){return '28';}};
+    async payment(id){return {id,account_id:proof.accountId,quote_id:'pq_Synthetic',member_id:nativeMember,user:{id:foreign?'user_Foreign':proof.subject},
+      payment_method_id:nativeMethod,status:'paid',paid_at:new Date().toISOString(),amount_charged:money('10.00'),tax_amount:money('0.00'),presentment_refunded_amount:money('0.00')};},async applicationFee(){return '28';}};
   const adapter=createCustomerUpsellPaymentAdapter({provider,env:{PUBLIC_APP_ORIGIN:'https://merchant.example.test'},serverAuthorization:{credential,async verifyBuyer(){verifies++;return proof;}}});
   const intent={credential,orderReference:'synthetic-order',priceMinor:'1000'};adapter.validateIntent(intent);
   assert.throws(()=>adapter.validateIntent({...intent,credential:'ctok_FakeSaved'}));
@@ -76,6 +77,13 @@ test('concrete saved-card fee adapter omits ctok, guards quote/POST and matches 
   const payload=adapter.paymentPayload(prep,{id:'pq_Synthetic'},{feeMinor:'28',grossMinor:'1000',basisPoints:280});
   assert.equal(payload.off_session,false);assert.equal(payload.payment_method_id,credential.paymentMethodId);assert.equal('confirmation_token' in payload,false);
   await adapter.submit(payload,'unchanged-durable-key');assert.equal(posts,1);assert.equal((await adapter.payment('pay_Synthetic')).captured,true);
+  nativeMember=null;await assert.rejects(adapter.payment('pay_Synthetic'),{code:'customer_saved_method_required'});
+  proof.methodVersion=0;
+  for(const missing of [null,undefined]){nativeMember=missing;assert.equal((await adapter.payment('pay_Synthetic')).captured,true);}
+  for(const method of [null,undefined,'payt_Foreign']){nativeMethod=method;await assert.rejects(adapter.payment('pay_Synthetic'),{code:'customer_saved_method_required'});}
+  nativeMethod=credential.paymentMethodId;nativeMember='mber_Foreign';await assert.rejects(adapter.payment('pay_Synthetic'),{code:'customer_saved_method_required'});
+  nativeMember=null;proof.methodVersion=1;await assert.rejects(adapter.payment('pay_Synthetic'),{code:'customer_saved_method_required'});
+  proof.methodVersion=0;
   foreign=true;await assert.rejects(adapter.payment('pay_Synthetic'),{code:'customer_saved_method_required'});assert.equal(posts,1);
   await assert.rejects(adapter.submit({...payload,payment_method_id:'payt_Foreign'},'unchanged-durable-key'));assert.equal(posts,1);
 });

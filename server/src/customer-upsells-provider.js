@@ -64,7 +64,13 @@ export function createCustomerUpsellPaymentAdapter({ provider, env = {}, serverA
         || body.off_session !== false || 'confirmation_token' in body) denied();
       return provider.createPayment(body,key); },
     payment: async id => { const proof = await verify(), result = await provider.payment(id);
-      if (result?.id !== id || result.account_id !== proof.accountId || result.member_id !== proof.memberId || result.user?.id !== proof.subject
+      // Only the private original subscription proof carries version zero. Its
+      // current verifier (POST) or MAC-checked sealed savedBuyer (original GET)
+      // may verify an API-hidden Member, never a wrong Member or a missing method.
+      // Ordinary upsells and public CTok payments gain no fallback authority.
+      if (result?.id !== id || result.account_id !== proof.accountId || result.user?.id !== proof.subject
+        || result.member_id !== proof.memberId && (result.member_id != null || proof.methodVersion !== 0
+          || result.payment_method_id == null || result.payment_method_id !== proof.paymentMethodId)
         || result.payment_method_id != null && result.payment_method_id !== proof.paymentMethodId) denied();
       return result; },
     applicationFee: async id => provider.applicationFee(id)

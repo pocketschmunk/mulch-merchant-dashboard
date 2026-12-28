@@ -94,13 +94,14 @@ function deferred<T>() {
 }
 type CardResult = { type: 'card'; confirmationToken: string };
 let sdkCreate: (options: Record<string, unknown>) => unknown;
+let sdkAction:(input:{clientSecret:string})=>Promise<void>;
 // loadWhop caches its constructor; each fixture supplies a fresh, entirely local SDK handle.
-const localSdk = () => ({ payments: { create: (options: Record<string, unknown>) => sdkCreate(options) } });
+const localSdk = () => ({ payments: { create: (options: Record<string, unknown>) => sdkCreate(options),handleNextAction:(input:{clientSecret:string})=>sdkAction(input) } });
 const syntheticCardResult: CardResult = { type: 'card', confirmationToken: 'ctok_DeferredFixture' };
 const subscriptionId = '00000000-0000-4000-8000-000000000102';
 const originalBilling = { email: 'buyer@example.test', name: 'Fixture Buyer',
   address: { country: 'US', state: 'CA', postal_code: '94105', city: 'Fixture City', line1: 'TEST ADDRESS' } };
-async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = false, boundary?:'terms'|'prepare', logoutFails=false, logoutWait?:ReturnType<typeof deferred<Record<string,unknown>>>) {
+async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = false, boundary?:'terms'|'prepare', logoutFails=false, logoutWait?:ReturnType<typeof deferred<Record<string,unknown>>>, fullFlow:false|'success'|'lost'=false,recovery:false|'expired'|'pending'|'lost-start'=false) {
   const { JSDOM, VirtualConsole } = await import('jsdom');
   const path = `/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`;
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: `https://enrollment.example.test${path}#token=${token}`, pretendToBeVisual: true, virtualConsole:new VirtualConsole() });
@@ -108,6 +109,8 @@ async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = fal
   const tokenResult = deferred<CardResult>(), submissionResult = deferred<Record<string, unknown>>();
   const calls: { path: string; request: RequestInit }[] = [], nodes: Record<string, HTMLElement> = {};
   let mounts = 0, tokenCalls = 0, submissions = 0, destroys = 0, closed = false;
+  let enrolled=false, firstPaid=false, enrollmentSubmissions=0, firstPaymentSubmissions=0;
+  let originalPending=recovery==='pending',actionCalls=0,reloads=0;const actionResult=deferred<void>();
   let logoutAvailable=true;
   const marker = `mulch-customer-enrollment:${checkoutId}:${offerId}:${mode === 'setup' ? 'setup' : 'payment'}-started`;
   if (mode === 'payment') win.sessionStorage.setItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:subscription`, subscriptionId);
@@ -123,17 +126,34 @@ async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = fal
       if(init.method==='POST'&&logoutFails)return new Response(JSON.stringify({error:'csrf_invalid'}),{status:403,headers:{'content-type':'application/json'}});
       if(init.method==='POST'&&logoutWait)value=await logoutWait.promise;
     }
-    else if(boundary==='prepare'&&current===auth+'/prepare'||boundary==='terms'&&current===`/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`)return new Response(JSON.stringify({error:'customer_auth_required'}),{status:401,headers:{'content-type':'application/json'}});
-    else if (current === mutationPath) { submissions++; value = await submissionResult.promise; }
+    else if(boundary==='prepare'&&current===auth+'/prepare'||(boundary==='terms'||recovery==='expired')&&current===`/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`)return new Response(JSON.stringify({error:'customer_auth_required'}),{status:401,headers:{'content-type':'application/json'}});
+    else if(fullFlow&&current==='/api/customer-subscriptions/enrollments') {
+      assert.equal(init.method,'POST');enrollmentSubmissions++;enrolled=true;
+      const body=JSON.parse(String(init.body));assert.equal(body.setupIntentId,'sint_Fixture');assert.equal(body.checkoutId,checkoutId);assert.equal(body.offerId,offerId);assert.equal(body.termsHash,termsHash);
+      assert.equal(body.accepted,true);assert.equal(body.allowOffSession,true);
+      assert.equal((init.headers as Record<string,string>)['X-Mulch-Customer-CSRF'],csrf);
+      assert.equal(body.requestId,win.sessionStorage.getItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:enroll`));
+      if(fullFlow==='lost')throw new Error('Synthetic response lost after enrollment commit');
+      value={id:subscriptionId,state:'enrolled'};
+    }
+    else if(fullFlow&&current.startsWith(`/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}/enrollments/`)) {
+      assert.equal(init.method,'GET');assert.equal(current.split('/').at(-1),win.sessionStorage.getItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:enroll`));
+      value={enrollment:enrolled?{id:subscriptionId,state:firstPaid?'active':'enrolled'}:null};
+    }
+    else if(fullFlow&&current===`/api/customer-subscriptions/${subscriptionId}/start`) {
+      assert.equal(init.method,'POST');assert.equal(enrolled,true);firstPaymentSubmissions++;firstPaid=true;
+      assert.deepEqual(JSON.parse(String(init.body)),{confirmed:true,termsHash});value={id:subscriptionId,state:'active'};
+    }
+    else if (current === mutationPath) { submissions++;if(recovery==='lost-start')originalPending=true;value = await submissionResult.promise;if(mode==='payment'&&(value as Record<string,unknown>).state==='active')firstPaid=true; }
     else if (current === auth + '/prepare' || current === auth + '/session') value = { signedIn: true, csrf };
     else if (current === `/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`) value = {
       terms: { storeId: setupId, title: 'Fixture subscription', cadence: 'monthly', grossMinor: '10800', taxMinor: '800', shippingMinor: '0', trialDays: 0 }, termsHash };
     else if (current === `/api/customer-auth/setups/${setupId}`) value = savedSetup;
-    else if (current === `/api/customer-subscriptions/${subscriptionId}`) value = { id: subscriptionId, state: 'enrolled' };
-    else if (current === `/api/shopper/checkouts/${checkoutId}`) value = { status: 'prepared', checkout: {
+    else if (current === `/api/customer-subscriptions/${subscriptionId}`) value = { id: subscriptionId,storeId:setupId, state: firstPaid?'active':'enrolled' };
+    else if (current === `/api/shopper/checkouts/${checkoutId}`) value = { status:firstPaid?'succeeded':originalPending?'pending':'prepared',...(originalPending&&!firstPaid?{clientSecret:'pay_Fixture_secret_OriginalAction'}:{}), checkout: {
       id: checkoutId, storeName: 'Fixture Store', currency: 'usd', paymentAccountId: 'biz_Fixture',
       grossMinor: 10800, taxMinor: 800, subtotalMinor: 10000, shippingMinor: 0, discountMinor: 0,
-      expiresAt: new Date(Date.now() + 600000).toISOString(),
+      expiresAt: new Date(recovery==='expired'?0:Date.now() + 600000).toISOString(),
       items: [{ variantId: 'gid://shopify/ProductVariant/12', quantity: 1, title: 'Fixture item', unitPriceMinor: 10000, lineTotalMinor: 10000 }] } };
     else assert.fail('No unscoped or external request is allowed');
     return new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
@@ -145,18 +165,19 @@ async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = fal
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   }
   (win as any).WhopElements = localSdk;
+  sdkAction=async input=>{actionCalls++;assert.deepEqual(input,{clientSecret:'pay_Fixture_secret_OriginalAction'});await actionResult.promise;firstPaid=true;originalPending=false;};
   sdkCreate = options => {
-    mounts++; assert.equal(options.accountId, 'biz_Fixture'); assert.equal(options.mode, mode === 'setup' ? 'setup' : 'payment');
+    mounts++;assert.equal(mode,'setup','Initial saved-card confirmation must not mount a second card form'); assert.equal(options.accountId, 'biz_Fixture'); assert.equal(options.mode,'setup');
     assert.deepEqual(options.paymentMethodConfiguration, { enabled: ['card'], disabled: ['shop_pay'], include_platform_defaults: false });
     assert.equal(options.returnUrl, win.location.origin + path);
-    if (mode === 'setup') assert.equal('amount' in options, false); else assert.equal(options.amount, 10800);
+    assert.equal('amount' in options, false);
     return {
       create(kind: string, callbacks: { onReady: () => void; onChange?: (event: { complete: boolean }) => void }) {
         return { mount(node: HTMLElement) { nodes[kind] = node; callbacks.onReady(); callbacks.onChange?.({ complete: true }); } };
       },
       createConfirmationToken(input: unknown) {
-        assert.equal(destroys, 0, 'The mounted SDK must be alive when token creation starts');
-        assert.deepEqual(input, mode === 'setup' ? {} : { billingDetails: originalBilling }); tokenCalls++;
+        assert.equal(destroys,0,'The current mounted SDK must be alive when token creation starts');
+        assert.deepEqual(input,{}); tokenCalls++;
         return tokenResult.promise;
       },
       destroy() { destroys++; }
@@ -173,11 +194,7 @@ async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = fal
       assert.equal(consent.length, 2); assert.equal(mounts, 0, 'Neither terms nor future-use consent may be inferred');
       await click(consent[0]); assert.equal(mounts, 0, 'Both genuine consents are required'); await click(consent[1]);
     } else {
-      const inputs = win.document.querySelectorAll('input');
-      const values = [originalBilling.email, originalBilling.name, originalBilling.address.line1, '', originalBilling.address.city,
-        originalBilling.address.state, originalBilling.address.postal_code, originalBilling.address.country];
-      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')!.set!;
-      for (let i = 0; i < inputs.length; i++) await React.act(async () => { setValue.call(inputs[i], values[i]); inputs[i].dispatchEvent(new win.Event('input', { bubbles: true })); });
+      assert.equal(win.document.querySelectorAll('input').length,0,'The saved-card first payment must not ask for billing or card details again');
     }
     const submit = button(mode === 'setup' ? 'Save card — no charge' : 'Confirm $108.00 USD first payment');
     assert.equal(submit.disabled, false);
@@ -193,12 +210,15 @@ async function mountEnrollment(mode: 'setup' | 'payment', alreadyAttempted = fal
     win.history.pushState(null, '', '/customer-portal/' + setupId);
     await React.act(async () => root.render(<p>Fixture destination</p>)); await settle();
   }
+  async function reload(){await React.act(async()=>root.render(<CustomerSubscriptionEnrollment key={++reloads}/>));await settle();}
   async function close() {
     await unmount(); dom.window.close();
     for (const [key, descriptor] of descriptors) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
   }
   return { win, calls, nodes, tokenResult, submissionResult, savedSetup, mutationPath, button, click, start, settle, unmount, replaceRoute, close,
     expireLogoutCookie:()=>{logoutAvailable=false;},
+    reload,actionResult,actions:()=>actionCalls,
+    flowCounts:()=>({enrollmentSubmissions,firstPaymentSubmissions}),
     counts: () => ({ mounts, tokenCalls, submissions, destroys }) };
 }
 for(const boundary of ['terms','prepare'] as const){
@@ -238,7 +258,7 @@ test('route replacement ignores a late logout rejection without touching another
     assert.equal(f.win.document.body.textContent,'Fixture destination');assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:0,destroys:0});
   }finally{await f.close();}
 });
-for (const mode of ['setup', 'payment'] as const) {
+for (const mode of ['setup'] as const) {
   test(`deferred ${mode} token survives same-batch double click with exactly one scoped API submission`, async () => {
     const f = await mountEnrollment(mode);
     try {
@@ -313,3 +333,147 @@ for (const mode of ['setup', 'payment'] as const) {
     } finally { await f.close(); }
   });
 }
+
+test('one mounted page transitions through consent, saved setup, native-ID enrollment and one separately confirmed first payment',async()=>{
+  const f=await mountEnrollment('setup',false,undefined,false,undefined,'success');
+  try{
+    await f.start();await React.act(async()=>f.tokenResult.resolve(syntheticCardResult));await f.settle();
+    await React.act(async()=>f.submissionResult.resolve(f.savedSetup));await f.settle();
+    assert.match(f.win.document.body.textContent!,/Saved-card setup: succeeded/);
+    assert.deepEqual(f.flowCounts(),{enrollmentSubmissions:0,firstPaymentSubmissions:0});
+    await f.click(f.button('Enroll with these terms'));
+    assert.match(f.win.document.body.textContent!,/Subscription status: enrolled/);
+    assert.match(f.win.document.body.textContent!,/Confirm the first payment/);
+    assert.deepEqual(f.counts(),{mounts:1,tokenCalls:1,submissions:1,destroys:1});
+    assert.equal(f.win.document.querySelectorAll('input').length,0,'No second card or billing entry is required');
+    const pay=f.button('Confirm $108.00 USD first payment');assert.equal(pay.disabled,false);
+    await React.act(async()=>{pay.click();pay.click();});await f.settle();
+    assert.match(f.win.document.body.textContent!,/Subscription status: active/);
+    assert.deepEqual(f.flowCounts(),{enrollmentSubmissions:1,firstPaymentSubmissions:1});
+    assert.deepEqual(f.counts(),{mounts:1,tokenCalls:1,submissions:1,destroys:1});
+    await f.click(f.button('Check this enrollment’s status'));
+    assert.deepEqual(f.flowCounts(),{enrollmentSubmissions:1,firstPaymentSubmissions:1});
+  }finally{await f.close();}
+});
+test('a lost enrollment response is recovered by the advertised status check without another enrollment or payment submission',async()=>{
+  const f=await mountEnrollment('setup',false,undefined,false,undefined,'lost');
+  try{
+    await f.start();await React.act(async()=>f.tokenResult.resolve(syntheticCardResult));await f.settle();
+    await React.act(async()=>f.submissionResult.resolve(f.savedSetup));await f.settle();
+    await f.click(f.button('Enroll with these terms'));
+    assert.match(f.win.document.body.textContent!,/No replacement payment will be submitted/);
+    assert.equal(f.win.sessionStorage.getItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:subscription`),null);
+    await f.click(f.button('Check this enrollment’s status'));
+    assert.match(f.win.document.body.textContent!,/Subscription status: enrolled/);
+    assert.deepEqual(f.flowCounts(),{enrollmentSubmissions:1,firstPaymentSubmissions:0});
+    assert.ok(f.calls.some(v=>v.request.method==='GET'&&v.path.includes('/enrollments/')));
+    assert.equal(f.win.sessionStorage.getItem(`mulch-customer-enrollment:${checkoutId}:${offerId}:subscription`),subscriptionId);
+  }finally{await f.close();}
+});
+
+test('explicit saved-card confirmation sends one accepted-terms POST without a new card SDK or token',async()=>{
+  const f=await mountEnrollment('payment');try{
+    assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:0,destroys:0});
+    assert.match(f.win.document.body.textContent!,/same verified card saved above/);await f.start();
+    assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:1,destroys:0});
+    const call=f.calls.find(v=>v.path===f.mutationPath)!;assert.deepEqual(JSON.parse(String(call.request.body)),{confirmed:true,termsHash});
+    assert.equal((call.request.headers as Record<string,string>)['X-Mulch-Customer-CSRF'],csrf);
+    assert.equal(f.button('Check this enrollment’s status').disabled,true);
+    await React.act(async()=>f.submissionResult.resolve({id:subscriptionId,state:'active'}));await f.settle();
+    assert.match(f.win.document.body.textContent!,/Subscription status: active/);
+    await f.click(f.button('Check this enrollment’s status'));await f.reload();
+    assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:1,destroys:0});
+  }finally{await f.close();}
+});
+test('lost saved-card start response stays one-attempt and status check resumes only the original authentication',async()=>{
+  const f=await mountEnrollment('payment',false,undefined,false,undefined,false,'lost-start');try{
+    await f.start();await React.act(async()=>f.submissionResult.reject(new Error('Synthetic response lost after original payment creation')));await f.settle();
+    assert.match(f.win.document.body.textContent!,/No replacement payment will be submitted/);
+    await f.click(f.button('Check this enrollment’s status'));assert.equal(f.actions(),1);
+    assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:1,destroys:0});
+    await React.act(async()=>f.actionResult.resolve());await f.settle();
+    assert.match(f.win.document.body.textContent!,/Subscription status: active/);
+    await f.click(f.button('Check this enrollment’s status'));assert.equal(f.actions(),1);
+    assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:1,destroys:0});
+    assert.ok(!f.calls.some(v=>/\/pay$/.test(v.path)));
+  }finally{await f.close();}
+});
+test('reload with a recorded payment attempt handles its original action once without any payment POST',async()=>{
+  const f=await mountEnrollment('payment',true,undefined,false,undefined,false,'pending');try{
+    assert.equal(f.actions(),1);assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:0,destroys:0});
+    await React.act(async()=>f.actionResult.resolve());await f.settle();
+    assert.match(f.win.document.body.textContent!,/Subscription status: active/);
+    await f.click(f.button('Check this enrollment’s status'));await f.click(f.button('Check this enrollment’s status'));
+    assert.equal(f.actions(),1);assert.ok(f.calls.every(v=>v.request.method==='GET'||v.path.endsWith('/prepare')));
+  }finally{await f.close();}
+});
+test('known subscription survives an expired cart and denied terms without another offer, card, enrollment or first payment',async()=>{
+  const f=await mountEnrollment('payment',true,undefined,false,undefined,false,'expired');try{
+    assert.match(f.win.document.body.textContent!,/Subscription status: enrolled/);
+    assert.match(f.win.document.body.textContent!,/initial checkout window ended/);
+    assert.doesNotMatch(f.win.document.body.textContent!,/Save card — no charge|Confirm \$108\.00 USD first payment|Prepare published offer checkout/);
+    assert.equal(f.win.document.querySelector('a')?.getAttribute('href'),`/customer-portal/${setupId}`);
+    const paths=f.calls.map(v=>v.path);assert.ok(paths.indexOf(`/api/customer-subscriptions/${subscriptionId}`)<paths.indexOf(`/api/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`));
+    await f.click(f.button('Check this enrollment’s status'));assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:0,destroys:0});
+    assert.ok(f.calls.every(v=>v.request.method==='GET'||v.path.endsWith('/prepare')));
+  }finally{await f.close();}
+});
+test('an authentication rejection cannot offer a replacement checkout and late saved-card start cannot touch another route',async()=>{
+  const rejected=await mountEnrollment('setup',false,'prepare');try{
+    assert.doesNotMatch(rejected.win.document.body.textContent!,/Prepare published offer checkout/);
+    assert.equal(rejected.button('Sign in with Whop').disabled,true);assert.equal(rejected.button('Sign out').disabled,false);
+  }finally{await rejected.close();}
+  const f=await mountEnrollment('payment');try{
+    await f.start();await f.replaceRoute();await React.act(async()=>f.submissionResult.reject(new Error('Synthetic late start response')));await f.settle();
+    assert.equal(f.win.document.body.textContent,'Fixture destination');assert.deepEqual(f.counts(),{mounts:0,tokenCalls:0,submissions:1,destroys:0});
+  }finally{await f.close();}
+});
+test('reload after a lost enrollment reply restores its exact receipt without repeating enrollment',async()=>{
+  const f=await mountEnrollment('setup',false,undefined,false,undefined,'lost');try{
+    await f.start();await React.act(async()=>f.tokenResult.resolve(syntheticCardResult));await f.settle();
+    await React.act(async()=>f.submissionResult.resolve(f.savedSetup));await f.settle();
+    await f.click(f.button('Enroll with these terms'));assert.equal(f.button('Enroll with these terms').disabled,true);
+    await f.reload();assert.match(f.win.document.body.textContent!,/Subscription status: enrolled/);
+    assert.deepEqual(f.flowCounts(),{enrollmentSubmissions:1,firstPaymentSubmissions:0});assert.equal(f.counts().mounts,1);assert.equal(f.counts().tokenCalls,1);
+  }finally{await f.close();}
+});
+
+test('fresh signed-out checkout exposes a working exact-flow sign-in button without card, enrollment or replacement-checkout prompts',async()=>{
+  const {JSDOM,VirtualConsole}=await import('jsdom');const path=`/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`;
+  const dom=new JSDOM('<div id="root"></div>',{url:`https://enrollment.example.test${path}#token=${token}`,virtualConsole:new VirtualConsole()}),win=dom.window;
+  const names=['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT','fetch'] as const,previous=new Map(names.map(n=>[n,Object.getOwnPropertyDescriptor(globalThis,n)]));
+  const calls:{path:string;request:RequestInit}[]=[],auth=`/api/customer-auth/checkouts/${checkoutId}/offers/${offerId}`;
+  const authorize=new URL('https://api.whop.com/oauth/authorize');for(const[k,v]of Object.entries({client_id:'app_Fixture',response_type:'code',redirect_uri:win.location.origin+'/api/customer-auth/callback',state:'synthetic-state',code_challenge:'synthetic-challenge',code_challenge_method:'S256',scope:'openid member:payment_methods:use'}))authorize.searchParams.set(k,v);
+  const fetcher:typeof fetch=async(url,request={})=>{const current=String(url);calls.push({path:current,request});let value:unknown;
+    if(current===auth+'/prepare')value={signedIn:false,csrf};
+    else if(current===auth+'/start'){assert.deepEqual(JSON.parse(String(request.body)),{});assert.equal((request.headers as Record<string,string>)['X-Mulch-Customer-CSRF'],csrf);value={authorizeUrl:authorize.href};}
+    else if(current===`/api/shopper/checkouts/${checkoutId}`)value={status:'prepared',checkout:{id:checkoutId,storeName:'Fixture Store',currency:'usd',paymentAccountId:'biz_Fixture',grossMinor:200,taxMinor:0,subtotalMinor:200,shippingMinor:0,discountMinor:0,expiresAt:new Date(Date.now()+600000).toISOString(),items:[{variantId:'gid://shopify/ProductVariant/12',quantity:1,title:'Fixture item',unitPriceMinor:200,lineTotalMinor:200}]}};
+    else assert.fail('No unscoped, setup, enrollment or payment request is allowed before sign-in');return new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});
+  };
+  for(const[name,value]of Object.entries({window:win,document:win.document,navigator:win.navigator,HTMLElement:win.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,fetch:fetcher}))Object.defineProperty(globalThis,name,{configurable:true,writable:true,value});
+  const {createRoot}=await import('react-dom/client'),root=createRoot(win.document.getElementById('root')!);
+  try{
+    await React.act(async()=>root.render(<CustomerSubscriptionEnrollment/>));await React.act(async()=>{await new Promise(r=>setTimeout(r,0));});
+    const signIn=[...win.document.querySelectorAll('button')].find(v=>v.textContent==='Sign in with Whop')!;assert.ok(signIn);assert.equal(signIn.disabled,false);
+    assert.equal(win.location.hash,'');assert.doesNotMatch(win.document.body.textContent!,/Prepare published offer checkout|Save card — no charge|Enroll with these terms|Confirm .*first payment/);
+    await React.act(async()=>signIn.click());assert.equal(calls.filter(v=>v.path===auth+'/start').length,1);
+    assert.ok(calls.every(v=>v.request.method==='GET'||v.path===auth+'/prepare'||v.path===auth+'/start'));
+  }finally{await React.act(async()=>root.unmount());win.close();for(const name of names){const d=previous.get(name);if(d)Object.defineProperty(globalThis,name,d);else Reflect.deleteProperty(globalThis,name);}}
+});
+test('saved-card start rejects card tokens or malformed terms before fetching and sends no buyer or payment-method IDs',async()=>{
+  const calls:{path:string;request:RequestInit}[]=[];const fetcher=(async(path:RequestInfo|URL,request:RequestInit)=>{calls.push({path:String(path),request});return new Response(JSON.stringify(String(path).endsWith('/prepare')?{signedIn:true,csrf}:{id:subscriptionId,state:'enrolled',payment_method_id:'private',member_id:'private',user:{id:'private'}}),{headers:{'content-type':'application/json'}});}) as typeof fetch;
+  const api=createEnrollmentApi(route,token,fetcher),signal=new AbortController().signal;await api.prepare(signal);
+  for(const bad of ['ctok_Fixture','',termsHash+'0','x'.repeat(64)])await assert.rejects(api.start(subscriptionId,bad,signal));assert.equal(calls.length,1);
+  const result=await api.start(subscriptionId,termsHash,signal);assert.deepEqual(result,{id:subscriptionId,state:'enrolled'});
+  assert.deepEqual(JSON.parse(String(calls[1].request.body)),{confirmed:true,termsHash});assert.equal(calls[1].path,`/api/customer-subscriptions/${subscriptionId}/start`);
+});
+test('read-only enrollment lookup accepts only a validated receipt or explicit absence, and strips provider objects',async()=>{
+  const signal=new AbortController().signal;for(const enrollment of [null,{id:subscriptionId,storeId:setupId,state:'enrolled',payment_method_id:'private',access_token:'private'}]){
+    const fetcher=(async(_path:RequestInfo|URL,request:RequestInit)=>{assert.equal(request.method,'GET');assert.equal(request.body,undefined);return new Response(JSON.stringify({enrollment}),{headers:{'content-type':'application/json'}});}) as typeof fetch;
+    const value=await createEnrollmentApi(route,token,fetcher).enrollment(setupId,signal);assert.deepEqual(value,enrollment===null?null:{id:subscriptionId,storeId:setupId,state:'enrolled'});
+  }
+  for(const enrollment of [undefined,{},true,{id:subscriptionId,state:'enrolled',storeId:'../private'}]){
+    const fetcher=(async()=>new Response(JSON.stringify({enrollment}),{headers:{'content-type':'application/json'}})) as typeof fetch;
+    await assert.rejects(createEnrollmentApi(route,token,fetcher).enrollment(setupId,signal));
+  }
+});

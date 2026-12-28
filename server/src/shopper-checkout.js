@@ -459,9 +459,13 @@ export function createShopperCheckout({ pool, models, authority, review, provide
         if (!saved?.payment_id || id !== saved.payment_id) conflict();
         pin();
         const native = await provider.payment(id);
+        // Buyer-present card-on-file SCA is not a capture. Keep the shared fee
+        // adapter unchanged and project this native action state as unpaid pending.
+        const payment = intent?.savedBuyer && intent.credential?.offSession === false
+          && native?.status === 'requires_action' && native.paid_at == null ? { ...native, status: 'pending' } : native;
         // Normalize first; only the original verified payment may supply an action secret.
-        new WhopPaymentAdapter({ provider }).normalizePayment(native);
-        await recordAction(row, native); return native;
+        new WhopPaymentAdapter({ provider }).normalizePayment(payment);
+        await recordAction(row, native); return payment;
       },
       applicationFee: async id => { const saved = await attempt(row); if (id !== saved?.payment_id) conflict(); await ledgerIdentity(row); pin(); return provider.applicationFee(id); }
     };
@@ -613,15 +617,21 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     }
     return authority.withStore(row.store_id, async context => {
       validContext(context);
+      const scopedAuthorization = typeof credential === 'object' ? { ...serverAuthorization,
+        verifyBuyer: () => serverAuthorization.verifyBuyer(context) } : serverAuthorization;
       const consentId = await current(context, snapshot, row, {operation,...(saved ? {attemptId:saved.id} : {})});
       await register(context, snapshot, row, consentId);
       if (!intent) {
         let savedBuyer;
         if (typeof credential === 'object') {
-          const proof = await serverAuthorization.verifyBuyer();
+          const proof = await scopedAuthorization.verifyBuyer();
           if (!proof || !/^user_[A-Za-z0-9]{1,100}$/.test(proof.subject || '') || proof.accountId !== row.account_id
             || proof.memberId !== credential.memberId || proof.paymentMethodId !== credential.paymentMethodId) conflict();
           savedBuyer = Object.fromEntries(['subject','memberId','paymentMethodId','accountId'].map(k => [k,proof[k]]));
+          if (proof.methodVersion !== undefined) {
+            if (proof.methodVersion !== 0) conflict();
+            savedBuyer.methodVersion = 0;
+          }
         }
         intent = { credential, ...(savedBuyer ? { savedBuyer } : {}), orderReference: `mulch-checkout:${id}`, priceMinor: snapshot.cart.priceMinor,
           expectedGrossMinor: snapshot.cart.grossMinor, expectedTaxMinor: snapshot.cart.taxMinor, taxTreatment: snapshot.cart.overrideTaxType,
@@ -645,10 +655,14 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       // quote still brackets current owner/account/review/consent/expiry checks.
       // This uses at most 16 scoped native reads, matching checkout authority's
       // bounded query budget rather than disabling its ownership guards.
-      const guard = async stage => current(context, snapshot, row, { readCatalog: stage === 'payment-post',operation,
-        ...(repository.paymentAuthorization ? {attemptId:(await attempt(row))?.id} : {}) });
+      const guard = async stage => {
+        const consent = await current(context, snapshot, row, { readCatalog: stage === 'payment-post',operation,
+          ...(repository.paymentAuthorization ? {attemptId:(await attempt(row))?.id} : {}) });
+        if (typeof credential === 'object') await scopedAuthorization.verifyBuyer();
+        return consent;
+      };
       await guard();
-      await engine(row, snapshot, guard, serverAuthorization,operation).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
+      await engine(row, snapshot, guard, scopedAuthorization,operation).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
       return publicState(row);
     });
   }

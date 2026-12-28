@@ -32,7 +32,7 @@ const samePermanent = (a, b) => permanentKeys.every(k => a?.[k] === b?.[k]);
 const unavailable = () => fail('customer_subscriptions_unavailable', 'Subscriptions require installed schema, dedicated approved payment configuration, verified customer authentication and current store authority.', 503);
 const conflict = () => fail('customer_subscription_identity_changed', 'The original subscription binding or consent changed. No replacement payment was submitted.', 409);
 const notFound = () => fail('not_found', 'Subscription or customer access not found.', 404);
-const publicRoute = /^\/api\/customer-subscriptions\/(?:enrollments|checkouts\/[^/]+\/offers(?:\/[^/]+)?|[^/]+(?:\/(?:start|cancel|pause))?)$/;
+const publicRoute = /^\/api\/customer-subscriptions\/(?:enrollments|checkouts\/[^/]+\/offers(?:\/[^/]+(?:\/enrollments\/[^/]+)?)?|[^/]+(?:\/(?:start|cancel|pause))?)$/;
 export const matchesCustomerSubscriptionsPublic = pathname => typeof pathname === 'string' && publicRoute.test(pathname);
 
 export async function customerSubscriptionsSchemaReady(pool) {
@@ -367,6 +367,19 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       currentCycle: row.current_cycle, nextRenewalAt: iso(row.next_renewal_at), canceledAt: iso(row.canceled_at),
       trialEndsAt: iso(row.trial_ends_at), issue: row.issue, provider: 'whop', collectionMode: 'mulch-controlled-saved-method', nativeVerified: false };
   }
+  async function readEnrollmentForCustomer(req, checkoutId, offerId, requestId) {
+    uuid(checkoutId); uuid(offerId); uuid(requestId);
+    const authorized = await shopperCheckout.authorize(checkoutId, req.headers['x-mulch-checkout-token']);
+    const principal = await customer(req, authorized);
+    const row = (await pool.query('SELECT * FROM mulch_customer_subscriptions WHERE store_id=$1 AND customer_subject=$2 AND request_id=$3',
+      [authorized.store_id, principal.subject, requestId])).rows[0];
+    if (!row) return { enrollment: null };
+    route(row);
+    if (row.initial_checkout_id !== checkoutId || row.offer_id !== offerId || row.account_id !== authorized.account_id) notFound();
+    // Return only the existing receipt. Never refresh offers, provision a method,
+    // run delivery hooks, reconcile a cycle, enroll or submit a payment here.
+    return { enrollment: projection(row) };
+  }
   async function enroll(req, input) {
     object(input, ['requestId', 'checkoutId', 'offerId', 'setupIntentId', 'termsHash', 'accepted', 'allowOffSession'],
       ['requestId', 'checkoutId', 'offerId', 'setupIntentId', 'termsHash', 'accepted', 'allowOffSession']);
@@ -461,17 +474,29 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
   async function markReview(row, issue) {
     await pool.query("UPDATE mulch_customer_subscriptions SET state='review',issue=$2,next_renewal_at=NULL,updated_at=clock_timestamp() WHERE id=$1 AND state NOT IN ('canceled','failed','review')", [row.id, issue]);
   }
-  function cycleBuyer(row, checkoutRow) {
-    const original = { subject: row.customer_subject, memberId: row.member_id,
-      setupIntentId: row.setup_intent_id, paymentMethodId: row.payment_method_id, methodVersion: 0 };
-    if (!checkoutRow?.engine_input_ciphertext) return original;
+  function cycleCommand(checkoutRow) {
+    if (!checkoutRow?.engine_input_ciphertext) return null;
     let intent;
     try { intent = vault.open(checkoutRow.engine_input_ciphertext, `mulch-shopper-command:${checkoutRow.id}`); } catch { conflict(); }
     if (!sameHash(snapshotMac(settings.PAYLOAD_ENCRYPTION_KEY, 'engine-command', intent), checkoutRow.command_hash)) conflict();
+    return intent;
+  }
+  function cycleBuyer(row, checkoutRow, intent = cycleCommand(checkoutRow)) {
+    const original = { subject: row.customer_subject, memberId: row.member_id,
+      setupIntentId: row.setup_intent_id, paymentMethodId: row.payment_method_id, methodVersion: 0 };
+    if (!intent) return original;
+    if (intent.savedBuyer) {
+      const saved = intent.savedBuyer;
+      if (checkoutRow.id !== row.initial_checkout_id || saved.subject !== original.subject || saved.accountId !== row.account_id
+        || saved.memberId !== original.memberId || saved.paymentMethodId !== original.paymentMethodId || saved.methodVersion !== 0
+        || intent.credential?.memberId !== original.memberId || intent.credential?.paymentMethodId !== original.paymentMethodId
+        || intent.credential?.offSession !== false || intent.subscriptionBuyer) conflict();
+      return original;
+    }
     if (!intent.subscriptionBuyer) {
       if (typeof intent.credential === 'object' && (intent.credential.memberId !== original.memberId
         || intent.credential.paymentMethodId !== original.paymentMethodId)) conflict();
-      return original; // Original initial ctok or pre-versioned saved-card command.
+      return original; // Read-only reconciliation of original legacy commands.
     }
     const saved = intent.subscriptionBuyer;
     if (saved.subject !== row.customer_subject || saved.memberId !== row.member_id
@@ -480,14 +505,41 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       || intent.credential?.memberId !== saved.memberId || intent.credential?.paymentMethodId !== saved.paymentMethodId) conflict();
     return saved;
   }
-  function verifiedBuyer(payment, row, buyer = { memberId: row.member_id, subject: row.customer_subject, paymentMethodId: row.payment_method_id }) {
-    if (payment?.member_id !== buyer.memberId || payment.user?.id !== buyer.subject
+  async function verifiedBuyer(payment, row, checkoutRow, paymentId) {
+    const command = cycleCommand(checkoutRow), buyer = cycleBuyer(row, checkoutRow, command);
+    if (payment?.id !== paymentId || payment.account_id !== row.account_id || payment.user?.id !== buyer.subject
+      || payment.member_id != null && payment.member_id !== buyer.memberId
       || payment.payment_method_id != null && payment.payment_method_id !== buyer.paymentMethodId) conflict();
-    return payment;
+    if (payment.member_id == null) {
+      // Native payments may hide the Member without member-read permission.
+      // Only an exact MAC-checked private saved-card command may supply that
+      // identity, with fresh setup permission/account/user/member/card proof.
+      // Legacy/CTok commands and receipts alone never gain this authority.
+      if (!command || (!command.savedBuyer && !command.subscriptionBuyer) || (command.savedBuyer && command.subscriptionBuyer)
+        || checkoutRow.store_id !== row.store_id || checkoutRow.owner_id !== row.owner_id
+        || checkoutRow.account_id !== row.account_id || checkoutRow.parent_account_id !== row.parent_account_id
+        || command.orderReference !== `mulch-checkout:${checkoutRow.id}`
+        || !prefix(buyer.subject, 'user') || !prefix(buyer.memberId, 'mber') || !prefix(buyer.setupIntentId, 'sint')
+        || !prefix(buyer.paymentMethodId, 'payt') || !Number.isSafeInteger(buyer.methodVersion) || buyer.methodVersion < 0
+        || buyer.methodVersion === 0 && (buyer.setupIntentId !== row.setup_intent_id || buyer.paymentMethodId !== row.payment_method_id)
+        || buyer.accountId != null && buyer.accountId !== row.account_id
+        || !same(command.credential, { memberId: buyer.memberId, paymentMethodId: buyer.paymentMethodId,
+          offSession: command.savedBuyer ? false : true })
+        || payment.payment_method_id == null || payment.payment_method_id !== buyer.paymentMethodId) conflict();
+      const deadline = Date.now() + 15000;
+      await savedMethod({ ...row, customer_subject: buyer.subject, member_id: buyer.memberId,
+        setup_intent_id: buyer.setupIntentId, payment_method_id: buyer.paymentMethodId }, deadline);
+      if (deadline <= Date.now()) conflict();
+    }
+    // Project only the original buyer-present SCA as unpaid pending; never infer
+    // capture or replace its method, payment or action. The fee adapter is unchanged.
+    return checkoutRow.id === row.initial_checkout_id && command?.savedBuyer && command.credential?.offSession === false
+      && payment.status === 'requires_action' && payment.paid_at == null ? { ...payment, status: 'pending' } : payment;
   }
   function readEngine(row, checkoutRow) {
-    const buyer = cycleBuyer(row, checkoutRow);
-    const reads = { payment: async id => verifiedBuyer(await provider.payment(id), row, buyer), applicationFee: id => provider.applicationFee(id) };
+    cycleBuyer(row, checkoutRow);
+    const reads = { payment: async id => verifiedBuyer(await provider.payment(id), row, checkoutRow, id),
+      applicationFee: id => provider.applicationFee(id) };
     return new FeeEngine({ repository, adapter: new WhopPaymentAdapter({ provider: reads }), vault });
   }
   async function reconcileCycle(row, savedCycle, lockClient) {
@@ -550,28 +602,98 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     if (lockClient) await seedNextDelivery(updated, lockClient);
     return projection(updated);
   }
+  function initialBinding(row, first, found, original = row, originalCheckout) {
+    route(row);
+    if (row.state !== 'enrolled' || row.current_cycle !== 0 || row.canceled_at || row.trial_ends_at
+      || row.terms.trialDays !== 0 || row.terms.initialCheckoutId !== row.initial_checkout_id || row.terms.storeId !== row.store_id
+      || row.terms.offerId !== row.offer_id || row.terms.offerVersion !== row.offer_version
+      || !Number.isFinite(time(row.accepted_at)) || time(row.accepted_at) > Date.now()
+      || !prefix(row.customer_subject, 'user') || !prefix(row.member_id, 'mber') || !prefix(row.payment_method_id, 'payt')
+      || !prefix(row.setup_intent_id, 'sint') || first.subscription_id !== row.id || first.cycle_number !== 0
+      || first.checkout_id !== row.initial_checkout_id || !['planned','submitting'].includes(first.state)) conflict();
+    for (const k of ['store_id','owner_id','initial_checkout_id','offer_id','offer_version','account_id','shop_id','shop_domain','product_id',
+      'customer_subject','member_id','payment_method_id','setup_intent_id','terms_hash','snapshot_ciphertext','accepted_at']) {
+      if (iso(row[k]) !== iso(original[k])) conflict();
+    }
+    const c = found.row, snapshot = found.snapshot;
+    if (originalCheckout && ['id','store_id','owner_id','account_id','shop_id','product_id','parent_account_id',
+      'snapshot_ciphertext','binding_hash','review_id','review_hash','cart_hash','config_hash','price_minor','gross_minor',
+      'tax_minor','tax_mode','expires_at'].some(k => iso(c[k]) !== iso(originalCheckout[k]))) conflict();
+    let accepted;
+    try { accepted = vault.open(row.snapshot_ciphertext, `mulch-customer-subscription:${row.id}`); } catch { conflict(); }
+    const shipping = snapshot.shippingMinor ?? (BigInt(snapshot.cart.priceMinor) - BigInt(row.terms.goodsMinor)).toString();
+    if (c.id !== row.initial_checkout_id || c.store_id !== row.store_id || c.owner_id !== row.owner_id
+      || c.account_id !== row.account_id || c.shop_id !== row.shop_id || c.product_id !== row.product_id
+      || c.parent_account_id !== row.parent_account_id || snapshot.binding.shopDomain !== row.shop_domain
+      || !samePermanent(snapshot.binding, accepted.binding) || !same(snapshot.input, accepted.input)
+      || !samePermanent(snapshot.binding, { ...accepted.binding, storeId: row.store_id, ownerId: row.owner_id,
+        accountId: row.account_id, shopId: row.shop_id, shopDomain: row.shop_domain, parentAccountId: row.parent_account_id })
+      || ['priceMinor','grossMinor','taxMinor'].some(k => snapshot.cart[k] !== row.terms[k])
+      || shipping !== row.terms.shippingMinor || snapshot.cart.overrideTaxType !== row.terms.taxMode
+      || snapshot.input.items.length !== 1 || snapshot.input.items[0].variantId !== row.terms.variantId
+      || snapshot.input.items[0].quantity !== row.terms.quantity
+      || snapshot.catalog.variants.find(v => v.id === row.terms.variantId)?.productId !== row.terms.shopifyProductId
+      || snapshot.catalog.variants.find(v => v.id === row.terms.variantId)?.priceMinor !== row.terms.catalogUnitMinor
+      || time(c.expires_at) <= Date.now()) conflict();
+    if (c.engine_input_ciphertext || c.command_hash) {
+      let command;
+      try { command = vault.open(c.engine_input_ciphertext, `mulch-shopper-command:${c.id}`); } catch { conflict(); }
+      if (!command.savedBuyer) conflict();
+      cycleBuyer(row, c);
+    }
+  }
+  async function currentInitial(req, original, first, context, originalCheckout) {
+    const row = await load(original.id), savedCycle = await cycle(row, 0), found = await checkout(original.initial_checkout_id);
+    if (savedCycle.id !== first.id) conflict();
+    initialBinding(row, savedCycle, found, original, originalCheckout); assertBinding(context, row);
+    if (!samePermanent(context.binding, found.snapshot.binding)) conflict();
+    await guardInitialCheckout(found.row, found.snapshot);
+    await savedMethod(row, Math.min(context.binding.expiresAt, time(found.row.expires_at)));
+    const principal = await customers.authenticateForCheckout(req, { storeId: row.store_id, accountId: row.account_id,
+      checkoutId: row.initial_checkout_id, offerId: row.offer_id, subject: row.customer_subject }, context);
+    if (principal?.provider !== 'whop' || principal.subject !== row.customer_subject || principal.accountId !== row.account_id
+      || !Number.isFinite(time(principal.expiresAt)) || time(principal.expiresAt) <= Date.now()) notFound();
+    const latest = await load(row.id), latestCycle = await cycle(latest, 0);
+    if (latestCycle.id !== first.id) conflict();
+    initialBinding(latest, latestCycle, await checkout(row.initial_checkout_id), original, originalCheckout);
+    assertBinding(context, latest);
+    if (!Number.isFinite(context.native?.deadline) || context.native.deadline <= Date.now()) conflict();
+    return { subject: row.customer_subject, accountId: row.account_id, memberId: row.member_id,
+      paymentMethodId: row.payment_method_id, methodVersion: 0 };
+  }
   async function start(req, id, input) {
-    object(input, ['confirmationToken'], ['confirmationToken']);
-    if (!prefix(input.confirmationToken, 'ctok')) fail('invalid_input', 'A buyer confirmation token is required.', 400);
+    object(input, ['confirmed','termsHash'], ['confirmed','termsHash']);
+    if (input.confirmed !== true) fail('customer_subscription_consent_required', 'Explicit confirmation of the accepted first purchase is required.', 400);
     await requireReady(); const initial = await load(id); route(initial); await customer(req, initial);
+    if (!sameHash(input.termsHash, initial.terms_hash)) fail('customer_subscription_terms_changed', 'Confirm the exact immutable accepted recurring terms.', 409);
     await shopperCheckout.authorize(initial.initial_checkout_id, req.headers['x-mulch-checkout-token']);
     return lock(id, async lockClient => {
       const row = await load(id), first = await cycle(row, 0);
+      route(row); await customer(req, row);
+      if (!sameHash(input.termsHash, row.terms_hash) || row.terms_hash !== initial.terms_hash
+        || first.subscription_id !== row.id || first.cycle_number !== 0 || first.checkout_id !== row.initial_checkout_id
+        || row.terms.initialCheckoutId !== row.initial_checkout_id || row.terms.storeId !== row.store_id) conflict();
       if (first.submission_started_at) return reconcileCycle(row, first, lockClient);
-      if (row.state !== 'enrolled') return projection(row);
       const found = await checkout(first.checkout_id), saved = await attempt(found.row);
       if (saved?.first_submit_at || saved?.payment_id) return reconcileCycle(row, first, lockClient);
+      // Never take over any previously sealed command, attempt or ambiguous slot.
+      if (saved || found.row.engine_input_ciphertext || found.row.command_hash) conflict();
+      initialBinding(row, first, found, initial);
+      if (typeof shopperCheckout.payWithSavedMethod !== 'function' || typeof customers.authenticateForCheckout !== 'function') unavailable();
       await guardInitialCheckout(found.row, found.snapshot);
       await storeAuthority.withStore(row.store_id, async context => {
-        assertBinding(context, row); await savedMethod(row, context.binding.expiresAt); await context.assertCurrent();
-        await guardInitialCheckout(found.row, found.snapshot);
+        assertBinding(context, row); await context.assertCurrent();
+        await currentInitial(req, row, first, context, found.row);
         // This committed marker survives every thrown/ambiguous outcome. It is
         // intentionally stricter than the one-time shopper core's replay behavior.
-        await pool.query("UPDATE mulch_customer_subscription_cycles SET submission_started_at=clock_timestamp(),state='submitting',updated_at=clock_timestamp() WHERE id=$1 AND submission_started_at IS NULL", [first.id]);
+        const marked = await pool.query("UPDATE mulch_customer_subscription_cycles SET submission_started_at=clock_timestamp(),state='submitting',updated_at=clock_timestamp() WHERE id=$1 AND submission_started_at IS NULL RETURNING id", [first.id]);
+        if (marked.rows.length !== 1) conflict();
       });
       // Release this read-only Shopify ownership lock before the concrete
       // shopper controller acquires the SAME store lock and rechecks everything.
-      try { await shopperCheckout.pay(first.checkout_id, req.headers['x-mulch-checkout-token'], input); }
+      try { await shopperCheckout.payWithSavedMethod(first.checkout_id, req.headers['x-mulch-checkout-token'], {
+        credential: { memberId: row.member_id, paymentMethodId: row.payment_method_id, offSession: false },
+        verifyBuyer: context => currentInitial(req, row, first, context, found.row) }); }
       catch { await pool.query("UPDATE mulch_customer_subscription_cycles SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting'", [first.id]); }
       return reconcileCycle(row, await cycle(row, 0), lockClient);
     });
@@ -727,7 +849,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
         quote: async (body, key) => { await currentRenewal(context, row, found.row, found.snapshot, { ...guards, readCatalog: false }); const value = await provider.quote(body, key); await currentRenewal(context, row, found.row, found.snapshot, { ...guards, readCatalog: false }); return value; },
         createPayment: async (body, key) => { await currentRenewal(context, row, found.row, found.snapshot,
           {...guards,attemptId:body.metadata?.mulch_attempt_id}); pin(); return provider.createPayment(body, key); },
-        payment: async id => verifiedBuyer(await provider.payment(id), row, buyer), applicationFee: id => provider.applicationFee(id)
+        payment: async id => verifiedBuyer(await provider.payment(id), row, found.row, id), applicationFee: id => provider.applicationFee(id)
       };
       const adapter = new CustomerSubscriptionPaymentAdapter({ provider: guarded, env: { PUBLIC_APP_ORIGIN: settings.APP_ORIGIN } });
       try { await new FeeEngine({ repository, adapter, vault,paymentOperation:retained ? 'retention' : 'subscription',
@@ -741,7 +863,16 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     if (latest.state === 'review') return projection(latest);
     return reconcileCycle(latest, await cycle(latest, number), lockClient);
   }
-  async function readForCustomer(req, id) { await requireReady(); const row = await load(id); route(row); await customer(req, row); return projection(row); }
+  async function readForCustomer(req, id) {
+    await requireReady(); const original = await load(id); route(original); await customer(req, original);
+    return lock(id, async lockClient => {
+      const row = await load(id); route(row); await customer(req, row);
+      const current = await cycle(row);
+      // GET may finish ONLY the already-submitted current original. Never run a
+      // renewal processor, create a next cycle/checkout or initiate collection.
+      return current.submission_started_at ? reconcileCycle(row, current, lockClient) : projection(row);
+    });
+  }
   async function changeForCustomer(req, id, input, action) {
     object(input, ['confirmed'], ['confirmed']); if (input.confirmed !== true) fail('customer_subscription_consent_required', 'Explicitly confirm stopping future renewal charges.', 400);
     await requireReady(); const initial = await load(id); route(initial); await customer(req, initial);
@@ -783,8 +914,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
         || (event.storeId && event.storeId !== row.store_id)) conflict();
       await paymentReadiness.assertReserved(found.row, saved, found.snapshot,
         found.snapshot.config?.offerPricing?.retentionAgreementId ? 'retention' : 'subscription');
-      pin(); const payment = await provider.payment(event.paymentId);
-      verifiedBuyer(payment, row, cycleBuyer(row, found.row));
+      pin(); const payment = await verifiedBuyer(await provider.payment(event.paymentId), row, found.row, event.paymentId);
       const proof = new WhopPaymentAdapter({ provider }).normalizePayment(payment);
       if (proof.id !== event.paymentId || proof.accountId !== row.account_id || proof.quoteId !== saved.quote_id
         || proof.attemptId !== saved.id || proof.storeId !== row.store_id) conflict();
@@ -862,6 +992,12 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
         fail('origin_required', 'Use the configured customer application origin.', 403);
       }
       await shopperCheckout.rateLimit(`peer:${req.socket?.remoteAddress || 'unknown'}:customer-subscriptions`, mutation ? 30 : 120, 60);
+      const enrollmentRead = /^\/api\/customer-subscriptions\/checkouts\/([^/]+)\/offers\/([^/]+)\/enrollments\/([^/]+)$/.exec(url.pathname);
+      if (enrollmentRead && req.method === 'GET') {
+        // Rate-limit bookkeeping remains required; this lookup never creates an
+        // enrollment, changes its payment method or submits/reconciles a charge.
+        send(res, 200, await readEnrollmentForCustomer(req, enrollmentRead[1], enrollmentRead[2], enrollmentRead[3])); return true;
+      }
       const terms = /^\/api\/customer-subscriptions\/checkouts\/([^/]+)\/offers\/([^/]+)$/.exec(url.pathname);
       if (terms && req.method === 'GET') { const value = await offerTerms(terms[1], terms[2], req.headers['x-mulch-checkout-token']); await customer(req, value.row); send(res, 200, { terms: value.terms, termsHash: value.termsHash }); return true; }
       if (terms && req.method === 'POST') { send(res, 201, await createOfferCheckout(terms[1], terms[2], req.headers['x-mulch-checkout-token'], await readBody(req))); return true; }

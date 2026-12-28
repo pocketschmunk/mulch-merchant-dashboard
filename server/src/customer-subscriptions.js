@@ -471,6 +471,40 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     const found = (await pool.query('SELECT * FROM mulch_customer_subscription_cycles WHERE subscription_id=$1 AND cycle_number=$2', [row.id, number])).rows[0];
     if (!found) conflict(); return found;
   }
+  async function retentionAgreement(row, number, client = pool) {
+    // Agreement discovery is independent of feature flags and injected runtime
+    // methods. Only an authoritative absent optional table or empty successful
+    // read proves absence; read failures must never select baseline collection.
+    const schema = (await client.query("SELECT to_regclass('mulch_customer_retention_agreements') AS agreements")).rows;
+    if (schema.length !== 1 || !Object.hasOwn(schema[0], 'agreements')) {
+      fail('customer_retention_unavailable', 'Accepted retention could not be determined. No checkout or payment was submitted.', 503);
+    }
+    if (schema[0].agreements === null) return null;
+    if (!schema[0].agreements) fail('customer_retention_unavailable', 'Accepted retention could not be determined. No checkout or payment was submitted.', 503);
+    const agreements = (await client.query('SELECT * FROM mulch_customer_retention_agreements WHERE subscription_id=$1 AND cycle_number=$2', [row.id, number])).rows;
+    if (!agreements.length) return null;
+    const agreement = agreements[0];
+    if (agreements.length !== 1 || agreement.subscription_id !== row.id || agreement.cycle_number !== number
+      || agreement.store_id !== row.store_id || agreement.owner_id !== row.owner_id) conflict();
+    if (retention?.configured !== true || !['ready', 'forCycle', 'createCycleCheckout', 'assertCheckout', 'guardAcceptedCycle']
+      .every(k => typeof retention?.[k] === 'function') || await retention.ready() !== true) {
+      fail('customer_retention_unavailable', 'The accepted next-cycle discount requires its available execution runtime. No baseline checkout or payment is permitted.', 503);
+    }
+    const adjustment = await retention.forCycle(row.id, number, client);
+    const contract = adjustment?.contract, prices = adjustment?.pricing;
+    if (!adjustment || adjustment.acceptanceId !== agreement.id || adjustment.quoteId !== agreement.quote_id
+      || adjustment.intentId !== agreement.intent_id || adjustment.cycleNumber !== number
+      || adjustment.termsHash !== row.terms_hash || adjustment.agreementTermsHash !== agreement.terms_hash
+      || !contract || !sameHash(hash(contract), agreement.terms_hash) || contract.subscriptionId !== row.id
+      || contract.cycleNumber !== number || contract.subscriptionTermsHash !== row.terms_hash
+      || iso(contract.dueAt) !== iso(row.next_renewal_at)
+      || contract.binding?.store_id !== row.store_id || contract.binding.owner_id !== row.owner_id
+      || contract.binding.account_id !== row.account_id || contract.binding.shop_id !== row.shop_id
+      || contract.binding.shop_domain !== row.shop_domain || !prices || !same(prices, contract.totals)
+      || prices.taxMode !== row.terms.taxMode || ['originalGoodsMinor', 'goodsMinor', 'discountMinor', 'shippingMinor', 'priceMinor', 'taxMinor', 'grossMinor']
+        .some(k => typeof prices[k] !== 'string' || !/^(0|[1-9][0-9]{0,15})$/.test(prices[k]) || BigInt(prices[k]) > BigInt(Number.MAX_SAFE_INTEGER))) conflict();
+    return adjustment;
+  }
   async function markReview(row, issue) {
     await pool.query("UPDATE mulch_customer_subscriptions SET state='review',issue=$2,next_renewal_at=NULL,updated_at=clock_timestamp() WHERE id=$1 AND state NOT IN ('canceled','failed','review')", [row.id, issue]);
   }
@@ -705,6 +739,8 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     const state = await load(row.id);
     if (!['active', 'trialing'].includes(state.state) || state.canceled_at) conflict();
     if (time(checkoutRow.expires_at) <= Date.now()) conflict();
+    const agreement = await retentionAgreement(row, savedCycle?.cycle_number);
+    if (agreement ? !retained || !same(agreement, retained.adjustment) : retained) conflict();
     const approved = await review.current(context.row);
     if (!same(approved && Object.fromEntries(Object.keys(snapshot.review).map(k => [k, iso(approved[k])])), snapshot.review)
       || time(approved.expires_at) <= Date.now()) conflict();
@@ -779,7 +815,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     // The concrete creator obtains its own Shopify lock. Never call it while
     // holding a second ownership capability for the same shop.
     const scope = deliveryEnabled() ? await deliveryScope(row, lockClient) : null;
-    const agreement = retention?.configured === true ? await retention.forCycle(row.id, number, lockClient) : null;
+    const agreement = await retentionAgreement(row, number, lockClient);
     if (agreement && scope && await futureDeliveries.hasDelivery({ ...scope, cycleNumber: number }, { client: lockClient })) {
       fail('customer_retention_delivery_conflict', 'A retained discount and a separately accepted delivery total need a combined quote and consent before this cycle can charge.', 409);
     }
@@ -787,6 +823,9 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     const cycleInput = delivery?.input ?? { ...saved.input, requestId: next.id };
     if (row.terms.discountBasisPoints > 0 && typeof shopperCheckout.createWithOffer !== 'function') { await markReview(row, 'renewal_terms_changed'); return projection(await load(row.id)); }
     const retained = agreement ? await retention.createCycleCheckout(row, next, cycleInput) : null;
+    // An accepted agreement may never degrade to an ordinary cart, including
+    // when an injected runtime returns null or a different cycle adjustment.
+    if (agreement && (!retained?.created?.id || !same(retained.adjustment, agreement))) conflict();
     const selectedOffer = row.terms.discountBasisPoints > 0 ? { offerId: row.offer_id, offerVersion: row.offer_version } : null;
     const created = retained?.created ?? (delivery
       ? await shopperCheckout.createForSubscription(row.store_id, cycleInput, { offer: selectedOffer, delivery: delivery.fulfillment })

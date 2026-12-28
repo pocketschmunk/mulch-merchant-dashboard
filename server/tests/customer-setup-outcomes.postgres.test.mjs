@@ -9,8 +9,13 @@ test('setup outcome migration is additive, bounded and write-once in isolated Po
   const url = new URL(process.env.TEST_DATABASE_URL);
   assert.ok(['127.0.0.1', 'localhost'].includes(url.hostname));
   assert.match(url.pathname, /_test$/);
-  const pool = new pg.Pool({ connectionString: url.href, max: 1 });
+  assert.ok(url.port && !url.search && !url.hash);
+  const schema = `setup_outcome_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url.href, max: 1 });
+  let pool;
   try {
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    pool = new pg.Pool({ connectionString: url.href, options: `-c search_path=${schema}`, max: 1 });
     await pool.query('CREATE TABLE mulch_schema_migrations(version integer PRIMARY KEY); CREATE TABLE mulch_customer_setup_intents(id uuid PRIMARY KEY);');
     const sql = await readFile(new URL('../migrations/031_customer_setup_outcomes.sql', import.meta.url), 'utf8');
     await pool.query(sql);
@@ -27,5 +32,8 @@ test('setup outcome migration is additive, bounded and write-once in isolated Po
     assert.equal((await pool.query('SELECT count(*)::int AS count FROM mulch_customer_setup_intents')).rows[0].count, 2);
     assert.equal((await pool.query('SELECT count(*)::int AS count FROM mulch_customer_setup_outcomes')).rows[0].count, 1);
     assert.equal((await pool.query('SELECT version FROM mulch_schema_migrations')).rows[0].version, 31);
-  } finally { await pool.end(); }
+  } finally {
+    if (pool) await pool.end();
+    try { await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); } finally { await admin.end(); }
+  }
 });

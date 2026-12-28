@@ -427,8 +427,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
           pricing: priced.config.offerPricing ?? null, ...totals }) });
     });
   }
-  async function attempt(row) {
-    const found = await pool.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1 AND command_key=$2', [row.store_id, `mulch-checkout-${row.id}`]);
+  async function attempt(row, client = pool) {
+    const found = await client.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1 AND command_key=$2', [row.store_id, `mulch-checkout-${row.id}`]);
     if (found.rows.length > 1) conflict();
     const value = found.rows[0];
     if (value && (value.store_id !== row.store_id || value.order_reference !== `mulch-checkout:${row.id}`
@@ -620,7 +620,21 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       const scopedAuthorization = typeof credential === 'object' ? { ...serverAuthorization,
         verifyBuyer: () => serverAuthorization.verifyBuyer(context) } : serverAuthorization;
       const consentId = await current(context, snapshot, row, {operation,...(saved ? {attemptId:saved.id} : {})});
-      await register(context, snapshot, row, consentId);
+      // A refused fresh token must not occupy the permanent command. Existing
+      // attempts retain their exact command/key and never re-read a consumed token.
+      let tokenProof;
+      if (!saved && typeof credential === 'string') {
+        pin(); tokenProof = await provider.verifyToken(credential, row.account_id, snapshot.cart.billingAddress, context.native.deadline);
+      }
+      // Recheck authority after token/buyer I/O and before sealing, using the same
+      // bounded guard budget as before. Quote/POST guards remain unchanged.
+      const guard = async stage => {
+        const consent = await current(context, snapshot, row, { readCatalog: stage === 'payment-post',operation,
+          ...(repository.paymentAuthorization ? {attemptId:(await attempt(row))?.id} : {}) });
+        if (typeof credential === 'object') await scopedAuthorization.verifyBuyer();
+        return consent;
+      };
+      let guarded = false;
       if (!intent) {
         let savedBuyer;
         if (typeof credential === 'object') {
@@ -638,30 +652,41 @@ export function createShopperCheckout({ pool, models, authority, review, provide
           billingAddress: snapshot.cart.billingAddress, shippingAddress: snapshot.cart.shippingAddress };
         row = await transaction(async client => {
           const locked = (await client.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1 FOR UPDATE', [id])).rows[0];
+          if (!locked || locked.snapshot_ciphertext !== row.snapshot_ciphertext || locked.request_hash !== row.request_hash
+            || locked.capability_hash !== row.capability_hash || iso(locked.capability_expires_at) !== iso(row.capability_expires_at)) conflict();
+          open(locked);
           const hash = mac('engine-command', intent);
           if (locked.engine_input_ciphertext) {
             if (!sameHash(locked.command_hash, hash)) conflict();
+            const original = vault.open(locked.engine_input_ciphertext, `mulch-shopper-command:${id}`);
+            if (!sameHash(mac('engine-command', original), locked.command_hash)) conflict();
             return locked;
           }
+          // A lock wait cannot extend token, cart, capability or owner authority.
+          // Never attach a replacement to an inconsistent historical attempt.
+          if (await attempt(locked, client)) conflict();
+          await guard(); guarded = true;
+          validContext(context);
+          if (Math.min(context.native.deadline, timestamp(context.binding.expiresAt), timestamp(snapshot.review.expires_at),
+            timestamp(locked.expires_at), timestamp(locked.capability_expires_at)) <= Date.now()) expired();
+          if (tokenProof?.expiresAt !== undefined && (!Number.isFinite(timestamp(tokenProof.expiresAt))
+            || timestamp(tokenProof.expiresAt) <= Date.now())) fail('shopper_token_invalid', 'The buyer confirmation token expired before command sealing. No payment was submitted.', 409);
           const encrypted = vault.seal(intent, `mulch-shopper-command:${id}`);
           await client.query('UPDATE mulch_shopper_checkouts SET engine_input_ciphertext=$2,command_hash=$3,updated_at=clock_timestamp() WHERE id=$1', [id, encrypted, hash]);
           return { ...locked, engine_input_ciphertext: encrypted, command_hash: hash };
         });
       }
+      if (!guarded) await guard();
+      await register(context, snapshot, row, consentId);
       saved = await attempt(row);
-      // A consumed token is not read again for a saved attempt; replay uses its exact encrypted command/key.
-      if (!saved && typeof intent.credential === 'string') { pin(); await provider.verifyToken(intent.credential, row.account_id, snapshot.cart.billingAddress, context.native.deadline); }
+      // A concurrent same-command winner may already have submitted or finished.
+      // Recover only that original; do not prepare or POST another payment.
+      if (saved?.payment_id) { await engine(row, snapshot).reconcile(saved.id); return publicState(row); }
+      if (saved && !['quoting', 'prepared', 'unknown', 'submitting'].includes(saved.status)) return publicState(row);
       // Re-read the catalog/product at entry and immediately before POST. Every
       // quote still brackets current owner/account/review/consent/expiry checks.
       // This uses at most 16 scoped native reads, matching checkout authority's
       // bounded query budget rather than disabling its ownership guards.
-      const guard = async stage => {
-        const consent = await current(context, snapshot, row, { readCatalog: stage === 'payment-post',operation,
-          ...(repository.paymentAuthorization ? {attemptId:(await attempt(row))?.id} : {}) });
-        if (typeof credential === 'object') await scopedAuthorization.verifyBuyer();
-        return consent;
-      };
-      await guard();
       await engine(row, snapshot, guard, scopedAuthorization,operation).charge(row.store_id, `mulch-checkout-${id}`, intent, { requestHash: row.command_hash });
       return publicState(row);
     });

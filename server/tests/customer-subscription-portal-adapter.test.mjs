@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID, createHash, createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createCustomerSubscriptionPortalAdapter } from '../src/customer-subscription-portal-adapter.js';
@@ -8,6 +8,8 @@ import { createCustomerPortal, CUSTOMER_PORTAL_POLICY } from '../src/customer-po
 import { fail } from '../src/security.js';
 import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
 import { API_VERSION_DATE } from '../../fee-service/src/whop.js';
+import { Vault } from '../../fee-service/src/vault.js';
+import { snapshotMac, openOrderSnapshot, buildShopperOrderPayload } from '../src/shopper-order-contract.js';
 
 // All records are isolated fixtures. No pg client, credentials, migration runner,
 // native provider, real database, browser or external network is used here.
@@ -17,6 +19,7 @@ const canonical = value => Array.isArray(value) ? value.map(canonical) : value &
 const digest = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 const future = () => new Date(Date.now() + 86400000).toISOString();
 const code = expected => error => error.code === expected;
+const postgresTimestamp = value => typeof value === 'string' ? value.replace(/Z$/, '+00:00') : value;
 
 function fixture() {
   const storeId = randomUUID(), ownerId = randomUUID(), subscriptionId = randomUUID();
@@ -28,9 +31,12 @@ function fixture() {
   const terms = { version: 1, storeId, initialCheckoutId, title: 'Isolated controlled subscription',
     collectionMode: 'mulch-controlled-saved-method', billingPeriodDays: 30, cancelFutureRenewals: true, pauseFutureRenewals: true,
     cadence: 'monthly', maximumCycles: 120, noCatchupCharges: true,
+    variantId:'gid://shopify/ProductVariant/11',quantity:1,catalogUnitMinor:'9500',goodsMinor:'9500',shippingMinor:'500',discountMinor:'0',
+    discountBasisPoints:0,taxMode:'exclusive',shopifyProductId:'gid://shopify/Product/1',
     priceMinor: '10000', grossMinor: '10800', taxMinor: '800', failedPaymentRetries: false };
   const subscription = { id: subscriptionId, store_id: storeId, owner_id: ownerId, customer_subject: customerId,
     account_id: accountId, parent_account_id: MERCHANT_WHOP_PARENT, shop_domain: row.shop_domain, shop_id: account.shop_id,
+    offer_id:randomUUID(),offer_version:1,
     product_id: 'prod_IsolatedPhysicalProduct', member_id: 'mber_IsolatedBuyer', setup_intent_id: 'sint_IsolatedSetup',
     payment_method_id: 'payt_IsolatedCard', provider: 'whop', environment: 'production', api_date: API_VERSION_DATE,
     initial_checkout_id: initialCheckoutId, terms, terms_hash: digest(terms), accepted_at: new Date().toISOString(),
@@ -42,6 +48,47 @@ function fixture() {
     checkout_id: initialCheckoutId, submission_started_at: captured, state: 'paid', payment_id: 'pay_IsolatedPaid', attempt_id: randomUUID(),
     captured_at: captured, capture_status: 'succeeded', captured_gross_minor: '10800', captured_tax_minor: '800',
     expected_fee_minor: '302', captured_fee_minor: '302', reconcile_count: 0 }];
+  const vault = new Vault('81'.repeat(32)), key = vault.key.toString('hex');
+  const binding = {storeId,ownerId,accountId,shopId:account.shop_id,shopDomain:row.shop_domain,parentAccountId:MERCHANT_WHOP_PARENT};
+  const address = {country:'US',state:'CA',postal_code:'94105',city:'Test City',line1:'ISOLATED SHIPPING ADDRESS'};
+  const originalInput = {requestId:randomUUID(),items:[{variantId:terms.variantId,quantity:1}],
+    billing:{email:'isolated@example.test',name:'Isolated Test Buyer',address:clone(address)},shippingAddress:clone(address)};
+  subscription.snapshot_ciphertext = vault.seal({input:originalInput,binding}, `mulch-customer-subscription:${subscriptionId}`);
+  const checkouts = new Map(), attempts = new Map(), orders = new Map(), snapshots = new Map();
+  const retention = new Map(), deliveries = new Map(), deliveryConsents = new Map();
+  const feeStore = {id:storeId,merchant_id:ownerId,account_id:accountId,product_id:subscription.product_id,shop_domain:row.shop_domain};
+  function prove(cycle, {prices=terms,shippingAddress=originalInput.shippingAddress,offerPricing,delivery,shipping}={}) {
+    const id = cycle.checkout_id, reviewId = randomUUID(), shippingId = shipping?.id ?? randomUUID();
+    const input = {...clone(originalInput),requestId:cycle.cycle_number ? cycle.id : originalInput.requestId,shippingAddress:clone(shippingAddress)};
+    const review = {id:reviewId,store_id:storeId,owner_id:ownerId,account_id:accountId,shop_id:account.shop_id,shop_domain:row.shop_domain,
+      product_id:subscription.product_id,tax_mode:terms.taxMode,allowed_variants:[terms.variantId],shipping_resource_id:shippingId,shipping_version:1};
+    const config = {shipping:shipping ?? {id:shippingId,version:1,status:'configured',config:{currency:'usd',zones:[{country:'US',rateMinor:prices.shippingMinor,freeOverMinor:'0'}]}},
+      ...(offerPricing ? {offerPricing}:{}),...(delivery ? {delivery}:{})};
+    const catalog = {shop:{id:account.shop_id,domain:row.shop_domain,currency:'USD',taxesIncluded:terms.taxMode==='inclusive',taxShipping:true},
+      items:clone(input.items),variants:[{id:terms.variantId,productId:terms.shopifyProductId,priceMinor:terms.catalogUnitMinor}]};
+    const cart = {id,storeId,ownerId,accountId,shopId:account.shop_id,shopDomain:row.shop_domain,parentAccountId:MERCHANT_WHOP_PARENT,
+      productId:subscription.product_id,reviewId,currency:'usd',priceMinor:prices.priceMinor,grossMinor:prices.grossMinor,taxMinor:prices.taxMinor,
+      overrideTaxType:terms.taxMode,expiresAt:future(),billingAddress:input.billing.address,shippingAddress:input.shippingAddress};
+    const snapshot = {input,binding:clone(binding),catalog,review,config,cart};
+    const checkout = {id,store_id:storeId,owner_id:ownerId,account_id:accountId,shop_id:account.shop_id,product_id:subscription.product_id,
+      provider:'whop',environment:'production',parent_account_id:MERCHANT_WHOP_PARENT,api_date:API_VERSION_DATE,payload_version:1,
+      request_id:input.requestId,review_id:reviewId,tax_mode:terms.taxMode,price_minor:cart.priceMinor,gross_minor:cart.grossMinor,tax_minor:cart.taxMinor,
+      command_hash:'3'.repeat(64),expires_at:cart.expiresAt};
+    for (const domain of ['binding','review','catalog','config']) checkout[domain==='catalog' ? 'cart_hash':`${domain}_hash`] = snapshotMac(key,domain,snapshot[domain]);
+    checkout.snapshot_ciphertext = vault.seal(snapshot,`mulch-shopper-snapshot:${id}`);
+    const attempt = {id:cycle.attempt_id,store_id:storeId,command_key:`mulch-checkout-${id}`,order_reference:`mulch-checkout:${id}`,
+      request_hash:checkout.command_hash,quote_id:`pq_Isolated${cycle.cycle_number}`,payment_id:cycle.payment_id,status:'succeeded',issue:null,
+      counted_at:cycle.captured_at,gross_minor:prices.grossMinor,tax_minor:prices.taxMinor,
+      fee_minor:cycle.expected_fee_minor,actual_fee_minor:cycle.captured_fee_minor,refunded_minor:'0'};
+    const payload = buildShopperOrderPayload(checkout,attempt,openOrderSnapshot(checkout,key));
+    const order = {checkout_id:id,attempt_id:attempt.id,payment_id:attempt.payment_id,store_id:storeId,owner_id:ownerId,account_id:accountId,
+      shop_id:account.shop_id,shop_domain:row.shop_domain,state:'recorded',issue:null,recorded_at:cycle.captured_at,
+      shopify_order_id:`gid://shopify/Order/${cycle.cycle_number+2001}`,checkout_tag:`mulch-checkout-${id}`,
+      payload_hash:createHmac('sha256',vault.key).update('mulch-shopper-order-v1\0').update(JSON.stringify(payload)).digest('hex')};
+    checkouts.set(id,checkout); attempts.set(attempt.id,attempt); orders.set(id,order); snapshots.set(id,snapshot);
+    return {checkout,attempt,order,snapshot};
+  }
+  prove(cycles[0]);
   const log = [], held = new Set(), receipts = new Map();
   let paid = true, accounts = [account], ignoreUpdate = false, afterCommit = null, beforeCommit = null,
     modelHook = null, connectionId = 0, schemaInstalled = true, ignoreReceipt = false, observedAt = null;
@@ -91,6 +138,27 @@ function fixture() {
       assert.match(q, /store_id=\$1 AND customer_subject=\$2 AND owner_id=\$3 AND account_id=\$4/);
       rows = [...subscriptions.values()].filter(s => s.store_id === params[0] && s.customer_subject === params[1]
         && s.owner_id === params[2] && s.account_id === params[3] && (!q.includes('AND id=$5') || s.id === params[4]));
+    } else if (q.startsWith('SELECT * FROM mulch_shopper_checkouts WHERE id=$1')) {
+      rows = checkouts.has(params[0]) ? [checkouts.get(params[0])] : [];
+    } else if (q.startsWith("SELECT to_regclass('mulch_customer_retention_consumptions')")) {
+      rows = [{retention:'mulch_customer_retention_consumptions',delivery:'mulch_customer_delivery_consumptions'}];
+    } else if (q.includes('FROM mulch_customer_retention_agreements a')) {
+      assert.match(q, /LEFT JOIN mulch_customer_retention_consumptions x ON x.agreement_id=a.id/);
+      rows = retention.has(params[1]) ? [retention.get(params[1])] : [];
+    } else if (q.includes('FROM mulch_customer_delivery_consumptions x')) {
+      rows = deliveries.has(params[1]) ? [deliveries.get(params[1])] : [];
+    } else if (q.includes('FROM mulch_customer_delivery_proposals p')) {
+      rows = deliveryConsents.has(params[0]) ? [deliveryConsents.get(params[0])] : [];
+    } else if (q.startsWith('SELECT c.id AS cycle_id,')) {
+      assert.match(q, /a.store_id=\$2::text AND a.payment_id=c.payment_id/);
+      assert.match(q, /a.command_key='mulch-checkout-' \|\| c.checkout_id::text/);
+      assert.match(q, /a.order_reference='mulch-checkout:' \|\| c.checkout_id::text/);
+      assert.match(q, /'gross_minor',a.gross_minor::text/);
+      assert.match(q, /LEFT JOIN mulch_shopper_orders o ON o.checkout_id=c.checkout_id/);
+      rows=cycles.filter(c=>c.subscription_id===params[0] && c.state==='paid').map(c=>({cycle_id:c.id,
+        checkout_proof:checkouts.has(c.checkout_id) ? {...checkouts.get(c.checkout_id),expires_at:postgresTimestamp(checkouts.get(c.checkout_id).expires_at)} : undefined,
+        attempt_proof:attempts.has(c.attempt_id) ? {...attempts.get(c.attempt_id),counted_at:postgresTimestamp(attempts.get(c.attempt_id).counted_at)} : undefined,
+        order_proof:orders.get(c.checkout_id),fee_store_proof:feeStore}));
     } else if (q.startsWith('SELECT c.*,a.counted_at AS captured_at')) {
       assert.match(q, /a.store_id=\$2::text AND a.payment_id=c.payment_id/);
       assert.match(q, /a.command_key='mulch-checkout-' \|\| c.checkout_id::text/);
@@ -128,10 +196,11 @@ function fixture() {
     return client;
   } };
   const scope = { row: clone(row), storeId, customerId, accountId, subscriptionId };
-  const adapter = createCustomerSubscriptionPortalAdapter({ pool, models, env: {} });
+  const adapter = createCustomerSubscriptionPortalAdapter({ pool, models, env: {}, deliveryVault:vault });
   const action = (type = 'cancel') => { const actionId = randomUUID(); return { ...scope, actionId, idempotencyKey: actionId,
     ...(type === 'cancel' ? { cancelAtPeriodEnd: true } : {}) }; };
   return { adapter, pool, models, scope, row, account, subscription, subscriptions, cycles, log, held, receipts, action,
+    vault,key,originalInput,binding,checkouts,attempts,orders,snapshots,feeStore,prove,retention,deliveries,deliveryConsents,
     setPaid(value) { paid = value; }, setAccounts(value) { accounts = value; }, ignoreUpdate(value = true) { ignoreUpdate = value; },
     onCommit(hook) { afterCommit = hook; }, beforeCommit(hook) { beforeCommit = hook; }, onModel(hook) { modelHook = hook; },
     setNow(value) { observedAt = value; }, setSchema(value) { schemaInstalled = value; }, ignoreReceipt(value = true) { ignoreReceipt = value; } };
@@ -338,7 +407,7 @@ test('lost commit response reconciles only the exact durable action receipt acro
   const result = await f.adapter.reconcileAction({ ...input, type: 'pause' });
   assert.equal(result.subscription.paused, true);
   for (const type of ['cancel', 'resume', 'delivery']) assert.equal(await f.adapter.reconcileAction({ ...input, type }), null);
-  const restarted = createCustomerSubscriptionPortalAdapter({ pool: f.pool, models: f.models });
+  const restarted = createCustomerSubscriptionPortalAdapter({ pool: f.pool, models: f.models, deliveryVault:f.vault });
   assert.deepEqual(await restarted.reconcileAction({ ...input, type: 'pause' }), result);
   assert.ok(f.log.slice(before).every(entry => !entry.sql || entry.sql.startsWith('SELECT')));
   assert.equal(writes(f).length, 1);
@@ -383,7 +452,7 @@ async function withPortal(work, customerAuth) {
   } };
   let portal;
   const restart = () => { portal = createCustomerPortal({ pool, models: f.models, env: { APP_ORIGIN: origin },
-    subscriptionAdapter: createCustomerSubscriptionPortalAdapter({ pool, models: f.models }), repository,
+    subscriptionAdapter: createCustomerSubscriptionPortalAdapter({ pool, models: f.models, deliveryVault:f.vault }), repository,
     customerAuth: customerAuth?.(f) }); };
   restart();
   const server = createServer(async (req, res) => {
@@ -477,6 +546,7 @@ function anchored(f, elapsedDays = 95) {
   f.cycles[0].captured_at = new Date(anchor).toISOString();
   f.cycles[0].due_at = new Date(anchor - 2 * DAY).toISOString();
   f.setNow(new Date(anchor + elapsedDays * DAY).toISOString());
+  f.prove(f.cycles[0]);
   return anchor;
 }
 
@@ -500,6 +570,7 @@ test('resume restores only the local schedule at the next future original paid c
 test('resume accepts an exactly reconciled zero-rounded fee without changing the paid cycle', async () => {
   const f = paused(fixture()), anchor = anchored(f);
   f.cycles[0].expected_fee_minor = '0'; f.cycles[0].captured_fee_minor = '0';
+  f.prove(f.cycles[0]);
   const before = clone(f.cycles);
   assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, true);
   const result = await f.adapter.resume(f.action('resume'));
@@ -530,6 +601,7 @@ test('resume after a paid renewal uses immutable original due_at, not a late cap
     f.cycles.push({ ...clone(f.cycles[0]), id: randomUUID(), cycle_number: 1, checkout_id: randomUUID(), attempt_id: randomUUID(),
       payment_id: 'pay_IsolatedRenewal', due_at: new Date(anchor + dueDays * DAY).toISOString(),
       captured_at: new Date(anchor + (dueDays + 2) * DAY).toISOString() });
+    f.prove(f.cycles[1]);
     const before = clone(f.cycles); await f.adapter.resume(f.action('resume'));
     assert.equal(f.subscription.next_renewal_at, new Date(anchor + 120 * DAY).toISOString());
     assert.equal(f.subscription.current_cycle, 1); assert.deepEqual(f.cycles, before);
@@ -685,7 +757,7 @@ test('lost commit for each action reconciles its committed receipt and a same-ID
     const f = type === 'resume' ? paused(fixture()) : fixture(), input = f.action(type);
     f.onCommit(() => { throw Error('Isolated transaction outcome unknown'); });
     await assert.rejects(() => f.adapter[method](input));
-    const restarted = createCustomerSubscriptionPortalAdapter({ pool: f.pool, models: f.models });
+    const restarted = createCustomerSubscriptionPortalAdapter({ pool: f.pool, models: f.models, deliveryVault:f.vault });
     const result = await restarted.reconcileAction({ ...input, type });
     assert.equal(result.actionId, input.actionId); assert.equal(result.verified, true);
     f.onCommit(null); assert.deepEqual(await restarted[method](input), result);
@@ -781,10 +853,10 @@ test('same action UUID cannot mutate another valid owned subscription under a di
 
 function trialFixture() {
   const f = fixture(), s = f.subscription;
-  s.terms.trialDays = 7; s.terms_hash = digest(s.terms); s.state = 'trialing';
+  s.terms.trialDays = 7; s.terms.trialChargeMinor = '0'; s.terms.trialCreatesOrder = false; s.terms_hash = digest(s.terms); s.state = 'trialing';
   s.trial_ends_at = new Date(Date.parse(s.accepted_at) + 7 * 86400000).toISOString(); s.next_renewal_at = s.trial_ends_at;
   f.cycles.splice(0, f.cycles.length, { id: randomUUID(), subscription_id: s.id, cycle_number: 0, due_at: s.accepted_at,
-    state: 'trial', checkout_id: null, payment_id: null, attempt_id: null, submission_started_at: null });
+    state: 'trial', checkout_id: null, payment_id: null, attempt_id: null, submission_started_at: null, reconcile_count:0 });
   return f;
 }
 test('trial portal reads, cancellation and pause never create a paid cycle or alter trial terms', async () => {
@@ -811,4 +883,168 @@ test('expired or money-bound trial receipts cannot restart a trial or generate c
     assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume, false);
     await assert.rejects(f.adapter.resume(f.action('resume')), code('portal_action_unsupported'));
   }
+});
+
+// D3/D4 regressions are encrypted, synthetic, direct-adapter tests only. They
+// establish offline consistency, never native success or payment authorization.
+function paidCycle(f, number, due, prices=f.subscription.terms) {
+  const cycle = {id:randomUUID(),subscription_id:f.subscription.id,cycle_number:number,due_at:new Date(due).toISOString(),
+    checkout_id:randomUUID(),attempt_id:randomUUID(),payment_id:`pay_IsolatedCycle${number}`,state:'paid',
+    submission_started_at:new Date(due).toISOString(),captured_at:new Date(due+60000).toISOString(),capture_status:'succeeded',
+    captured_gross_minor:prices.grossMinor,captured_tax_minor:prices.taxMinor,expected_fee_minor:'200',captured_fee_minor:'200',reconcile_count:0};
+  f.cycles.push(cycle); f.subscription.current_cycle=number; f.prove(cycle,{prices}); return cycle;
+}
+function paidTrial(f, elapsedDays=95) {
+  const accepted = Date.parse('2026-01-01T12:34:56.789Z'), end=accepted+7*DAY;
+  f.subscription.accepted_at=new Date(accepted).toISOString(); f.subscription.trial_ends_at=new Date(end).toISOString();
+  f.cycles[0].due_at=f.subscription.accepted_at; paused(f); f.setNow(new Date(end+elapsedDays*DAY).toISOString());
+  return end;
+}
+function retainedCycle(f, due, number=1, {unchangedTotal=false}={}) {
+  const s=f.subscription, prices={originalGoodsMinor:'9500',goodsMinor:'7600',discountMinor:'1900',shippingMinor:unchangedTotal?'2400':'500',
+    priceMinor:unchangedTotal?'10000':'8100',taxMinor:unchangedTotal?'800':'648',grossMinor:unchangedTotal?'10800':'8748',taxMode:'exclusive'};
+  const cycle=paidCycle(f,number,due), agreementId=randomUUID(), quoteId=randomUUID(), offerId=randomUUID(), publicationId=randomUUID(),intentId=randomUUID();
+  cycle.captured_gross_minor=prices.grossMinor;cycle.captured_tax_minor=prices.taxMinor;
+  const resourceConfig={retentionDiscountPercent:20}, consentHash='a'.repeat(64);
+  const pricing={kind:'cancel-flow',offerId,offerVersion:2,publicationId,productId:s.terms.shopifyProductId,basisPoints:2000,
+    retentionAgreementId:agreementId,retentionQuoteId:quoteId,retentionTermsHash:'f'.repeat(64),subscriptionId:s.id,cycleNumber:number,
+    resourceConfig,originalGoodsMinor:prices.originalGoodsMinor,goodsMinor:prices.goodsMinor,discountMinor:prices.discountMinor};
+  const proof=f.prove(cycle,{prices,offerPricing:pricing});
+  const scope={store_id:s.store_id,owner_id:s.owner_id,account_id:s.account_id,shop_id:s.shop_id,shop_domain:s.shop_domain};
+  const contract={subscriptionId:s.id,cycleNumber:number,subscriptionTermsHash:s.terms_hash,binding:scope,dueAt:cycle.due_at,
+    offerId,offerVersion:2,publicationId,basisPoints:2000,discountPercent:20,resourceConfig,
+    inputHash:digest({...proof.snapshot.input,requestId:null}),shipping:proof.snapshot.config.shipping,totals:prices};
+  const termsHash=digest(contract); pricing.retentionTermsHash=termsHash;
+  const final=f.prove(cycle,{prices,offerPricing:pricing,shipping:contract.shipping});
+  const quote={id:quoteId,intent_id:intentId,publication_id:publicationId,offer_id:offerId,offer_version:2,...scope,
+    subscription_id:s.id,cycle_number:number,subscription_terms_hash:s.terms_hash,terms_hash:termsHash,basis_points:2000,discount_percent:20,
+    due_at:cycle.due_at,expires_at:new Date(due-60000).toISOString(),proof_ciphertext:f.vault.seal({contract},`mulch-retention-quote:${quoteId}`)};
+  const agreement={id:agreementId,quote_id:quoteId,intent_id:intentId,store_id:s.store_id,owner_id:s.owner_id,subscription_id:s.id,
+    cycle_number:number,terms_hash:termsHash,consent_hash:consentHash,accepted_at:new Date(due-120000).toISOString()};
+  const acceptance={id:agreementId,kind:'retention',...scope,source_id:intentId,publication_id:publicationId,offer_id:offerId,offer_version:2,
+    consent_hash:consentHash,submission_started_at:agreement.accepted_at,accepted_at:agreement.accepted_at};
+  const consumption={agreement_id:agreementId,store_id:s.store_id,owner_id:s.owner_id,subscription_id:s.id,cycle_number:number,
+    cycle_id:cycle.id,checkout_id:cycle.checkout_id,snapshot_config_hash:final.checkout.config_hash,consumed_at:cycle.due_at};
+  f.retention.set(number,{consumption,agreement,quote,acceptance}); return {cycle,prices,contract,consumption,agreement,quote,acceptance,proof:final};
+}
+function deliveryCycle(f,due,{unchangedTotal=false,number=1,dateOnly=false}={}) {
+  const s=f.subscription, prices={currency:'usd',goodsMinor:s.terms.goodsMinor,shippingMinor:dateOnly?'500':'600',
+    priceMinor:dateOnly?'10000':'10100',taxMinor:dateOnly?'800':unchangedTotal?'700':'808',
+    grossMinor:unchangedTotal||dateOnly?'10800':'10908',taxMode:s.terms.taxMode,addedBuyerFeeMinor:'0'};
+  const cycle=paidCycle(f,number,due), deliveryId=randomUUID(),consumptionId=randomUUID(),proposalId=randomUUID(),actionId=randomUUID();
+  cycle.captured_gross_minor=prices.grossMinor;cycle.captured_tax_minor=prices.taxMinor;
+  const address={...f.originalInput.shippingAddress,...(!dateOnly ? {line1:'ISOLATED ACCEPTED NEW ADDRESS'}:{})};
+  const payload={address,prices,...(!dateOnly ? {proposalId}:{})};
+  const deliveryAt=new Date(due+7*DAY).toISOString(),deliveryVersion=4;
+  const delivery={subscriptionId:s.id,cycleNumber:number,deliveryId,deliveryVersion,requestedDeliveryAt:deliveryAt};
+  const proof=f.prove(cycle,{prices,shippingAddress:address,delivery});
+  const scope={store_id:s.store_id,owner_id:s.owner_id,account_id:s.account_id,customer_subject:s.customer_subject};
+  const cipher=f.vault.seal(payload,`mulch-customer-portal-delivery:${deliveryId}`);
+  const consumption={id:consumptionId,...scope,subscription_id:s.id,cycle_id:cycle.id,cycle_number:number,delivery_id:deliveryId,
+    delivery_version:deliveryVersion,delivery_at:deliveryAt,address_ciphertext:cipher,prices,created_at:cycle.due_at};
+  const checkout_link={consumption_id:consumptionId,checkout_id:cycle.checkout_id,...scope,
+    snapshot_hash:snapshotMac(f.key,'delivery-checkout',openOrderSnapshot(proof.checkout,f.key))};
+  const delivery_order={consumption_id:consumptionId,checkout_id:cycle.checkout_id,...scope,shopify_order_id:proof.order.shopify_order_id,payload_hash:proof.order.payload_hash};
+  f.deliveries.set(number,{consumption,checkout_link,delivery_order});
+  if (dateOnly) return {cycle,prices,consumption,checkout_link,delivery_order,proof};
+  const proposal={id:proposalId,...scope,subscription_id:s.id,delivery_id:deliveryId,expected_version:1,prices,input_hash:'b'.repeat(64),
+    quote_hash:'c'.repeat(64),expires_at:new Date(due-60000).toISOString(),address_ciphertext:cipher};
+  proposal.proposal_hash=digest({id:proposalId,inputHash:proposal.input_hash,prices,quoteHash:proposal.quote_hash,expiresAt:proposal.expires_at});
+  proposal.quote_ciphertext=f.vault.seal({quote:{...prices,quoteHash:proposal.quote_hash,nativeQuoteVerified:true,chargePerformed:false},
+    input:{...f.originalInput,shippingAddress:address},binding:f.binding},`mulch-customer-delivery-proposal:${proposalId}`);
+  const acceptance={action_id:actionId,proposal_id:proposalId,...scope,subscription_id:s.id,delivery_id:deliveryId,expected_version:1,
+    accepted_total_minor:prices.grossMinor,accepted_quote_hash:proposal.proposal_hash,created_at:new Date(due-120000).toISOString()};
+  acceptance.input_hash=digest({verified:true,storeId:s.store_id,customerId:s.customer_subject,accountId:s.account_id,ownerId:s.owner_id,
+    subscriptionId:s.id,deliveryId,actionId,proposalId,expectedVersion:1,accepted:true,onlyFuture:true,
+    acceptedTotalMinor:acceptance.accepted_total_minor,acceptedQuoteHash:acceptance.accepted_quote_hash});
+  const result={verified:true,storeId:s.store_id,accountId:s.account_id,customerId:s.customer_subject,actionId,
+    delivery:{id:deliveryId,subscriptionId:s.id,version:2},acceptedPrices:prices,
+    acceptance:{proposalId,acceptedTotalMinor:prices.grossMinor,acceptedQuoteHash:proposal.proposal_hash}};
+  const receipt={action_id:actionId,...scope,subscription_id:s.id,delivery_id:deliveryId,input_hash:acceptance.input_hash,
+    result_hash:digest(result),result_ciphertext:f.vault.seal(result,`mulch-customer-portal-delivery-receipt:${actionId}`),committed_at:acceptance.created_at};
+  f.deliveryConsents.set(proposalId,{proposal,acceptance,receipt});
+  return {cycle,prices,consumption,checkout_link,delivery_order,proposal,acceptance,receipt,proof};
+}
+const assertResumeOnly = async (f,expectedAt) => {
+  const before=immutable(f.subscription), cycles=clone(f.cycles), checkouts=clone([...f.checkouts]),attempts=clone([...f.attempts]),orders=clone([...f.orders]);
+  assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume,true);
+  await f.adapter.resume(f.action('resume')); assert.equal(f.subscription.next_renewal_at,new Date(expectedAt).toISOString());
+  assert.deepEqual(immutable(f.subscription),before);assert.deepEqual(f.cycles,cycles);assert.deepEqual([...f.checkouts],checkouts);
+  assert.deepEqual([...f.attempts],attempts);assert.deepEqual([...f.orders],orders);assert.equal(writes(f).length,1);
+  assert.equal(f.log.filter(e=>e.sql?.startsWith('INSERT')).length,1);
+};
+const assertResumeDenied = async f => {
+  const before=clone(f.subscription),cycles=clone(f.cycles);
+  assert.equal((await f.adapter.getSubscription(f.scope)).capabilities.resume,false);
+  await assert.rejects(()=>f.adapter.resume(f.action('resume')),code('portal_action_unsupported'));
+  assert.deepEqual(f.subscriptions.get(f.subscription.id),before);assert.deepEqual(f.cycles,cycles);
+  assert.equal(writes(f).length,0);assert.equal(f.receipts.size,0);
+};
+
+test('D3 paid post-trial first and later cycles resume on the original trial-end cadence, never late capture',async()=>{
+  for (const later of [false,true]) {
+    const f=trialFixture(), end=paidTrial(f);paidCycle(f,1,end);
+    if(later)paidCycle(f,2,end+60*DAY);
+    await assertResumeOnly(f,end+120*DAY);assert.equal(f.cycles[0].state,'trial');assert.equal(f.cycles[0].checkout_id,null);
+  }
+});
+test('D3 forged or missing trial-zero and paid post-trial proof, expired unpaid trials and canceled histories refuse resume',async()=>{
+  for(const mutate of [f=>f.cycles.shift(),f=>f.cycles[0].payment_id='pay_ForbiddenTrial',f=>f.cycles[0].reconcile_count=1,
+    f=>f.cycles[0].due_at=new Date(Date.parse(f.subscription.accepted_at)+1).toISOString(),f=>f.cycles[1].state='unknown',
+    f=>f.orders.delete(f.cycles[1].checkout_id),f=>f.attempts.get(f.cycles[1].attempt_id).payment_id='pay_Foreign',
+    f=>f.subscription.canceled_at=f.subscription.accepted_at]) {
+    const f=trialFixture(),end=paidTrial(f);paidCycle(f,1,end);mutate(f);await assertResumeDenied(f);
+  }
+  const f=paused(trialFixture());f.setNow(f.subscription.trial_ends_at);await assertResumeDenied(f);
+});
+test('D4 retained and restored histories resume immediately and after restoration, including paid post-trial',async()=>{
+  for(const trial of [false,true]) for(const restored of [false,true]) for(const unchangedTotal of [false,true]) {
+    const f=trial?trialFixture():paused(fixture()), anchor=trial?paidTrial(f):anchored(f),due=anchor+(trial?0:30*DAY);
+    retainedCycle(f,due,1,{unchangedTotal});if(restored)paidCycle(f,2,anchor+60*DAY);
+    await assertResumeOnly(f,anchor+120*DAY);
+  }
+});
+test('D4 delivery-adjusted and restored histories require accepted immutable overlay even when total is unchanged',async()=>{
+  for(const unchangedTotal of [false,true]) for(const restored of [false,true]) {
+    const f=paused(fixture()),anchor=anchored(f);deliveryCycle(f,anchor+30*DAY,{unchangedTotal});
+    if(restored)paidCycle(f,2,anchor+60*DAY);await assertResumeOnly(f,anchor+120*DAY);
+  }
+  const f=paused(fixture()),anchor=anchored(f);deliveryCycle(f,anchor+30*DAY,{dateOnly:true});await assertResumeOnly(f,anchor+120*DAY);
+});
+test('D4 every historical retained cycle requires exact consent, consumed checkout, original terms, collected fee and recorded order',async()=>{
+  const mutations=[(f,r)=>r.consumption.checkout_id=randomUUID(),(f,r)=>r.consumption.snapshot_config_hash='0'.repeat(64),
+    (f,r)=>r.agreement.consent_hash='0'.repeat(64),(f,r)=>r.quote.subscription_terms_hash='0'.repeat(64),
+    (f,r)=>r.acceptance.account_id='biz_Foreign',(f,r)=>r.quote.proof_ciphertext='broken',
+    (f,r)=>f.retention.get(1).consumption=null,
+    (f,r)=>r.proof.attempt.actual_fee_minor='199',(f,r)=>r.proof.attempt.request_hash='0'.repeat(64),
+    (f,r)=>r.proof.order.payment_id='pay_Foreign',(f,r)=>r.proof.order.payload_hash='0'.repeat(64),
+    (f,r)=>f.orders.delete(r.cycle.checkout_id),(f,r)=>f.attempts.delete(r.cycle.attempt_id),
+    (f,r)=>f.checkouts.delete(r.cycle.checkout_id),(f,r)=>f.retention.clear()];
+  for(const mutate of mutations) {
+    const f=paused(fixture()),anchor=anchored(f),r=retainedCycle(f,anchor+30*DAY);paidCycle(f,2,anchor+60*DAY);
+    mutate(f,r);await assertResumeDenied(f);
+  }
+});
+test('D4 delivery history rejects forged/missing acceptance, snapshot, consumption and order after restoration including unchanged totals',async()=>{
+  for(const unchangedTotal of [false,true]) for(const mutate of [
+    (f,d)=>f.deliveryConsents.clear(),(f,d)=>d.acceptance.accepted_total_minor='1',
+    (f,d)=>d.acceptance.accepted_quote_hash='0'.repeat(64),(f,d)=>d.acceptance.input_hash='0'.repeat(64),
+    (f,d)=>d.proposal.quote_ciphertext='broken',(f,d)=>d.receipt.result_hash='0'.repeat(64),
+    (f,d)=>d.consumption.customer_subject='user_Foreign',(f,d)=>d.checkout_link.snapshot_hash='0'.repeat(64),
+    (f,d)=>d.delivery_order.shopify_order_id='gid://shopify/Order/999',
+    (f,d)=>f.deliveries.clear(),(f,d)=>d.proof.order.state='unknown']) {
+    const f=paused(fixture()),anchor=anchored(f),d=deliveryCycle(f,anchor+30*DAY,{unchangedTotal});paidCycle(f,2,anchor+60*DAY);
+    mutate(f,d);await assertResumeDenied(f);
+  }
+});
+test('D4 baseline-looking and status-only histories cannot bypass original checkout, exact capture identity or accepted overlay proof',async()=>{
+  for(const mutate of [f=>f.subscription.snapshot_ciphertext='broken',f=>f.checkouts.get(f.subscription.initial_checkout_id).config_hash='0'.repeat(64),
+    f=>f.feeStore.account_id='biz_Foreign',f=>f.attempts.get(f.cycles[0].attempt_id).counted_at=null,
+    f=>f.attempts.get(f.cycles[0].attempt_id).store_id=randomUUID(),f=>f.orders.get(f.cycles[0].checkout_id).attempt_id=randomUUID(),
+    f=>f.orders.get(f.cycles[0].checkout_id).recorded_at=null]) {
+    const f=paused(fixture());anchored(f);mutate(f);await assertResumeDenied(f);
+  }
+  const f=paused(fixture()),anchor=anchored(f),r=retainedCycle(f,anchor+30*DAY);
+  f.prove(r.cycle);r.cycle.captured_gross_minor=f.subscription.terms.grossMinor;r.cycle.captured_tax_minor=f.subscription.terms.taxMinor;
+  await assertResumeDenied(f);
 });

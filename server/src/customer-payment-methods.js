@@ -106,7 +106,7 @@ export function createCustomerPaymentMethods({ pool, vault, fetcher = globalThis
   }
   function dto(row) {
     let data = {};
-    if (row.result_ciphertext) {
+    if (row.state === 'requires_action' && row.result_ciphertext) {
       try { data = vault.open(row.result_ciphertext, `mulch-customer-method-result:${row.id}`); } catch { unavailable(); }
     }
     return { setupId: row.id, state: row.state, nativeVerified: row.state === 'succeeded', version: row.state === 'succeeded' ? row.base_version + 1 : row.base_version,
@@ -135,6 +135,13 @@ export function createCustomerPaymentMethods({ pool, vault, fetcher = globalThis
       || (native.status === 'succeeded' && !id(native.payment_method_id, 'payt'))) unavailable();
     if (native.client_secret != null && (typeof native.client_secret !== 'string' || native.client_secret.length > 4096
       || !native.client_secret.startsWith(`${native.id}_secret_`) || !/^[\x21-\x7e]+$/.test(native.client_secret))) unavailable();
+  }
+  // Call only after full native identity proof and the buyer/session recheck.
+  // A missing or rotated action secret replaces the previous evidence; never
+  // retain a creation secret for processing or a terminal native outcome.
+  function actionCiphertext(native, row) {
+    return native.status === 'requires_action' && typeof native.client_secret === 'string'
+      ? vault.seal({ clientSecret: native.client_secret }, `mulch-customer-method-result:${row.id}`) : null;
   }
   function grant(subscription, binding) {
     if (binding?.originalHash !== customerPaymentMethodIdentityHash(subscription) || !Number.isSafeInteger(binding.version) || binding.version < 0
@@ -177,7 +184,7 @@ export function createCustomerPaymentMethods({ pool, vault, fetcher = globalThis
       // Even a POST saying succeeded is only creation evidence. Always require GET.
       const result = (await pool.query(`UPDATE ${INTENTS} SET native_id=$2,state=$3,result_ciphertext=$4,updated_at=clock_timestamp()
         WHERE id=$1 AND state='submitting' RETURNING *`, [row.id, native.id, native.status === 'canceled' ? 'canceled' : native.status === 'requires_action' ? 'requires_action' : 'processing',
-        vault.seal({ clientSecret: native.client_secret }, `mulch-customer-method-result:${row.id}`)])).rows[0];
+        actionCiphertext(native, row)])).rows[0];
       if (!result) unavailable(); return dto(result);
     } catch {
       const result = (await pool.query(`UPDATE ${INTENTS} SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting' RETURNING *`, [row.id])).rows[0];
@@ -195,8 +202,11 @@ export function createCustomerPaymentMethods({ pool, vault, fetcher = globalThis
     const data = open(row, 'intent'); await recheck();
     const native = await transport(`/setup_intents/${row.native_id}`, token); proof(native, row, data); await recheck();
     if (native.status !== 'succeeded') {
-      const result = (await pool.query(`UPDATE ${INTENTS} SET state=$2,updated_at=clock_timestamp() WHERE id=$1 AND state NOT IN ('succeeded','canceled','conflict') RETURNING *`, [row.id, native.status])).rows[0];
-      return dto(result || row);
+      const result = (await pool.query(`UPDATE ${INTENTS} SET state=$2,result_ciphertext=$3,updated_at=clock_timestamp()
+        WHERE id=$1 AND state NOT IN ('succeeded','canceled','conflict') RETURNING *`, [row.id, native.status, actionCiphertext(native, row)])).rows[0];
+      // A concurrent terminal commit wins; do not return this read's stale action.
+      const latest = result || (await pool.query(`SELECT * FROM ${INTENTS} WHERE id=$1`, [row.id])).rows[0];
+      if (!latest) unavailable(); return dto(latest);
     }
     return tx(subscription.id, async client => {
       await recheck(); const saved = await current(client, subscription);
@@ -205,7 +215,7 @@ export function createCustomerPaymentMethods({ pool, vault, fetcher = globalThis
       const method = await lookupRenewalMethod(saved, { client });
       if (method.version !== locked.base_version || method.paymentMethodId !== data.binding.oldPaymentMethodId || method.setupIntentId !== data.binding.oldSetupIntentId
         || native.payment_method_id === method.paymentMethodId) {
-        const changed = (await client.query(`UPDATE ${INTENTS} SET state='conflict',updated_at=clock_timestamp() WHERE id=$1 RETURNING *`, [row.id])).rows[0];
+        const changed = (await client.query(`UPDATE ${INTENTS} SET state='conflict',result_ciphertext=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *`, [row.id])).rows[0];
         return dto(changed);
       }
       const receiptId = randomUUID(), result = { ...original(saved), version: locked.base_version + 1, receiptId,
@@ -214,7 +224,7 @@ export function createCustomerPaymentMethods({ pool, vault, fetcher = globalThis
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, [receiptId, row.id, saved.id, saved.store_id, saved.owner_id,
         saved.account_id, saved.customer_subject, result.originalHash, result.version, vault.seal(result, `mulch-customer-method-receipt:${receiptId}`)])).rows[0];
       if (!receipt) unavailable();
-      const done = (await client.query(`UPDATE ${INTENTS} SET state='succeeded',updated_at=clock_timestamp() WHERE id=$1 RETURNING *`, [row.id])).rows[0];
+      const done = (await client.query(`UPDATE ${INTENTS} SET state='succeeded',result_ciphertext=NULL,updated_at=clock_timestamp() WHERE id=$1 RETURNING *`, [row.id])).rows[0];
       if (!done) unavailable(); return dto(done);
     });
   }

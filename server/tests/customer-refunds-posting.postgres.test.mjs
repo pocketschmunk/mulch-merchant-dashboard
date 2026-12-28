@@ -34,7 +34,7 @@ const schema=`CREATE TABLE mulch_schema_migrations(version integer PRIMARY KEY);
   CREATE TABLE mulch_shopper_orders(checkout_id uuid PRIMARY KEY,attempt_id uuid,payment_id text,store_id uuid,owner_id uuid,account_id text,shop_id text,shop_domain text,shopify_order_id text,state text);
   CREATE TABLE mulch_merchant_whop_accounts(store_id uuid PRIMARY KEY,owner_id uuid,parent_account_id text,external_id text,shop_domain text,shop_id text,account_id text,state text);`;
 let suffix=100;
-async function fixture(pool,{amount=200,inclusive=false}={}) {
+async function fixture(pool,{amount=200,inclusive=false,multipleLines=false}={}) {
   const n=++suffix, store=randomUUID(),owner=randomUUID(),checkout=randomUUID(),attempt=randomUUID();
   const shop=`gid://shopify/Shop/${n}`,order=`gid://shopify/Order/${n}`,sale=`gid://shopify/OrderTransaction/${n}`,line=`gid://shopify/LineItem/${n}`;
   const binding={storeId:store,ownerId:owner,checkoutId:checkout,attemptId:attempt,shopId:shop,shopDomain:`fixture-${n}.myshopify.com`,paymentId:`pay_fixture${n}`,accountId:`biz_child${n}`};
@@ -54,19 +54,20 @@ async function fixture(pool,{amount=200,inclusive=false}={}) {
     sourceIdentifier:`mulch-checkout:${checkout}`,tags:[`mulch-checkout-${checkout}`],customAttributes:Object.entries({mulch_checkout_id:checkout,mulch_attempt_id:attempt,mulch_payment_id:binding.paymentId,mulch_store_id:store,mulch_account_id:binding.accountId,mulch_shop_id:shop}).map(([key,value])=>({key,value})),
     totalPriceSet:SET(1000),totalTaxSet:SET(100),totalReceivedSet:SET(1000),totalRefundedSet:SET(0),netPaymentSet:SET(1000),subtotalPriceSet:SET(inclusive?900:800),totalShippingPriceSet:SET(100),
     transactions:[{id:sale,kind:'SALE',status:'SUCCESS',gateway:'Whop',authorizationCode:binding.paymentId,manualPaymentGateway:true,test:false,amountSet:SET(1000),parentTransaction:null}],transactionsCount:{count:1,precision:'EXACT'},lineItems:{pageInfo:{hasNextPage:false},nodes:[{id:line,quantity:4}]},refunds:[]}};
+  if(multipleLines)native.order.lineItems.nodes.push({id:`gid://shopify/LineItem/${n}1`,quantity:4});
   const models={storeRow:async(id,s)=>{const r=(await pool.query('SELECT * FROM mulch_app_stores WHERE id=$1 AND owner_id=$2 AND paid=true',[s,id])).rows[0];if(!r)throw Error('Synthetic paid ownership denied');return r;},fees:{repository:new Repository(pool)}};
   const check=async()=>{calls.checks++;await assertPaidOrderBinding(pool,binding);await models.storeRow(owner,store);};
   function suggest(variables) {
     const selected=variables.lines??[];const qty=selected.reduce((v,l)=>v+l.quantity,0),goods=qty*200,tax=qty*20,shipping=Number(variables.shipping)*100,st=shipping?(inclusive?Math.round(shipping/5):20):0;
     const result=clone(native);
     result.order.suggestedRefund={amountSet:SET(goods+tax+shipping+(inclusive?0:st)),totalTaxSet:SET(tax+st),maximumRefundableSet:SET(1000-Number(native.order.totalRefundedSet.shopMoney.amount)*100),
-      refundLineItems:selected.map(l=>({lineItem:{id:l.lineItemId},quantity:l.quantity,restockType:'NO_RESTOCK',restocked:false,subtotalSet:SET(goods+(inclusive?tax:0)),totalTaxSet:SET(tax)})),shipping:{amountSet:SET(shipping),taxSet:SET(st)}};
+      refundLineItems:selected.map(l=>({lineItem:{id:l.lineItemId},quantity:l.quantity,restockType:'NO_RESTOCK',restocked:false,subtotalSet:SET(l.quantity*(inclusive?220:200)),totalTaxSet:SET(l.quantity*20)})),shipping:{amountSet:SET(shipping),taxSet:SET(st)}};
     return result;
   }
   function addNative(input,id=`gid://shopify/Refund/${n*100+native.order.refunds.length}`) {
     const tx={id:`gid://shopify/OrderTransaction/${n*100+native.order.refunds.length}`,kind:'REFUND',status:'SUCCESS',gateway:'Whop',authorizationCode:null,manualPaymentGateway:true,test:false,amountSet:SET(input.transactions[0].amount.replace('.','')),parentTransaction:{id:sale}};
-    const qty=input.refundLineItems.reduce((v,l)=>v+l.quantity,0),tax=qty*20,shipping=input.shipping?Number(input.shipping.amount)*100:0;
-    const record={id,note:input.note,order:{id:order},totalRefundedSet:clone(tx.amountSet),transactions:{pageInfo:{hasNextPage:false},nodes:[clone(tx)]},refundLineItems:{pageInfo:{hasNextPage:false},nodes:input.refundLineItems.map(l=>({lineItem:{id:l.lineItemId},quantity:l.quantity,restockType:l.restockType,restocked:false,subtotalSet:SET(qty*200+(inclusive?tax:0)),totalTaxSet:SET(tax)}))},refundShippingLines:{pageInfo:{hasNextPage:false},nodes:shipping?[{id:`gid://shopify/RefundShippingLine/${n}`,subtotalAmountSet:SET(shipping),taxAmountSet:SET(20)}]:[]}};
+    const shipping=input.shipping?Number(input.shipping.amount)*100:0;
+    const record={id,note:input.note,order:{id:order},totalRefundedSet:clone(tx.amountSet),transactions:{pageInfo:{hasNextPage:false},nodes:[clone(tx)]},refundLineItems:{pageInfo:{hasNextPage:false},nodes:input.refundLineItems.map(l=>({lineItem:{id:l.lineItemId},quantity:l.quantity,restockType:l.restockType,restocked:false,subtotalSet:SET(l.quantity*(inclusive?220:200)),totalTaxSet:SET(l.quantity*20)}))},refundShippingLines:{pageInfo:{hasNextPage:false},nodes:shipping?[{id:`gid://shopify/RefundShippingLine/${n}`,subtotalAmountSet:SET(shipping),taxAmountSet:SET(20)}]:[]}};
     native.order.transactions.push(tx);native.order.refunds.push(record);native.order.transactionsCount.count++;
     const total=native.order.refunds.reduce((v,r)=>v+BigInt(r.totalRefundedSet.shopMoney.amount.replace('.','')),0n);native.order.totalRefundedSet=SET(total);native.order.netPaymentSet=SET(1000n-total);return id;
   }
@@ -138,6 +139,61 @@ test('isolated PG: concrete monetary refund posting and permanent one-write cont
       const r=await f.post();assert.equal(r.state,'recorded');assert.equal(r.nativeFinancialPostingVerified,true);assert.equal(f.calls.writes,1);
       assert.equal((await f.receipt()).receipt.allocations.taxMinor,'20');await f.post();assert.equal(f.calls.writes,1);
       await assert.rejects(f.controller.post(f.session,f.row,{...f.input,goodsMinor:'100',otherMinor:'100'}));assert.equal(f.calls.writes,1);
+    });
+    await t.test('unsorted multiline first request and identical/reversed replay keep the same immutable command and one native write',async()=>{
+      for(const inclusive of [false,true]) {
+        const f=await fixture(pool,{amount:660,inclusive,multipleLines:true});
+        const [a,b]=f.native.order.lineItems.nodes;
+        Object.assign(f.input,{lines:[{lineItemId:b.id,quantity:2},{lineItemId:a.id,quantity:1}],goodsMinor:'600',taxMinor:'60',shippingMinor:'0',otherMinor:'0'});
+        const request=clone(f.input),original=(await pool.query('SELECT * FROM mulch_shopper_orders WHERE attempt_id=$1',[f.binding.attemptId])).rows[0];
+        const first=await f.post();assert.equal(first.state,'recorded');assert.equal(first.nativeFinancialPostingVerified,true);
+        assert.deepEqual(first.allocations.lines,[{lineItemId:a.id,quantity:1},{lineItemId:b.id,quantity:2}]);
+        const marker=await f.intent(),receipt=await f.receipt();
+        for(const input of [f.input,{...f.input,lines:[...f.input.lines].reverse()}]) {
+          const r=await f.controller.post(f.session,f.row,input);assert.equal(r.state,'recorded');assert.deepEqual(r.allocations,first.allocations);
+          assert.deepEqual(await f.intent(),marker);assert.deepEqual(await f.receipt(),receipt);
+        }
+        assert.equal(f.calls.writes,1);assert.deepEqual(f.input,request);
+        assert.deepEqual((await pool.query('SELECT * FROM mulch_shopper_orders WHERE attempt_id=$1',[f.binding.attemptId])).rows[0],original);
+        assert.equal(receipt.receipt.transactions[0].parentId,marker.original_transaction_id);
+        assert.equal(receipt.receipt.moneyMovement,false);assert.equal(receipt.receipt.inventoryMutation,false);
+      }
+    });
+    await t.test('multiline lost native and real-DB intent/receipt ACKs recover by reordered reference reads without repost',async()=>{
+      for(const loss of ['lostAfter','lostBefore','intent','receipt']) {
+        let lost=true;
+        const table=loss==='intent'?'mulch_customer_refund_posting_intents':loss==='receipt'?'mulch_customer_refund_posting_receipts':null;
+        const wrapped=table?{query:pool.query.bind(pool),connect:async()=>{const c=await pool.connect();return {release:c.release.bind(c),query:async(sql,args)=>{
+          const r=await c.query(sql,args);if(lost&&sql.startsWith(`INSERT INTO ${table}(`)){lost=false;throw Error('Synthetic multiline lost ACK after real PG commit');}return r;
+        }};}}:pool;
+        const f=await fixture(wrapped,{amount:660,multipleLines:true}),[a,b]=f.native.order.lineItems.nodes;
+        Object.assign(f.input,{lines:[{lineItemId:b.id,quantity:2},{lineItemId:a.id,quantity:1}],goodsMinor:'600',taxMinor:'60',shippingMinor:'0',otherMinor:'0'});
+        if(table)await assert.rejects(f.post(),e=>e.code==='customer_refunds_unavailable');
+        else {f.flags[loss]=true;assert.equal((await f.post()).state,'unknown');f.flags[loss]=false;}
+        const marker=await f.intent();assert.ok(marker.write_started_at);
+        const expected=['lostAfter','receipt'].includes(loss)?'recorded':'unknown';
+        for(const input of [f.input,{...f.input,lines:[...f.input.lines].reverse()}]) {
+          assert.equal((await f.controller.post(f.session,f.row,input)).state,expected);assert.deepEqual(await f.intent(),marker);
+        }
+        assert.equal(f.calls.writes,loss==='intent'?0:1);
+        if(expected==='unknown')assert.equal(await f.receipt(),undefined);else assert.equal((await f.receipt()).receipt.nativeFinancialPostingVerified,true);
+      }
+    });
+    await t.test('multiline malformed/duplicate/unknown or changed components/quantities reject before first claim and on replay',async()=>{
+      for(const claimed of [false,true]) {
+        const f=await fixture(pool,{amount:660,multipleLines:true}),[a,b]=f.native.order.lineItems.nodes;
+        Object.assign(f.input,{lines:[{lineItemId:b.id,quantity:2},{lineItemId:a.id,quantity:1}],goodsMinor:'600',taxMinor:'60',shippingMinor:'0',otherMinor:'0'});
+        if(claimed)await f.post();const marker=await f.intent(),receipt=await f.receipt();
+        for(const patch of [
+          {lines:null},{lines:[null]},{lines:[f.input.lines[0],f.input.lines[0]]},
+          {lines:[{...f.input.lines[0],quantity:'2'},f.input.lines[1]]},{lines:[{...f.input.lines[0],quantity:0},f.input.lines[1]]},
+          {lines:[{...f.input.lines[0],ignored:'forged'},f.input.lines[1]]},{goodsMinor:600},{goodsMinor:'0600'},
+          {goodsMinor:'599',otherMinor:'1'},{taxMinor:'59',otherMinor:'1'},{shippingMinor:'1',goodsMinor:'599'},
+          ...(claimed?[{lines:[{lineItemId:a.id,quantity:2},{lineItemId:b.id,quantity:1}]}]:[]),{unexpected:true}
+        ])await assert.rejects(f.controller.post(f.session,f.row,{...f.input,...patch}));
+        const incomplete={...f.input};delete incomplete.otherMinor;await assert.rejects(f.controller.post(f.session,f.row,incomplete));
+        assert.equal(f.calls.writes,claimed?1:0);assert.deepEqual(await f.intent(),marker);assert.deepEqual(await f.receipt(),receipt);
+      }
     });
     await t.test('full gross and multiple partial native monetary postings preserve original identity and immutable earlier receipts',async()=>{
       const full=await fixture(pool,{amount:1000});assert.equal((await full.post()).state,'recorded');assert.equal(full.native.order.netPaymentSet.shopMoney.amount,'0.00');

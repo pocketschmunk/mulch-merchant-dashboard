@@ -5,7 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { createCustomerRefunds, CustomerRefundWhopReader, verifyCustomerRefundTruth,
   createCustomerRefundNativeRecorder, createCustomerRefundShopifyAdapter, CUSTOMER_REFUND_ORDER_QUERY,
   isCustomerRefundPublicPath, isCustomerRefundMerchantPath } from '../src/customer-refunds.js';
-import { verifyCustomerRefundFinancialProof } from '../src/customer-refunds-provider.js';
+import { verifyCustomerRefundFinancialProof, verifyCustomerRefundFinancialAllocation, verifyCustomerRefundPostedAllocation,
+  customerRefundPostingAllocation, CUSTOMER_REFUND_POSTING_QUERY } from '../src/customer-refunds-provider.js';
 import { errorResponse } from '../src/security.js';
 import { MERCHANT_WHOP_PARENT } from '../src/merchant-whop.js';
 
@@ -42,7 +43,7 @@ function fixture({disabled=false,schema=true,busy=false,missingGrant=false,noNat
       total:MONEY('10.00'),presentment_total:MONEY('10.00'),amount_charged:MONEY('10.00'),
       refunded_amount:MONEY(decimal(sum)),presentment_refunded_amount:MONEY(decimal(sum))}; }
   const native={shop:{id:SHOP,myshopifyDomain:ROW.shop_domain,plan:{partnerDevelopment:false}},order:{id:ORDER,
-    sourceIdentifier:`mulch-checkout:${CHECKOUT}`,tags:[`mulch-checkout-${CHECKOUT}`],test:false,cancelledAt:null,
+    sourceIdentifier:`mulch-checkout:${CHECKOUT}`,tags:[`mulch-checkout-${CHECKOUT}`],test:false,cancelledAt:null,taxesIncluded:false,
     currencyCode:'USD',presentmentCurrencyCode:'USD',totalPriceSet:SET('10.00'),totalTaxSet:SET('1.00'),
     totalReceivedSet:SET('10.00'),totalRefundedSet:SET('0.00'),netPaymentSet:SET('10.00'),
     customAttributes:Object.entries({mulch_checkout_id:CHECKOUT,mulch_attempt_id:ATTEMPT,mulch_payment_id:BINDING.paymentId,
@@ -108,6 +109,150 @@ function fixture({disabled=false,schema=true,busy=false,missingGrant=false,noNat
   const controller=createCustomerRefunds({pool,models,provider,shopify,env:{MULCH_CUSTOMER_REFUND_RECONCILIATION_ENABLED:disabled?'false':'true'}});
   return {controller,pool,models,provider,shopify,calls,attempt,checkout,fee,account,originalOrder,rawRefunds,native,records,legacy,payment,addNative,setDenyOwner:()=>{denyOwner=true;}};
 }
+
+// Actual native subtotal/tax MoneyBag fields; no inferred rate or per-refund tax-mode field.
+function taxModeFixture({inclusive=true,goods=200,lineTax=20,shipping=0,shippingTax=0,quantity=1,orderTax=100}={}) {
+  const f=fixture({noNative:true}), amount=goods+lineTax+shipping+shippingTax;
+  const decimal=n=>`${BigInt(n)/100n}.${String(BigInt(n)%100n).padStart(2,'0')}`;
+  f.native.order.taxesIncluded=inclusive;f.native.order.totalTaxSet=SET(decimal(orderTax));
+  f.attempt.tax_minor=String(orderTax);f.checkout.tax_minor=String(orderTax);
+  f.rawRefunds[0]=refund('rf_first',decimal(amount));f.addNative(NATIVE,decimal(amount));
+  const selected=f.native.order.refunds[0];
+  selected.refundLineItems.nodes=quantity?[{lineItem:{id:LINE},quantity,restockType:'NO_RESTOCK',restocked:false,
+    subtotalSet:SET(decimal(goods+(inclusive?lineTax:0))),totalTaxSet:SET(decimal(lineTax))}]:[];
+  selected.refundShippingLines.nodes=shipping||shippingTax?[{id:'gid://shopify/RefundShippingLine/70',
+    subtotalAmountSet:SET(decimal(shipping+(inclusive?shippingTax:0))),taxAmountSet:SET(decimal(shippingTax))}]:[];
+  const input={...body(),lines:quantity?[{lineItemId:LINE,quantity}]:[],goodsMinor:String(goods),
+    taxMinor:String(lineTax+shippingTax),shippingMinor:String(shipping),otherMinor:'0'};
+  return {...f,input};
+}
+
+test('native financial and posting queries select the documented order taxesIncluded Boolean exactly once',()=>{
+  for(const query of [CUSTOMER_REFUND_ORDER_QUERY,CUSTOMER_REFUND_POSTING_QUERY]) {
+    assert.equal((query.match(/\btaxesIncluded\b/g)||[]).length,1);
+    assert.match(query,/order\(id: \$id\) \{[^]*?\bid taxesIncluded\b/);
+    assert.match(query,/refundLineItems\(first: 100\).*?[^]*?subtotalSet/);
+    assert.match(query,/refundShippingLines\(first: 100\).*?[^]*?subtotalAmountSet/);
+  }
+});
+test('inclusive line, shipping and mixed partial/full/zero-tax refunds normalize once and keep immutable receipts',async t=>{
+  const cases=[
+    ['line partial',{}],
+    ['shipping partial',{goods:0,lineTax:0,shipping:100,shippingTax:20,quantity:0}],
+    ['mixed partial',{shipping:100,shippingTax:20}],
+    ['line full',{goods:900,lineTax:100,quantity:4}],
+    ['shipping full',{goods:0,lineTax:0,shipping:900,shippingTax:100,quantity:0}],
+    ['mixed full',{goods:800,lineTax:80,shipping:100,shippingTax:20,quantity:4}],
+    ['zero tax mixed',{goods:200,lineTax:0,shipping:100,shippingTax:0,orderTax:0}],
+    ['one-cent native rounding',{goods:199,lineTax:1,shipping:99,shippingTax:1}]
+  ];
+  for(const [name,options] of cases) await t.test(name,async()=>{
+    const f=taxModeFixture(options),nativeBefore=structuredClone(f.native);
+    const originals=structuredClone([f.originalOrder,f.checkout,f.account,f.fee,f.attempt]);
+    const result=await f.controller.reconcile(SESSION,ROW,f.input);
+    assert.equal(result.state,'recorded');assert.equal(result.nativeFinancialPostingVerified,true);
+    assert.equal(result.amountMinor,String((options.goods??200)+(options.lineTax??20)+(options.shipping??0)+(options.shippingTax??0)));
+    assert.deepEqual(result.allocations,Object.fromEntries(['lines','goodsMinor','taxMinor','shippingMinor','otherMinor'].map(k=>[k,f.input[k]])));
+    const native=verifyCustomerRefundFinancialProof(f.native,BINDING,f.attempt,ORDER,result.amountMinor);
+    assert.deepEqual(verifyCustomerRefundPostedAllocation(result.allocations,native.refunds.get(NATIVE),native),result.allocations);
+    const receipt=structuredClone(f.records.get('rf_first'));
+    assert.deepEqual(await f.controller.reconcile(SESSION,ROW,f.input),result);assert.deepEqual(f.records.get('rf_first'),receipt);
+    assert.deepEqual(f.native,nativeBefore);assert.deepEqual([f.originalOrder,f.checkout,f.account,f.fee],originals.slice(0,4));
+    assert.deepEqual({...f.attempt,refunded_minor:originals[4].refunded_minor},originals[4]);
+    assert.equal(f.calls.nativeWrites,0);assert.equal(f.records.size,1);
+    assert.equal(f.calls.sql.filter(s=>s.startsWith('INSERT INTO mulch_customer_refund_reconciliations')).length,1);
+  });
+});
+test('inclusive cumulative quantities/tax/amount remain bounded and earlier receipts never change',async()=>{
+  const f=taxModeFixture();await f.controller.reconcile(SESSION,ROW,f.input);const first=structuredClone(f.records.get('rf_first'));
+  f.rawRefunds.push(refund('rf_second','2.20'));f.addNative('gid://shopify/Refund/51','2.20');
+  f.native.order.refunds[1].refundLineItems.nodes[0].totalTaxSet=SET('0.20');
+  const second={...f.input,refundId:'rf_second',shopifyRefundId:'gid://shopify/Refund/51'};
+  assert.equal((await f.controller.reconcile(SESSION,ROW,second)).orderRefundedMinorAtReconciliation,'440');
+  await f.controller.reconcile(SESSION,ROW,f.input);assert.deepEqual(f.records.get('rf_first'),first);
+  const native=verifyCustomerRefundFinancialProof(f.native,BINDING,f.attempt,ORDER,'440'),selected=native.refunds.get(NATIVE);
+  for(const prior of [
+    [{amount_minor:'880',allocations:{lines:[],taxMinor:'0'}}],
+    [{amount_minor:'100',allocations:{lines:[],taxMinor:'81'}}],
+    [{amount_minor:'100',allocations:{lines:[{lineItemId:LINE,quantity:4}],taxMinor:'0'}}]
+  ]) assert.throws(()=>verifyCustomerRefundFinancialAllocation(f.input,selected,native,prior),e=>e.code==='customer_refund_evidence_mismatch');
+  assert.equal(f.calls.nativeWrites,0);
+});
+test('ambiguous native tax modes and mismatched inclusive/exclusive components fail closed without receipts',async()=>{
+  for(const mode of [undefined,null,'true','false',0,1,{},[]]) {
+    const f=taxModeFixture();if(mode===undefined)delete f.native.order.taxesIncluded;else f.native.order.taxesIncluded=mode;
+    await assert.rejects(f.controller.reconcile(SESSION,ROW,f.input),e=>e.code==='customer_refund_evidence_mismatch');
+    assert.equal(f.records.size,0);assert.equal(f.calls.nativeWrites,0);
+  }
+  for(const inclusive of [true,false]) {
+    const f=taxModeFixture({inclusive,shipping:100,shippingTax:20});f.native.order.taxesIncluded=!inclusive;
+    await assert.rejects(f.controller.reconcile(SESSION,ROW,f.input),e=>e.code==='customer_refund_evidence_mismatch');
+    assert.equal(f.records.size,0);assert.equal(f.calls.nativeWrites,0);
+  }
+  const f=taxModeFixture();await assert.rejects(f.controller.reconcile(SESSION,ROW,{...f.input,goodsMinor:'220',taxMinor:'0'}));
+  assert.equal(f.records.size,0);assert.equal(f.calls.nativeWrites,0);
+});
+test('inclusive native amount/tax/line/shipping/restock evidence remains independent and rejects negative components',async()=>{
+  const mutations=[
+    f=>{f.native.order.refunds[0].refundLineItems.nodes[0].subtotalSet=SET('2.21');},
+    f=>{f.native.order.refunds[0].refundLineItems.nodes[0].totalTaxSet=SET('0.21');},
+    f=>{f.native.order.refunds[0].refundShippingLines.nodes[0].subtotalAmountSet=SET('1.21');},
+    f=>{f.native.order.refunds[0].refundShippingLines.nodes[0].taxAmountSet=SET('0.21');},
+    f=>{f.native.order.refunds[0].refundLineItems.nodes[0].quantity=2;},
+    f=>{f.native.order.refunds[0].refundLineItems.nodes[0].restocked=true;},
+    f=>{f.native.order.refunds[0].refundShippingLines.pageInfo.hasNextPage=true;},
+    f=>{f.native.order.transactions[1].amountSet=SET('3.41');},
+    f=>{f.native.order.transactions[0].manualPaymentGateway=false;},
+    f=>{f.native.order.refunds[0].refundLineItems.nodes[0].subtotalSet.presentmentMoney.amount='2.21';}
+  ];
+  for(const mutate of mutations) {
+    const f=taxModeFixture({shipping:100,shippingTax:20});mutate(f);
+    await assert.rejects(f.controller.reconcile(SESSION,ROW,f.input));assert.equal(f.records.size,0);assert.equal(f.calls.nativeWrites,0);
+  }
+  for(const kind of ['line','shipping']) {
+    const f=taxModeFixture({shipping:100,shippingTax:20}),r=f.native.order.refunds[0];
+    if(kind==='line') {
+      r.refundLineItems.nodes[0].subtotalSet=SET('0.10');r.refundLineItems.nodes[0].totalTaxSet=SET('0.20');
+      r.refundLineItems.nodes.push({...structuredClone(r.refundLineItems.nodes[0]),subtotalSet:SET('2.30'),totalTaxSet:SET('0.00')});
+      f.input.lines[0].quantity=2;
+    } else {
+      r.refundShippingLines.nodes[0].subtotalAmountSet=SET('0.10');
+      r.refundShippingLines.nodes.push({id:'gid://shopify/RefundShippingLine/71',subtotalAmountSet:SET('1.10'),taxAmountSet:SET('0.00')});
+    }
+    await assert.rejects(f.controller.reconcile(SESSION,ROW,f.input),e=>e.code==='customer_refund_evidence_mismatch');
+    assert.equal(f.records.size,0);assert.equal(f.calls.nativeWrites,0);
+  }
+});
+test('changing native tax mode between independent reads fails even when both modes have zero tax',async()=>{
+  for(const zeroTax of [false,true]) {
+    const f=zeroTax?taxModeFixture({lineTax:0,orderTax:0}):taxModeFixture();
+    const own=f.shopify.withCustomerRefundOwnership;
+    f.shopify.withCustomerRefundOwnership=(binding,intent,work)=>own(binding,intent,native=>work({...native,read:async(...args)=>{
+      if(f.calls.reads===1)f.native.order.taxesIncluded=false;return native.read(...args);
+    }}));
+    await assert.rejects(f.controller.reconcile(SESSION,ROW,f.input),e=>e.code==='customer_refund_evidence_mismatch');
+    assert.equal(f.records.size,0);assert.equal(f.calls.nativeWrites,0);
+  }
+});
+test('posting suggestion and existing proof share exact inclusive/exclusive component normalization without mutating evidence',()=>{
+  for(const inclusive of [true,false]) {
+    const f=taxModeFixture({inclusive,shipping:100,shippingTax:20}),before=structuredClone(f.native);
+    const native=verifyCustomerRefundFinancialProof(f.native,BINDING,f.attempt,ORDER,f.payment().refunded_amount.amount.replace('.',''));
+    const selected=native.refunds.get(NATIVE),allocations=Object.fromEntries(['lines','goodsMinor','taxMinor','shippingMinor','otherMinor'].map(k=>[k,f.input[k]]));
+    assert.deepEqual(verifyCustomerRefundPostedAllocation(allocations,selected,native),allocations);assert.deepEqual(f.native,before);
+    const suggestion=structuredClone(native);suggestion.refunds=new Map();suggestion.order.subtotalPriceSet=SET(inclusive?'9.00':'8.00');
+    suggestion.order.totalShippingPriceSet=SET('2.00');suggestion.order.suggestedRefund={
+      refundLineItems:structuredClone(selected.refund.refundLineItems.nodes),shipping:{amountSet:SET(inclusive?'1.20':'1.00'),taxSet:SET('0.20')},
+      totalTaxSet:SET('0.40'),amountSet:SET('3.40'),maximumRefundableSet:SET('10.00')};
+    assert.deepEqual(customerRefundPostingAllocation(allocations,{amountMinor:'340'},suggestion),allocations);
+    const wrong=structuredClone(native);wrong.order.taxesIncluded=!inclusive;
+    assert.throws(()=>verifyCustomerRefundPostedAllocation(allocations,selected,wrong),e=>e.code==='customer_refund_evidence_mismatch');
+    for(const mode of [undefined,null,'true']) {
+      const ambiguous=structuredClone(native);ambiguous.order.taxesIncluded=mode;
+      assert.throws(()=>verifyCustomerRefundPostedAllocation(allocations,selected,ambiguous),e=>e.code==='customer_refund_evidence_mismatch');
+    }
+  }
+});
 
 test('construction is inert, default gates disabled, no public customer self-refund bypass',async()=>{
   assert.equal(isCustomerRefundPublicPath('/api/shopper/refunds'),false);

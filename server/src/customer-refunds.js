@@ -8,6 +8,7 @@ import { paidOrderBinding, assertPaidOrderBinding } from './shopify-paid-order-a
 import { CUSTOMER_REFUND_ORDER_QUERY, createCustomerRefundShopifyAdapter, verifyCustomerRefundFinancialProof,
   verifyCustomerRefundFinancialAllocation, refundNativeMoney, NATIVE_FINANCIAL_BLOCKER, CUSTOMER_REFUND_POSTING_QUERY,
   customerRefundPostingVariables, customerRefundPostingAllocation, buildCustomerRefundPostingPayload,
+  customerRefundCommandAllocation,
   customerRefundReference, findCustomerRefundPosting, verifyCustomerRefundPostedAllocation,
   customerRefundInclusiveShippingVariables } from './customer-refunds-provider.js';
 
@@ -276,7 +277,8 @@ export function createCustomerRefunds({ pool, env = {}, models, provider = new C
         if (!isDeepStrictEqual(secondSingle, refund)) mismatch();
         const final = verifyCustomerRefundFinancialProof(await native.read(CUSTOMER_REFUND_ORDER_QUERY, { id: proof.orderId }),
           proof.binding, proof.attempt, proof.orderId, freshTruth.refundedMinor);
-        if (final.orderRefundedMinor !== initial.orderRefundedMinor || !isDeepStrictEqual(final.refunds.get(input.shopifyRefundId), selected)) mismatch();
+        if (final.order.taxesIncluded !== initial.order.taxesIncluded || final.orderRefundedMinor !== initial.orderRefundedMinor
+          || !isDeepStrictEqual(final.refunds.get(input.shopifyRefundId), selected)) mismatch();
         await owned(session, row); const latest = await load(client, input.attemptId, row.id);
         if (!isDeepStrictEqual(latest.binding, proof.binding) || latest.orderId !== proof.orderId || native.deadline <= Date.now()) mismatch();
         if (record) return financialRecord(record);
@@ -374,7 +376,9 @@ export function createCustomerRefunds({ pool, env = {}, models, provider = new C
         return financialRecord(reconciled);
       }
       let intentRow = (await client.query('SELECT * FROM mulch_customer_refund_posting_intents WHERE refund_id=$1', [refund.id])).rows[0];
-      const desired = supplied ? Object.fromEntries(allocationKeys.map(k => [k, input[k]]))
+      // Validate before canonicalizing: equivalent line order is not a new command,
+      // but malformed/duplicate lines and changed components must never replay.
+      const desired = supplied ? customerRefundCommandAllocation(Object.fromEntries(allocationKeys.map(k => [k, input[k]])), refund)
         : intentRow?.command?.allocations ?? { lines: [], goodsMinor: '0', taxMinor: '0', shippingMinor: '0', otherMinor: refund.amountMinor };
       const intent = { actorId: session.user.id, confirmed: true, refundId: refund.id, orderId: proof.orderId, inventoryPolicy: 'no_restock', moneyMovement: false };
       return await refundShopify.withCustomerRefundOwnership(proof.binding, intent, async native => {
@@ -445,7 +449,8 @@ export function createCustomerRefunds({ pool, env = {}, models, provider = new C
         if (!isDeepStrictEqual(fresh.refunds.find(r => r.id === refund.id), refund)
           || !isDeepStrictEqual(normalizedRefund(proof.binding, await provider.refund(refund.id, native.deadline)), refund)) mismatch();
         const final = await read(fresh.refundedMinor), finalRefund = findCustomerRefundPosting(final, reference);
-        if (!isDeepStrictEqual(finalRefund, selected) || final.orderRefundedMinor !== initial.orderRefundedMinor) mismatch();
+        if (final.order.taxesIncluded !== initial.order.taxesIncluded || !isDeepStrictEqual(finalRefund, selected)
+          || final.orderRefundedMinor !== initial.orderRefundedMinor) mismatch();
         await owned(session, row); await assertPaidOrderBinding(client, proof.binding);
         const receipt = { refundId: refund.id, reference, intentHash: intentRow.intent_hash, shopifyRefundId: selected.refund.id,
           originalTransactionId: final.originalTransactionId, amountMinor: refund.amountMinor, allocations: intentRow.command.allocations,

@@ -46,7 +46,7 @@ const MONEY_FIELDS = 'shopMoney { amount currencyCode } presentmentMoney { amoun
 const TRANSACTION_FIELDS = `id kind status gateway authorizationCode manualPaymentGateway test amountSet { ${MONEY_FIELDS} } parentTransaction { id }`;
 export const CUSTOMER_REFUND_ORDER_QUERY = `query MulchCustomerRefundFinancialOrder($id: ID!) {
   shop { id myshopifyDomain plan { partnerDevelopment } }
-  order(id: $id) { id sourceIdentifier tags customAttributes { key value } test cancelledAt currencyCode presentmentCurrencyCode
+  order(id: $id) { id taxesIncluded sourceIdentifier tags customAttributes { key value } test cancelledAt currencyCode presentmentCurrencyCode
     totalPriceSet { ${MONEY_FIELDS} } totalTaxSet { ${MONEY_FIELDS} }
     totalReceivedSet { ${MONEY_FIELDS} } totalRefundedSet { ${MONEY_FIELDS} } netPaymentSet { ${MONEY_FIELDS} }
     transactions(first: 250) { ${TRANSACTION_FIELDS} } transactionsCount { count precision }
@@ -68,6 +68,7 @@ export function verifyCustomerRefundFinancialProof(data, binding, attempt, order
   if (data?.errors || data?.shop?.id !== binding.shopId || data?.shop?.myshopifyDomain !== binding.shopDomain
     || data?.shop?.plan?.partnerDevelopment !== false || binding.shopDomain === TEST_SHOP || !order || order.id !== orderId
     || order.test !== false || order.cancelledAt !== null || order.currencyCode !== 'USD' || order.presentmentCurrencyCode !== 'USD'
+    || typeof order.taxesIncluded !== 'boolean'
     || order.sourceIdentifier !== `mulch-checkout:${binding.checkoutId}` || !order.tags?.includes(`mulch-checkout-${binding.checkoutId}`)
     || refundNativeMoney(order.totalPriceSet) !== gross || refundNativeMoney(order.totalTaxSet) !== cents(attempt.tax_minor)
     || refundNativeMoney(order.totalReceivedSet) !== gross) mismatch();
@@ -115,6 +116,16 @@ export function verifyCustomerRefundFinancialProof(data, binding, attempt, order
   if (refundTotal !== total || seenTransactions.size !== transactions.size - 1) mismatch();
   return { order, lines, refunds, originalTransactionId: sale.id, orderRefundedMinor: total.toString() };
 }
+// Order.taxesIncluded is the native Boolean! field, not an inferred tax rate or
+// caller preference. Keep the exact tax separate, removing it once from inclusive
+// line/shipping subtotals. Reject each negative component, never net them together.
+function exclusiveRefundComponent(subtotalSet, taxSet, taxesIncluded) {
+  if (typeof taxesIncluded !== 'boolean') mismatch();
+  const tax = refundNativeMoney(taxSet), subtotal = refundNativeMoney(subtotalSet);
+  const amount = subtotal - (taxesIncluded ? tax : 0n);
+  if (amount < 0n) mismatch();
+  return { amount, tax };
+}
 export function verifyCustomerRefundFinancialAllocation(input, refund, native, prior) {
   if (!Array.isArray(input.lines) || input.lines.length > 100) mismatch();
   const seen = new Set(), lines = input.lines.map(line => {
@@ -127,13 +138,18 @@ export function verifyCustomerRefundFinancialAllocation(input, refund, native, p
   const amounts = Object.fromEntries(['goodsMinor','taxMinor','shippingMinor','otherMinor'].map(k => [k, cents(input[k]).toString()]));
   if (Object.values(amounts).reduce((n,v) => n + cents(v), 0n) !== cents(refund.amountMinor) || cents(refund.amountMinor) <= 0n) mismatch();
   const nativeLines = nodes(refund.refund.refundLineItems, 100), shipping = nodes(refund.refund.refundShippingLines, 100);
+  if (typeof native.order.taxesIncluded !== 'boolean') mismatch();
   let goods = 0n, tax = 0n, shippingMinor = 0n;
   const actual = nativeLines.map(l => {
     if (l.restockType !== 'NO_RESTOCK' || l.restocked !== false) fail('customer_refund_restock_not_authorized', 'Only independently existing NO_RESTOCK refund lines qualify. Inventory changes are not authorized.', 409);
-    goods += refundNativeMoney(l.subtotalSet); tax += refundNativeMoney(l.totalTaxSet);
+    const component = exclusiveRefundComponent(l.subtotalSet, l.totalTaxSet, native.order.taxesIncluded);
+    goods += component.amount; tax += component.tax;
     return { lineItemId: l.lineItem?.id, quantity: l.quantity };
   }).sort((a,b) => String(a.lineItemId).localeCompare(String(b.lineItemId)));
-  for (const s of shipping) { shippingMinor += refundNativeMoney(s.subtotalAmountSet); tax += refundNativeMoney(s.taxAmountSet); }
+  for (const s of shipping) {
+    const component = exclusiveRefundComponent(s.subtotalAmountSet, s.taxAmountSet, native.order.taxesIncluded);
+    shippingMinor += component.amount; tax += component.tax;
+  }
   if (!isDeepStrictEqual(actual, lines) || goods !== cents(amounts.goodsMinor) || tax !== cents(amounts.taxMinor)
     || shippingMinor !== cents(amounts.shippingMinor)) mismatch();
   const allocations = { lines, ...amounts };
@@ -184,10 +200,10 @@ export function createCustomerRefundShopifyAdapter({ pool, models, shopify, env 
   } });
 }
 
-// Separate selection keeps the existing read-only reconciliation contract stable.
+// Posting adds native suggestions while retaining the same explicit order tax mode.
 export const CUSTOMER_REFUND_POSTING_QUERY = CUSTOMER_REFUND_ORDER_QUERY
   .replace('($id: ID!)', '($id: ID!, $lines: [RefundLineItemInput!]!, $shipping: Money!)')
-  .replace('order(id: $id) { id', `order(id: $id) { taxesIncluded subtotalPriceSet { ${MONEY_FIELDS} }
+  .replace('order(id: $id) { id', `order(id: $id) { subtotalPriceSet { ${MONEY_FIELDS} }
     totalShippingPriceSet { ${MONEY_FIELDS} }
     suggestedRefund(refundLineItems: $lines, shippingAmount: $shipping, refundShipping: false) {
       amountSet { ${MONEY_FIELDS} } totalTaxSet { ${MONEY_FIELDS} }
@@ -224,27 +240,36 @@ function postingVariables(value) {
     seen.add(l.lineItemId); integer(l.quantity, 'Refund quantity', 1, 100000);
   }
 }
-export function customerRefundPostingAllocation(input, refund, native) {
+// A command's identity is independent of line order, never of line contents.
+// Reject unknown fields and malformed/duplicate lines before copying or sorting.
+export function customerRefundCommandAllocation(input, refund) {
+  const keys = ['lines','goodsMinor','taxMinor','shippingMinor','otherMinor'];
+  object(input, keys, keys);
   if (!Array.isArray(input.lines) || input.lines.length > 100) mismatch();
-  const seen = new Set(), lines = input.lines.map(l => {
+  const seen = new Set(), lines = Array.from(input.lines, l => {
     object(l, ['lineItemId','quantity'], ['lineItemId','quantity']);
-    if (!refundGid('LineItem', l.lineItemId) || seen.has(l.lineItemId) || !native.lines.has(l.lineItemId)) mismatch();
+    if (!refundGid('LineItem', l.lineItemId) || seen.has(l.lineItemId)) mismatch();
     seen.add(l.lineItemId); integer(l.quantity, 'Refund quantity', 1, 100000); return { ...l };
   }).sort((a,b) => a.lineItemId.localeCompare(b.lineItemId));
   const amounts = Object.fromEntries(['goodsMinor','taxMinor','shippingMinor','otherMinor'].map(k => [k, cents(input[k]).toString()]));
   if (Object.values(amounts).reduce((n,v) => n + cents(v), 0n) !== cents(refund.amountMinor) || cents(refund.amountMinor) <= 0n) mismatch();
+  return { lines, ...amounts };
+}
+export function customerRefundPostingAllocation(input, refund, native) {
+  const { lines, ...amounts } = customerRefundCommandAllocation(input, refund);
+  if (lines.some(l => !native.lines.has(l.lineItemId))) mismatch();
   if (typeof native.order.taxesIncluded !== 'boolean') mismatch();
   const suggestion = native.order.suggestedRefund;
   if (!suggestion || !Array.isArray(suggestion.refundLineItems) || suggestion.refundLineItems.length > 100) mismatch();
   let goods = 0n, tax = 0n;
   const actual = suggestion.refundLineItems.map(l => {
     if (l.restockType !== 'NO_RESTOCK' || l.restocked !== false) mismatch();
-    const lt = refundNativeMoney(l.totalTaxSet), subtotal = refundNativeMoney(l.subtotalSet);
-    goods += subtotal - (native.order.taxesIncluded ? lt : 0n); tax += lt;
+    const component = exclusiveRefundComponent(l.subtotalSet, l.totalTaxSet, native.order.taxesIncluded);
+    goods += component.amount; tax += component.tax;
     return { lineItemId: l.lineItem?.id, quantity: l.quantity };
   }).sort((a,b) => String(a.lineItemId).localeCompare(String(b.lineItemId)));
-  const shippingTax = refundNativeMoney(suggestion.shipping?.taxSet);
-  const shipping = refundNativeMoney(suggestion.shipping?.amountSet) - (native.order.taxesIncluded ? shippingTax : 0n);
+  const { amount: shipping, tax: shippingTax } = exclusiveRefundComponent(suggestion.shipping?.amountSet,
+    suggestion.shipping?.taxSet, native.order.taxesIncluded);
   tax += shippingTax;
   if (goods < 0n || shipping < 0n || !isDeepStrictEqual(lines, actual) || goods !== cents(amounts.goodsMinor)
     || tax !== cents(amounts.taxMinor) || shipping !== cents(amounts.shippingMinor)
@@ -256,13 +281,13 @@ export function customerRefundPostingAllocation(input, refund, native) {
     for (const l of nodes(existing.refund.refundLineItems, 100)) {
       if (!native.lines.has(l.lineItem?.id) || existingLines.has(l.lineItem.id)) mismatch();
       existingLines.add(l.lineItem.id); integer(l.quantity, 'Previously refunded quantity', 1, 100000);
-      const lt = refundNativeMoney(l.totalTaxSet); used.tax += lt;
-      used.goods += refundNativeMoney(l.subtotalSet) - (native.order.taxesIncluded ? lt : 0n);
+      const component = exclusiveRefundComponent(l.subtotalSet, l.totalTaxSet, native.order.taxesIncluded);
+      used.tax += component.tax; used.goods += component.amount;
       used.quantities.set(l.lineItem?.id, (used.quantities.get(l.lineItem?.id) ?? 0) + l.quantity);
     }
     for (const s of nodes(existing.refund.refundShippingLines, 100)) {
-      const st = refundNativeMoney(s.taxAmountSet); used.tax += st;
-      used.shipping += refundNativeMoney(s.subtotalAmountSet) - (native.order.taxesIncluded ? st : 0n);
+      const component = exclusiveRefundComponent(s.subtotalAmountSet, s.taxAmountSet, native.order.taxesIncluded);
+      used.tax += component.tax; used.shipping += component.amount;
     }
   }
   for (const [id, quantity] of used.quantities) if (quantity > native.lines.get(id).quantity) mismatch();
@@ -294,27 +319,11 @@ export function findCustomerRefundPosting(native, reference) {
   if (found.length > 1) mismatch(); return found[0];
 }
 export function verifyCustomerRefundPostedAllocation(allocations, selected, native) {
-  // Existing reconciliation normalizes exclusive amounts; posting supports both tax modes.
-  const inclusive = native.order.taxesIncluded === true;
-  const input = { ...allocations };
-  if (inclusive) {
-    let lineTax = 0n, shippingTax = 0n;
-    for (const l of nodes(selected.refund.refundLineItems, 100)) lineTax += refundNativeMoney(l.totalTaxSet);
-    for (const s of nodes(selected.refund.refundShippingLines, 100)) shippingTax += refundNativeMoney(s.taxAmountSet);
-    input.goodsMinor = (cents(input.goodsMinor) + lineTax).toString();
-    input.shippingMinor = (cents(input.shippingMinor) + shippingTax).toString();
-    // Native subtotals include tax; avoid double counting in the legacy helper.
-    input.taxMinor = '0';
-    const normalized = structuredClone(selected);
-    for (const l of normalized.refund.refundLineItems.nodes) l.totalTaxSet = zeroSet();
-    for (const s of normalized.refund.refundShippingLines.nodes) s.taxAmountSet = zeroSet();
-    verifyCustomerRefundFinancialAllocation(input, normalized, native, []);
-    if (lineTax + shippingTax !== cents(allocations.taxMinor)) mismatch();
-  } else verifyCustomerRefundFinancialAllocation(input, selected, native, []);
+  // Reconciliation and posting verify the same untouched independent native proof.
+  verifyCustomerRefundFinancialAllocation(allocations, selected, native, []);
   if (selected.amountMinor !== Object.values(allocations).filter(v => typeof v === 'string').reduce((n,v) => n + cents(v), 0n).toString()) mismatch();
   return allocations;
 }
-function zeroSet() { return { shopMoney: { amount: '0.00', currencyCode: 'USD' }, presentmentMoney: { amount: '0.00', currencyCode: 'USD' } }; }
 export const CUSTOMER_REFUND_CREATE_MUTATION = `mutation MulchRecordExternalManualRefund($input: RefundInput!, $key: String!) {
   refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message } }
 }`;

@@ -7,11 +7,11 @@ import { FeeService } from '../src/service.js';
 import { Vault } from '../src/vault.js';
 import { FakeProvider, purchase, money } from './fixtures.mjs';
 import { POLICY_VERSION } from '../src/policy.js';
+import { createIsolatedTestPool } from './isolated-database.mjs';
 const database=process.env.TEST_DATABASE_URL;
 test('PostgreSQL ledger and controlled-payment integration',{skip:!database},async t => {
   // This test destroys only its own declared isolated test database tables.
-  if (!new URL(database).pathname.includes('test')) throw new Error('TEST_DATABASE_URL must name a test database.');
-  const pool=new Pool({connectionString:database,max:8});
+  const pool=createIsolatedTestPool(Pool,database,process.env.TEST_ALLOW_ISOLATED_DATABASE);
   try {
     await pool.query('DROP TABLE IF EXISTS mulch_fee_events,mulch_fee_attempts,mulch_fee_stores,mulch_schema_migrations CASCADE');
     await pool.query(await readFile(new URL('../migrations/001_fee_ledger.sql',import.meta.url),'utf8'));

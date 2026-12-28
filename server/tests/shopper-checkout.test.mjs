@@ -1,10 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import pg from 'pg';
 import { createShopperCheckout, schemaReady, SHOPPER_CART_QUERY } from '../src/shopper-checkout.js';
 import { WhopProvider } from '../../fee-service/src/whop.js';
@@ -13,12 +10,36 @@ import { FakeProvider, money } from '../../fee-service/tests/fixtures.mjs';
 import { Vault } from '../../fee-service/src/vault.js';
 import { Repository } from '../../fee-service/src/repository.js';
 import { snapshotMac, openOrderSnapshot, buildShopperOrderPayload } from '../src/shopper-order-contract.js';
+import { ShopperWhopProvider } from '../src/shopper-whop.js';
 
 const parent = 'biz_9mMz04b8KEJcd7';
 const live = { APP_ORIGIN: 'https://shopper.example.test', MULCH_SHOPPER_CHECKOUT_ENABLED: 'yes', MULCH_TRANSACTION_FEES_ENABLED: 'yes',
   WHOP_ENVIRONMENT: 'production', WHOP_PLATFORM_ACCOUNT_ID: parent, WHOP_API_KEY: 'SYNTHETIC_PAYMENT_ONLY',
   MULCH_MERCHANT_WHOP_API_KEY: 'SYNTHETIC_ONBOARDING_ONLY', MULCH_BILLING_API_KEY: 'SYNTHETIC_BILLING_ONLY', PAYLOAD_ENCRYPTION_KEY: '3'.repeat(64),
   LIVE_PAYMENT_ACTIVATION_APPROVED: 'true', TAX_INCLUSIVE_SANDBOX_VERIFIED: 'true', ALL_MERCHANT_PAYMENTS_USE_FEE_SERVICE: 'true', BUYER_FEES_DISABLED_VERIFIED: 'true' };
+
+// Parent-owned disposable PostgreSQL only: no implicit database URL or local
+// cluster startup. Each fixture gets an independent schema in that one suite.
+const testConnection = process.env.TEST_DATABASE_URL;
+const isolatedPostgres = process.env.TEST_ALLOW_ISOLATED_DATABASE === 'yes' && Boolean(testConnection);
+if (isolatedPostgres) {
+  const database = new URL(testConnection);
+  if (!['postgres:', 'postgresql:'].includes(database.protocol) || database.hostname !== '127.0.0.1'
+    || !/^\/mulch_[a-z0-9_]+_test$/.test(database.pathname) || !database.port || database.search) {
+    throw new Error('Only an explicitly disposable loopback PostgreSQL fixture is permitted.');
+  }
+}
+async function isolatedCheckoutDatabase() {
+  assert.equal(isolatedPostgres, true);
+  const schema = `shopper_checkout_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: testConnection, max: 1 });
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const pool = new pg.Pool({ connectionString: testConnection, options: `-c search_path=${schema}`, max: 12 });
+  return { pool, async cleanup() {
+    await pool.end();
+    try { await admin.query(`DROP SCHEMA ${schema} CASCADE`); } finally { await admin.end(); }
+  } };
+}
 
 // Disposable test-only ledger: the production module instantiates the real FeeEngine.
 class MemoryLedger {
@@ -35,7 +56,8 @@ class MemoryLedger {
     this.attempts.set(a.id, a); this.store.pending_attempt_id = a.id; return { store: this.store, attempt: a, created: true };
   }
   async getAttempt(id) { return this.attempts.get(id); }
-  async prepare(id, quote, tax, c, cipher, expiry) { Object.assign(this.attempts.get(id), { quote_id: quote, tax_minor: tax, gross_minor: c.grossMinor,
+  async prepare(id, quote, tax, c, cipher, expiry) { if (this.attempts.get(id).status !== 'quoting') return;
+    Object.assign(this.attempts.get(id), { quote_id: quote, tax_minor: tax, gross_minor: c.grossMinor,
     fee_minor: c.feeMinor, basis_points: c.basisPoints, payload_ciphertext: cipher, quote_expires_at: expiry, status: 'prepared' }); }
   async claim(id) { const a = this.attempts.get(id); if (!['prepared', 'unknown'].includes(a.status) || a.payment_id) return null;
     const replayed = !!a.first_submit_at; a.status = 'submitting'; a.first_submit_at ??= new Date().toISOString(); return { ...a, replayed }; }
@@ -419,21 +441,180 @@ test('configured public store advertises availability, not account/readiness evi
   const created = await f.checkout.create(f.row.id, f.input); f.provider.invalidToken = true; const before = f.provider.native.quoteCalls.length;
   await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }), e => e.code === 'shopper_token_invalid');
   assert.equal(f.provider.native.quoteCalls.length, before); assert.equal(f.provider.native.chargeCount, 0); assert.equal(f.ledger.attempts.size, 0);
+  assert.equal(f.state.checkouts.get(created.id).engine_input_ciphertext, undefined);
+  assert.equal(f.state.checkouts.get(created.id).command_hash, undefined);
+  f.provider.invalidToken = false;
+  assert.equal((await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' })).status, 'succeeded');
+  assert.equal(f.provider.native.paymentCalls.length, 1); assert.equal(f.ledger.attempts.size, 1);
 });
 
-test('migration installs only in a disposable Unix-socket cluster; checkout identity/commands immutable, review revocation allowed', async t => {
-  const bin = '/usr/lib/postgresql/16/bin';
-  if (!existsSync(join(bin, 'initdb')) || process.getuid?.() === 0) return t.skip('Local nonroot PostgreSQL 16 tools are unavailable.');
-  const root = mkdtempSync(join(tmpdir(), 'mulch-shopper-unit-')), data = join(root, 'data');
-  const port = Number(process.env.TEST_PG_PORT || 6544);
-  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535);
-  let started = false, pool;
+// The real native proof validator, fed only synthetic account-scoped reads. These
+// fixtures are not live-success evidence and never call any provider transport.
+function tokenProofFixture(f, afterVerify) {
+  const values = new Map(), reads = [];
+  const add = (token, changes = {}) => {
+    const value = { id: token, object: 'confirmation_token', status: 'pending',
+      expires_at: new Date(Date.now() + 300000).toISOString(),
+      payment_method_preview: { type: 'card', category: 'card' }, billing_address: structuredClone(f.input.billing.address), ...changes };
+    values.set(token, value); return value;
+  };
+  f.provider.verifyToken = async (token, accountId, billing, deadline) => {
+    f.provider.tokenReads++;
+    const proof = await ShopperWhopProvider.prototype.verifyToken.call({ async shopperRead(path, until) {
+      assert.equal(path, `/confirmation_tokens/${token}?account_id=${f.binding.accountId}`);
+      assert.equal(accountId, f.binding.accountId); assert.equal(until, deadline); assert.ok(until > Date.now());
+      reads.push(token);
+      if (!values.has(token)) throw new FeeError('shopper_provider_unavailable', 'Synthetic foreign-account 404.', 503);
+      return structuredClone(values.get(token));
+    } }, token, accountId, billing, deadline);
+    if (afterVerify) await afterVerify(token, proof);
+    return proof;
+  };
+  return { values, reads, add };
+}
+function serializedCheckoutFixture(f, beforeLock) {
+  let tail = Promise.resolve();
+  f.pool.connect = async () => {
+    let unlock;
+    return { async query(sql, values) {
+      if (sql.startsWith('SELECT * FROM mulch_shopper_checkouts') && sql.endsWith('FOR UPDATE')) {
+        const previous = tail; tail = new Promise(resolve => { unlock = resolve; });
+        await previous;
+        if (beforeLock) await beforeLock();
+      }
+      try { return await f.pool.query(sql, values); }
+      finally { if (sql === 'COMMIT' || sql === 'ROLLBACK') { unlock?.(); unlock = undefined; } }
+    }, release() { unlock?.(); } };
+  };
+}
+function verifiedPair() {
+  let verified = 0, release;
+  const both = new Promise(resolve => { release = resolve; });
+  return async () => { if (++verified === 2) release(); await both; };
+}
+function commandFixture(f, created, credential) {
+  const row = f.state.checkouts.get(created.id), snapshot = openOrderSnapshot(row, f.env.PAYLOAD_ENCRYPTION_KEY);
+  const intent = { credential, orderReference: `mulch-checkout:${row.id}`, priceMinor: snapshot.cart.priceMinor,
+    expectedGrossMinor: snapshot.cart.grossMinor, expectedTaxMinor: snapshot.cart.taxMinor, taxTreatment: snapshot.cart.overrideTaxType,
+    billingAddress: snapshot.cart.billingAddress, shippingAddress: snapshot.cart.shippingAddress };
+  row.command_hash = snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY, 'engine-command', intent);
+  row.engine_input_ciphertext = new Vault(f.env.PAYLOAD_ENCRYPTION_KEY).seal(intent, `mulch-shopper-command:${row.id}`);
+  return row; // Synthetic historical seed only; no production repair is permitted.
+}
+function openedCommand(f, row) {
+  return new Vault(f.env.PAYLOAD_ENCRYPTION_KEY).open(row.engine_input_ciphertext, `mulch-shopper-command:${row.id}`);
+}
+
+test('fresh refused, expired, foreign and full-billing-mismatched tokens allow a corrected token on the original unsealed cart', async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('No provider network calls are allowed'));
+  const cases = [
+    { name: 'refused', changes: { status: 'used' }, code: 'shopper_token_invalid' },
+    { name: 'expired', changes: { expires_at: new Date(Date.now() - 1000).toISOString() }, code: 'shopper_token_invalid' },
+    { name: 'foreign', foreign: true, code: 'shopper_provider_unavailable' },
+    ...['country', 'state', 'postal_code', 'city', 'line1', 'line2'].map(field => ({ name: `billing ${field}`, field, code: 'shopper_token_location_mismatch' }))
+  ];
+  for (const item of cases) await t.test(item.name, async () => {
+    const f = fixture({}, {}, true), policy = scopedPolicy(f), tokens = tokenProofFixture(f);
+    const created = await f.checkout.create(f.row.id, f.input), original = structuredClone(f.state.checkouts.get(created.id));
+    if (!item.foreign) {
+      const refused = tokens.add('ctok_Refused', item.changes);
+      if (item.field) refused.billing_address[item.field] = 'Different';
+    }
+    tokens.add('ctok_Corrected');
+    const quotes = f.provider.native.quoteCalls.length;
+    await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Refused' }), { code: item.code });
+    assert.deepEqual(f.state.checkouts.get(created.id), original);
+    assert.equal(f.state.sql.filter(q => q.sql.startsWith('UPDATE mulch_shopper_checkouts')).length, 0);
+    assert.equal(f.ledger.attempts.size, 0); assert.equal(policy.reservations.length, 0);
+    assert.equal(f.provider.native.quoteCalls.length, quotes); assert.equal(f.provider.native.paymentCalls.length, 0);
+    assert.deepEqual(await f.checkout.create(f.row.id, f.input), created);
+    const result = await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Corrected' });
+    assert.equal(result.id, created.id); assert.equal(result.status, 'succeeded');
+    const sealed = f.state.checkouts.get(created.id), command = openedCommand(f, sealed);
+    assert.equal(command.credential, 'ctok_Corrected'); assert.equal(sealed.snapshot_ciphertext, original.snapshot_ciphertext);
+    assert.equal(sealed.command_hash, snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY, 'engine-command', command));
+    assert.equal(f.state.sql.filter(q => q.sql.includes('SET engine_input_ciphertext')).length, 1);
+    assert.equal(f.ledger.attempts.size, 1); assert.equal(policy.reservations.length, 1);
+    assert.equal(f.provider.native.paymentCalls.length, 1); assert.equal(f.provider.native.chargeCount, 1);
+    tokens.values.get('ctok_Corrected').status = 'used';
+    assert.equal((await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Corrected' })).status, 'succeeded');
+    assert.equal(f.provider.tokenReads, 2); assert.equal(f.provider.native.paymentCalls.length, 1);
+  });
+});
+
+test('competing same verified token seals one original command, attempt and POST across checkout instances', { timeout: 5000 }, async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('No provider network calls are allowed'));
+  const f = fixture({}, {}, true), policy = scopedPolicy(f), tokens = tokenProofFixture(f, verifiedPair());
+  tokens.add('ctok_Fixture'); serializedCheckoutFixture(f);
+  const other = createShopperCheckout(f.deps), created = await f.checkout.create(f.row.id, f.input);
+  const results = await Promise.all([f.checkout, other].map(checkout => checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' })));
+  assert.ok(results.every(result => result.id === created.id)); assert.ok(results.some(result => result.status === 'succeeded'));
+  assert.equal(tokens.reads.length, 2); assert.equal(f.state.sql.filter(q => q.sql.includes('SET engine_input_ciphertext')).length, 1);
+  assert.equal(f.ledger.attempts.size, 1); assert.equal(policy.reservations.length, 1);
+  assert.equal(f.provider.native.paymentCalls.length, 1); assert.equal(f.provider.native.chargeCount, 1);
+  tokens.values.get('ctok_Fixture').status = 'used';
+  assert.equal((await other.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' })).status, 'succeeded');
+  assert.equal(tokens.reads.length, 2); assert.equal(f.provider.native.paymentCalls.length, 1);
+});
+
+test('competing different verified tokens keep only the winning original; losing token cannot replace it', { timeout: 5000 }, async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('No provider network calls are allowed'));
+  const f = fixture({}, {}, true), policy = scopedPolicy(f), tokens = tokenProofFixture(f, verifiedPair());
+  tokens.add('ctok_First'); tokens.add('ctok_Second'); serializedCheckoutFixture(f);
+  const other = createShopperCheckout(f.deps), created = await f.checkout.create(f.row.id, f.input);
+  const results = await Promise.allSettled([f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_First' }),
+    other.pay(created.id, created.token, { confirmationToken: 'ctok_Second' })]);
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(results.find(result => result.status === 'rejected').reason.code, 'shopper_checkout_changed');
+  const sealed = structuredClone(f.state.checkouts.get(created.id)), winner = openedCommand(f, sealed).credential;
+  const loser = winner === 'ctok_First' ? 'ctok_Second' : 'ctok_First';
+  assert.equal(tokens.reads.length, 2); assert.equal(f.state.sql.filter(q => q.sql.includes('SET engine_input_ciphertext')).length, 1);
+  assert.equal(f.ledger.attempts.size, 1); assert.equal(policy.reservations.length, 1);
+  assert.equal(f.provider.native.paymentCalls.length, 1); assert.equal(f.provider.native.chargeCount, 1);
+  assert.equal(f.provider.native.paymentCalls[0].body.confirmation_token, winner);
+  await assert.rejects(() => other.pay(created.id, created.token, { confirmationToken: loser }), { code: 'shopper_checkout_changed' });
+  tokens.values.get(winner).status = 'used';
+  assert.equal((await other.pay(created.id, created.token, { confirmationToken: winner })).status, 'succeeded');
+  const { action_ciphertext: ignoredBefore, ...immutableBefore } = sealed;
+  const { action_ciphertext: ignoredAfter, ...immutableAfter } = f.state.checkouts.get(created.id);
+  assert.deepEqual(immutableAfter, immutableBefore); assert.equal(tokens.reads.length, 2);
+  assert.equal(f.provider.native.paymentCalls.length, 1);
+});
+
+test('previously sealed refused-token originals are never repaired or replaced by a corrected token', async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('No provider network calls are allowed'));
+  const f = fixture(), tokens = tokenProofFixture(f), created = await f.checkout.create(f.row.id, f.input);
+  tokens.add('ctok_Refused', { status: 'used' }); tokens.add('ctok_Corrected');
+  const original = structuredClone(commandFixture(f, created, 'ctok_Refused'));
+  await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Corrected' }), { code: 'shopper_checkout_changed' });
+  assert.equal(tokens.reads.length, 0);
+  await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Refused' }), { code: 'shopper_token_invalid' });
+  assert.deepEqual(f.state.checkouts.get(created.id), original);
+  assert.equal(f.ledger.attempts.size, 0); assert.equal(f.provider.native.paymentCalls.length, 0);
+});
+
+test('token expiry or authority change while waiting for the sealing lock leaves a fresh command unsealed', async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('No provider network calls are allowed'));
+  for (const kind of ['token expiry', 'binding change', 'grant revocation']) await t.test(kind, async t => {
+    const f = fixture({}, {}, true), policy = scopedPolicy(f), tokens = tokenProofFixture(f);
+    const created = await f.checkout.create(f.row.id, f.input), original = structuredClone(f.state.checkouts.get(created.id));
+    const proof = tokens.add('ctok_Fixture');
+    serializedCheckoutFixture(f, () => {
+      if (kind === 'token expiry') t.mock.method(Date, 'now', () => Date.parse(proof.expires_at));
+      else if (kind === 'binding change') f.binding.accountId = 'biz_Changed';
+      else policy.revoked = true;
+    });
+    await assert.rejects(() => f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' }),
+      { code: kind === 'token expiry' ? 'shopper_token_invalid' : kind === 'binding change' ? 'shopper_checkout_changed' : 'merchant_payment_not_authorized' });
+    assert.deepEqual(f.state.checkouts.get(created.id), original); assert.equal(f.ledger.attempts.size, 0);
+    assert.equal(policy.reservations.length, 0); assert.equal(f.provider.native.paymentCalls.length, 0);
+  });
+});
+
+test('isolated PostgreSQL: checkout identity/commands immutable, review revocation allowed', { skip: !isolatedPostgres }, async t => {
+  const { pool, cleanup } = await isolatedCheckoutDatabase();
+  t.mock.method(globalThis, 'fetch', () => assert.fail('No native network calls are allowed'));
   try {
-    execFileSync(join(bin, 'initdb'), ['-D', data, '-A', 'trust', '-U', 'fixture', '--no-locale'], { stdio: 'pipe' });
-    execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-F -c listen_addresses='' -k ${root} -p ${port}`, '-w', 'start'], { stdio: 'pipe' });
-    started = true;
-    // No DATABASE_URL, TCP listening, native DB or session credential is consulted.
-    pool = new pg.Pool({ host: root, port, user: 'fixture', database: 'postgres' });
     await pool.query(`CREATE TABLE mulch_schema_migrations(version integer PRIMARY KEY);
       CREATE TABLE mulch_users(id uuid PRIMARY KEY);
       CREATE TABLE mulch_app_stores(id uuid PRIMARY KEY);
@@ -465,9 +646,7 @@ test('migration installs only in a disposable Unix-socket cluster; checkout iden
     await assert.rejects(() => pool.query("UPDATE mulch_shopper_checkout_reviews SET tax_mode='inclusive' WHERE id=$1", [reviewId]), e => e.code === '23514');
     await assert.rejects(() => pool.query('DELETE FROM mulch_shopper_checkouts WHERE id=$1', [id]), e => e.code === '23514');
   } finally {
-    if (pool) await pool.end();
-    if (started) execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
-    rmSync(root, { recursive: true, force: true });
+    await cleanup();
   }
 });
 
@@ -686,16 +865,9 @@ test('legacy uncertain submitted original retains unknown status and markers wit
   assert.deepEqual(a,before);assert.equal(f.ledger.store.pending_attempt_id,a.id);
 });
 
-test('disposable PostgreSQL: real fresh v2 checkout and legacy unsubmitted/captured contracts, no native network', {timeout:45000},async t=>{
-  const bin='/usr/lib/postgresql/16/bin';
-  if(!existsSync(join(bin,'initdb'))||process.getuid?.()===0)return t.skip('Nonroot disposable PostgreSQL 16 is unavailable.');
-  const root=mkdtempSync(join(tmpdir(),'mulch-address-checkout-')),data=join(root,'data'),port=Number(process.env.TEST_PG_PORT||6544);
-  assert.ok(Number.isSafeInteger(port)&&port>=1024&&port<=65535);
-  let started=false,pool;
+test('isolated PostgreSQL: real fresh v2 checkout and legacy unsubmitted/captured contracts, no native network', {timeout:45000,skip:!isolatedPostgres},async t=>{
+  const {pool,cleanup}=await isolatedCheckoutDatabase();
   try {
-    execFileSync(join(bin,'initdb'),['-D',data,'-A','trust','-U','fixture','--no-locale'],{stdio:'pipe'});
-    execFileSync(join(bin,'pg_ctl'),['-D',data,'-l',join(root,'postgres.log'),'-o',`-F -c listen_addresses='' -k ${root} -p ${port}`,'-w','start'],{stdio:'pipe'});
-    started=true;pool=new pg.Pool({host:root,port,user:'fixture',database:'postgres',max:8});
     t.mock.method(globalThis,'fetch',()=>assert.fail('No native network calls are allowed'));
     await pool.query(readFileSync(new URL('../../fee-service/migrations/001_fee_ledger.sql',import.meta.url),'utf8'));
     await pool.query(`CREATE TABLE IF NOT EXISTS mulch_schema_migrations(version integer PRIMARY KEY);
@@ -720,6 +892,18 @@ test('disposable PostgreSQL: real fresh v2 checkout and legacy unsubmitted/captu
       const policy=scopedPolicy(f,['one_time']);
       f.checkout=createShopperCheckout({...f.deps,pool});return policy;
     }
+    function uniqueD2Payment(f) {
+      const submit=f.provider.createPayment.bind(f.provider);
+      f.provider.createPayment=async(body,key)=>{
+        const payment=await submit(body,key);
+        if(!payment.id.startsWith('pay_D2')) {
+          const original=payment.id;
+          payment.id=`pay_D2${f.row.id.replaceAll('-','')}${original.replaceAll('_','')}`;
+          f.provider.native.payments.delete(original);f.provider.native.payments.set(payment.id,payment);
+        }
+        return payment;
+      };
+    }
     await t.test('new actual checkout seals v2, keeps API version 1 and full-name address mapping through payment',async()=>{
       const f=fixture({}, {}, true);await seedBase(f);const policy=actualCheckout(f);
       const created=await f.checkout.create(f.row.id,f.input);
@@ -733,6 +917,59 @@ test('disposable PostgreSQL: real fresh v2 checkout and legacy unsubmitted/captu
       assert.equal(policy.reservations.length,1);assert.equal(f.provider.native.chargeCount,1);
       assert.equal((await pool.query('SELECT count(*) FROM mulch_fee_attempts WHERE store_id=$1',[f.row.id])).rows[0].count,'1');
       await assert.rejects(()=>pool.query("UPDATE mulch_shopper_checkouts SET config_hash=$2 WHERE id=$1",[row.id,'f'.repeat(64)]),{code:'23514'});
+    });
+    await t.test('D2: refused, expired, foreign and billing-mismatched tokens leave no seal or attempt; corrected token pays once',async()=>{
+      const f=fixture({}, {}, true);await seedBase(f);const policy=actualCheckout(f);uniqueD2Payment(f);
+      const tokens=tokenProofFixture(f),created=await f.checkout.create(f.row.id,f.input);
+      const original=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[created.id])).rows[0];
+      tokens.add('ctok_Refused',{status:'used'});
+      tokens.add('ctok_Expired',{expires_at:new Date(Date.now()-1000).toISOString()});
+      tokens.add('ctok_Billing').billing_address.line1='Synthetic other street';tokens.add('ctok_Corrected');
+      const quotes=f.provider.native.quoteCalls.length;
+      for(const [confirmationToken,code] of [['ctok_Refused','shopper_token_invalid'],['ctok_Expired','shopper_token_invalid'],
+        ['ctok_Foreign','shopper_provider_unavailable'],['ctok_Billing','shopper_token_location_mismatch']]) {
+        await assert.rejects(()=>f.checkout.pay(created.id,created.token,{confirmationToken}),{code});
+        assert.deepEqual((await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[created.id])).rows[0],original);
+        assert.equal((await pool.query('SELECT count(*) FROM mulch_fee_attempts WHERE store_id=$1',[f.row.id])).rows[0].count,'0');
+        assert.equal(policy.reservations.length,0);assert.equal(f.provider.native.paymentCalls.length,0);
+        assert.equal(f.provider.native.quoteCalls.length,quotes);
+      }
+      assert.deepEqual(await f.checkout.create(f.row.id,f.input),created);
+      assert.equal((await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Corrected'})).status,'succeeded');
+      const sealed=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[created.id])).rows[0];
+      assert.equal(openedCommand(f,sealed).credential,'ctok_Corrected');assert.equal(sealed.snapshot_ciphertext,original.snapshot_ciphertext);
+      assert.equal((await pool.query('SELECT count(*) FROM mulch_fee_attempts WHERE store_id=$1',[f.row.id])).rows[0].count,'1');
+      assert.equal(policy.reservations.length,1);assert.equal(f.provider.native.paymentCalls.length,1);assert.equal(f.provider.native.chargeCount,1);
+      tokens.values.get('ctok_Corrected').status='used';
+      assert.equal((await f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_Corrected'})).status,'succeeded');
+      assert.equal(tokens.reads.length,5);assert.equal(f.provider.native.paymentCalls.length,1);
+      await assert.rejects(()=>pool.query('UPDATE mulch_shopper_checkouts SET engine_input_ciphertext=$2 WHERE id=$1',
+        [created.id,'SYNTHETIC_REPLACEMENT_FORBIDDEN']),{code:'23514'});
+    });
+    for(const different of [false,true])await t.test(`D2: competing ${different?'different':'same'} verified tokens use one durable command, attempt and POST`,async()=>{
+      const f=fixture({}, {}, true);await seedBase(f);const policy=actualCheckout(f);uniqueD2Payment(f);
+      const tokens=tokenProofFixture(f,verifiedPair());tokens.add('ctok_First');if(different)tokens.add('ctok_Second');
+      const other=createShopperCheckout({...f.deps,pool}),created=await f.checkout.create(f.row.id,f.input);
+      const original=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[created.id])).rows[0];
+      const results=await Promise.allSettled([f.checkout.pay(created.id,created.token,{confirmationToken:'ctok_First'}),
+        other.pay(created.id,created.token,{confirmationToken:different?'ctok_Second':'ctok_First'})]);
+      assert.equal(results.filter(result=>result.status==='fulfilled').length,different?1:2);
+      if(different)assert.equal(results.find(result=>result.status==='rejected').reason.code,'shopper_checkout_changed');
+      const sealed=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[created.id])).rows[0],intent=openedCommand(f,sealed);
+      assert.equal(sealed.snapshot_ciphertext,original.snapshot_ciphertext);
+      assert.equal(sealed.command_hash,snapshotMac(f.env.PAYLOAD_ENCRYPTION_KEY,'engine-command',intent));
+      const attempts=(await pool.query('SELECT * FROM mulch_fee_attempts WHERE store_id=$1',[f.row.id])).rows;
+      assert.equal(attempts.length,1);assert.equal(attempts[0].request_hash,sealed.command_hash);assert.ok(attempts[0].first_submit_at);
+      assert.equal(policy.reservations.length,1);assert.equal(f.provider.native.paymentCalls.length,1);assert.equal(f.provider.native.chargeCount,1);
+      assert.equal(f.provider.native.paymentCalls[0].body.confirmation_token,intent.credential);
+      tokens.values.get(intent.credential).status='used';
+      assert.equal((await other.pay(created.id,created.token,{confirmationToken:intent.credential})).status,'succeeded');
+      if(different)await assert.rejects(()=>other.pay(created.id,created.token,{confirmationToken:intent.credential==='ctok_First'?'ctok_Second':'ctok_First'}),
+        {code:'shopper_checkout_changed'});
+      const latest=(await pool.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1',[created.id])).rows[0];
+      assert.equal(latest.command_hash,sealed.command_hash);assert.equal(latest.engine_input_ciphertext,sealed.engine_input_ciphertext);
+      assert.equal(latest.snapshot_ciphertext,sealed.snapshot_ciphertext);assert.equal(tokens.reads.length,2);
+      assert.equal(f.provider.native.paymentCalls.length,1);assert.equal(policy.reservations.length,1);
     });
     await t.test('persisted legacy unsubmitted and prepared originals fail before provider, FeeEngine or grant and remain byte-for-byte immutable',async()=>{
       for(const prepared of [false,true]) {
@@ -786,9 +1023,7 @@ test('disposable PostgreSQL: real fresh v2 checkout and legacy unsubmitted/captu
       const p=testOrderPayload(saved,f.env.PAYLOAD_ENCRYPTION_KEY);assert.equal(p.order.billingAddress.firstName,'Buyer Private Name');assert.equal(p.order.shippingAddress.lastName,'');
     });
   } finally {
-    if(pool)await pool.end();
-    if(started)execFileSync(join(bin,'pg_ctl'),['-D',data,'-m','immediate','-w','stop'],{stdio:'pipe'});
-    rmSync(root,{recursive:true,force:true});
+    await cleanup();
   }
 });
 

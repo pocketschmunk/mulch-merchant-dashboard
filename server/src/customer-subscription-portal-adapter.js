@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { API_VERSION_DATE } from '@mulch/merchant-fees/src/whop.js';
 import { fail, uuid } from './security.js';
 import { premium } from './validation.js';
 import { MERCHANT_WHOP_PARENT } from './merchant-whop.js';
+import { openOrderSnapshot, verifyCapturedCheckout, buildShopperOrderPayload, snapshotMac } from './shopper-order-contract.js';
 
 const TERMINAL = new Set(['canceled', 'failed', 'review']);
 const STATUS = Object.freeze({ enrolled: 'scheduled', trialing: 'trialing', active: 'active', paused: 'active',
@@ -136,6 +137,191 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
     if (anchor == null) return null;
     return date(new Date(Date.parse(date(anchor)) + days * 86400000));
   }
+  const same = (a, b) => digest(a) === digest(b);
+  const money = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,15})$/.test(value);
+  const timestamp = value => value != null && Number.isFinite(Date.parse(value));
+  const scopeMatches = (row, saved) => row && row.store_id === saved.store_id && row.owner_id === saved.owner_id
+    && row.account_id === saved.account_id && row.customer_subject === saved.customer_subject;
+  const permanentMatches = (binding, saved) => binding && binding.storeId === saved.store_id && binding.ownerId === saved.owner_id
+    && binding.accountId === saved.account_id && binding.shopId === saved.shop_id && binding.shopDomain === saved.shop_domain
+    && binding.parentAccountId === saved.parent_account_id;
+  function historyOrigin(saved, checkout, key) {
+    const original = deliveryVault.open(saved.snapshot_ciphertext, `mulch-customer-subscription:${saved.id}`);
+    const snapshot = openOrderSnapshot(checkout, key), terms = saved.terms;
+    if (!permanentMatches(original.binding, saved) || !permanentMatches(snapshot.binding, saved)
+      || checkout.id !== saved.initial_checkout_id || checkout.product_id !== saved.product_id
+      || !same(original.input.items, snapshot.input.items) || !same(original.input.billing, snapshot.input.billing)
+      || !same(original.input.shippingAddress, snapshot.input.shippingAddress)
+      || snapshot.input.items.length !== 1 || snapshot.input.items[0].variantId !== terms.variantId
+      || snapshot.input.items[0].quantity !== terms.quantity || snapshot.catalog.variants.find(v => v.id === terms.variantId)?.priceMinor !== terms.catalogUnitMinor
+      || snapshot.cart.overrideTaxType !== terms.taxMode
+      || ['priceMinor','grossMinor','taxMinor'].some(k => !money(terms[k]) || snapshot.cart[k] !== terms[k])
+      || snapshot.goodsMinor !== terms.goodsMinor || snapshot.shippingMinor !== terms.shippingMinor
+      || snapshot.discountMinor !== terms.discountMinor) throw Error('Unverified original checkout');
+    return original;
+  }
+  async function historicalPricing(saved, cycle, checkout, snapshot, original, key, client) {
+    // These are append-only execution/consent receipts, not mutable current
+    // delivery rows, current publications, runtime flags or provider status.
+    const tables = (await client.query(`SELECT to_regclass('mulch_customer_retention_consumptions') AS retention,
+      to_regclass('mulch_customer_delivery_consumptions') AS delivery`)).rows[0];
+    const retained = tables?.retention ? (await client.query(`SELECT to_jsonb(x) AS consumption,to_jsonb(a) AS agreement,
+      to_jsonb(q) AS quote,to_jsonb(u) AS acceptance FROM mulch_customer_retention_agreements a
+      LEFT JOIN mulch_customer_retention_consumptions x ON x.agreement_id=a.id
+      LEFT JOIN mulch_customer_retention_quotes q ON q.id=a.quote_id
+      LEFT JOIN mulch_customer_upsell_acceptances u ON u.id=a.id
+      WHERE a.subscription_id=$1 AND a.cycle_number=$2`, [saved.id, cycle.cycle_number])).rows : [];
+    const delivered = tables?.delivery ? (await client.query(`SELECT to_jsonb(x) AS consumption,to_jsonb(b) AS checkout_link,
+      to_jsonb(o) AS delivery_order FROM mulch_customer_delivery_consumptions x
+      LEFT JOIN mulch_customer_delivery_checkouts b ON b.consumption_id=x.id
+      LEFT JOIN mulch_customer_delivery_orders o ON o.consumption_id=x.id
+      WHERE x.subscription_id=$1 AND x.cycle_number=$2`, [saved.id, cycle.cycle_number])).rows : [];
+    const pricing = snapshot.config.offerPricing;
+    if (retained.length > 1 || delivered.length > 1 || retained.length && delivered.length) throw Error('Conflicting history');
+    if (retained.length) {
+      const { consumption:x, agreement:a, quote:q, acceptance:u } = retained[0];
+      const contract = deliveryVault.open(q.proof_ciphertext, `mulch-retention-quote:${q.id}`).contract;
+      if (x.store_id !== saved.store_id || x.owner_id !== saved.owner_id || x.subscription_id !== saved.id
+        || x.cycle_id !== cycle.id || x.checkout_id !== checkout.id || x.cycle_number !== cycle.cycle_number
+        || x.snapshot_config_hash !== checkout.config_hash || !x.consumed_at
+        || a.id !== x.agreement_id || a.quote_id !== q.id || a.intent_id !== q.intent_id
+        || [a,q].some(r => r.store_id !== saved.store_id || r.owner_id !== saved.owner_id || r.subscription_id !== saved.id || r.cycle_number !== cycle.cycle_number)
+        || q.account_id !== saved.account_id || q.shop_id !== saved.shop_id || q.shop_domain !== saved.shop_domain
+        || q.subscription_terms_hash !== saved.terms_hash || digest(contract) !== q.terms_hash || a.terms_hash !== q.terms_hash
+        || ![a.accepted_at,q.expires_at,x.consumed_at].every(timestamp)
+        || Date.parse(a.accepted_at) >= Date.parse(q.expires_at) || Date.parse(a.accepted_at) > Date.parse(x.consumed_at)
+        || Date.parse(x.consumed_at) > Date.parse(date(cycle.captured_at))
+        || !/^[a-f0-9]{64}$/.test(a.consent_hash || '') || u?.id !== a.id || u.kind !== 'retention'
+        || u.store_id !== saved.store_id || u.owner_id !== saved.owner_id || u.account_id !== saved.account_id
+        || u.shop_id !== saved.shop_id || u.shop_domain !== saved.shop_domain || u.source_id !== a.intent_id
+        || u.publication_id !== q.publication_id || u.offer_id !== q.offer_id || u.offer_version !== q.offer_version
+        || u.consent_hash !== a.consent_hash || !u.submission_started_at || !u.accepted_at
+        || contract.subscriptionId !== saved.id || contract.cycleNumber !== cycle.cycle_number || contract.subscriptionTermsHash !== saved.terms_hash
+        || contract.binding.store_id !== saved.store_id || contract.binding.owner_id !== saved.owner_id
+        || contract.binding.account_id !== saved.account_id || contract.binding.shop_id !== saved.shop_id || contract.binding.shop_domain !== saved.shop_domain
+        || date(contract.dueAt) !== date(cycle.due_at) || date(q.due_at) !== date(cycle.due_at)
+        || contract.offerId !== q.offer_id || contract.offerVersion !== q.offer_version || contract.publicationId !== q.publication_id
+        || contract.basisPoints !== q.basis_points || contract.discountPercent !== q.discount_percent
+        || digest({ ...snapshot.input, requestId:null }) !== contract.inputHash || !same(snapshot.config.shipping, contract.shipping)
+        || !pricing || pricing.kind !== 'cancel-flow' || pricing.retentionAgreementId !== a.id || pricing.retentionQuoteId !== q.id
+        || pricing.retentionTermsHash !== a.terms_hash || pricing.subscriptionId !== saved.id || pricing.cycleNumber !== cycle.cycle_number
+        || pricing.offerId !== q.offer_id || pricing.offerVersion !== q.offer_version || pricing.publicationId !== q.publication_id
+        || pricing.basisPoints !== contract.basisPoints || !same(pricing.resourceConfig, contract.resourceConfig)
+        || ['originalGoodsMinor','goodsMinor','discountMinor'].some(k => pricing[k] !== contract.totals[k])
+        || snapshot.discountMinor !== contract.totals.discountMinor || snapshot.config.delivery) throw Error('Unverified retention');
+      return { prices:contract.totals, address:original.input.shippingAddress };
+    }
+    if (pricing?.kind === 'cancel-flow' || pricing?.retentionAgreementId) throw Error('Missing retention proof');
+    if (saved.terms.discountBasisPoints > 0) {
+      if (!pricing || pricing.kind !== 'subscription-rule' || pricing.offerId !== saved.offer_id || pricing.offerVersion !== saved.offer_version
+        || pricing.productId !== saved.terms.shopifyProductId || pricing.basisPoints !== saved.terms.discountBasisPoints
+        || digest({ config:pricing.resourceConfig, version:pricing.offerVersion }) !== saved.terms.offerHash
+        || pricing.goodsMinor !== saved.terms.goodsMinor || pricing.discountMinor !== saved.terms.discountMinor) throw Error('Unverified original discount');
+    } else if (pricing && (pricing.kind !== 'subscription-rule' || pricing.basisPoints !== 0 || pricing.offerId !== saved.offer_id
+      || pricing.offerVersion !== saved.offer_version || digest({ config:pricing.resourceConfig, version:pricing.offerVersion }) !== saved.terms.offerHash)) throw Error('Unaccepted pricing');
+    if (!delivered.length) {
+      if (snapshot.config.delivery) throw Error('Missing delivery proof');
+      return { prices:saved.terms, address:original.input.shippingAddress };
+    }
+    const { consumption:x, checkout_link:b, delivery_order:o } = delivered[0];
+    const payload = deliveryVault.open(x.address_ciphertext, `mulch-customer-portal-delivery:${x.delivery_id}`);
+    if (![x,b,o].every(r => scopeMatches(r, saved)) || x.subscription_id !== saved.id || x.cycle_id !== cycle.id
+      || x.cycle_number !== cycle.cycle_number || b.consumption_id !== x.id || o.consumption_id !== x.id
+      || b.checkout_id !== checkout.id || o.checkout_id !== checkout.id || b.snapshot_hash !== snapshotMac(key, 'delivery-checkout', snapshot)
+      || o.shopify_order_id !== cycle.order_proof.shopify_order_id || o.payload_hash !== cycle.order_proof.payload_hash
+      || !same(payload.prices, x.prices) || !same(snapshot.config.delivery, { subscriptionId:saved.id,cycleNumber:cycle.cycle_number,
+        deliveryId:x.delivery_id,deliveryVersion:x.delivery_version,requestedDeliveryAt:date(x.delivery_at) })) throw Error('Unverified delivery');
+    if (payload.proposalId) {
+      const receipts = (await client.query(`SELECT to_jsonb(p) AS proposal,to_jsonb(a) AS acceptance,to_jsonb(r) AS receipt
+        FROM mulch_customer_delivery_proposals p LEFT JOIN mulch_customer_delivery_acceptances a ON a.proposal_id=p.id
+        LEFT JOIN mulch_customer_portal_delivery_receipts r ON r.action_id=a.action_id WHERE p.id=$1`, [payload.proposalId])).rows;
+      if (receipts.length !== 1) throw Error('Missing delivery consent');
+      const { proposal:p, acceptance:a, receipt:r } = receipts[0];
+      const proof = deliveryVault.open(p.quote_ciphertext, `mulch-customer-delivery-proposal:${p.id}`);
+      const result = deliveryVault.open(r.result_ciphertext, `mulch-customer-portal-delivery-receipt:${r.action_id}`);
+      const inputHash = digest({ ...binding({storeId:saved.store_id,customerId:saved.customer_subject,accountId:saved.account_id}),
+        ownerId:saved.owner_id,subscriptionId:saved.id,deliveryId:x.delivery_id,actionId:a.action_id,proposalId:p.id,
+        expectedVersion:a.expected_version,accepted:true,onlyFuture:true,acceptedTotalMinor:a.accepted_total_minor,acceptedQuoteHash:a.accepted_quote_hash });
+      if (![p,a,r].every(row => scopeMatches(row, saved) && row.subscription_id === saved.id && row.delivery_id === x.delivery_id)
+        || a.proposal_id !== p.id || a.expected_version !== p.expected_version || x.delivery_version < p.expected_version + 1
+        || a.accepted_quote_hash !== p.proposal_hash || a.accepted_total_minor !== x.prices.grossMinor
+        || p.proposal_hash !== digest({id:p.id,inputHash:p.input_hash,prices:p.prices,quoteHash:p.quote_hash,expiresAt:date(p.expires_at)})
+        || a.input_hash !== inputHash
+        || p.address_ciphertext !== x.address_ciphertext || !same(p.prices, x.prices) || !same(proof.input.shippingAddress, payload.address)
+        || !permanentMatches(proof.binding, saved) || proof.quote.nativeQuoteVerified !== true || proof.quote.chargePerformed !== false
+        || proof.quote.quoteHash !== p.quote_hash || ['goodsMinor','shippingMinor','priceMinor','grossMinor','taxMinor','taxMode'].some(k => proof.quote[k] !== x.prices[k])
+        || ![a.created_at,p.expires_at,x.created_at,r.committed_at].every(timestamp)
+        || Date.parse(a.created_at) >= Date.parse(p.expires_at) || Date.parse(a.created_at) > Date.parse(x.created_at)
+        || r.action_id !== a.action_id || r.input_hash !== a.input_hash || !r.committed_at || digest(result) !== r.result_hash
+        || result.verified !== true || result.storeId !== saved.store_id || result.accountId !== saved.account_id || result.customerId !== saved.customer_subject
+        || result.actionId !== a.action_id || result.delivery.id !== x.delivery_id || result.delivery.subscriptionId !== saved.id
+        || result.delivery.version !== p.expected_version + 1
+        || result.acceptance.proposalId !== p.id || result.acceptance.acceptedTotalMinor !== a.accepted_total_minor
+        || result.acceptance.acceptedQuoteHash !== a.accepted_quote_hash || !same(result.acceptedPrices, x.prices)) throw Error('Unverified delivery consent');
+    } else if (!same(payload.address, original.input.shippingAddress)
+      || ['goodsMinor','shippingMinor','priceMinor','grossMinor','taxMinor','taxMode'].some(k => x.prices[k] !== saved.terms[k])) throw Error('Unaccepted delivery change');
+    if (x.prices.goodsMinor !== saved.terms.goodsMinor) throw Error('Unaccepted merchandise change');
+    return { prices:x.prices, address:payload.address };
+  }
+  async function paidHistory(saved, cycles, client) {
+    const key = Buffer.isBuffer(deliveryVault?.key) && deliveryVault.key.length === 32 ? deliveryVault.key.toString('hex') : null;
+    if (!key || typeof deliveryVault.open !== 'function') return false;
+    try {
+      const initial = (await client.query('SELECT * FROM mulch_shopper_checkouts WHERE id=$1', [saved.initial_checkout_id])).rows;
+      if (initial.length !== 1) return false;
+      const original = historyOrigin(saved, initial[0], key);
+      const proofs = (await client.query(`SELECT c.id AS cycle_id,
+        CASE WHEN a.id IS NOT NULL THEN to_jsonb(a) || jsonb_build_object('gross_minor',a.gross_minor::text,
+          'tax_minor',a.tax_minor::text,'fee_minor',a.fee_minor::text,'actual_fee_minor',a.actual_fee_minor::text,
+          'refunded_minor',a.refunded_minor::text) END AS attempt_proof,
+        to_jsonb(k) AS checkout_proof,to_jsonb(o) AS order_proof,to_jsonb(f) AS fee_store_proof
+        FROM mulch_customer_subscription_cycles c LEFT JOIN mulch_fee_attempts a
+        ON a.id=c.attempt_id AND a.store_id=$2::text AND a.payment_id=c.payment_id
+        AND a.command_key='mulch-checkout-' || c.checkout_id::text AND a.order_reference='mulch-checkout:' || c.checkout_id::text
+        LEFT JOIN mulch_shopper_checkouts k ON k.id=c.checkout_id
+        LEFT JOIN mulch_shopper_orders o ON o.checkout_id=c.checkout_id LEFT JOIN mulch_fee_stores f ON f.id=$2::text
+        WHERE c.subscription_id=$1 AND c.state='paid' ORDER BY c.cycle_number LIMIT 121`, [saved.id,saved.store_id])).rows;
+      if (proofs.length !== cycles.length || new Set(proofs.map(p => p.cycle_id)).size !== cycles.length) return false;
+      for (const savedCycle of cycles) {
+        const proof = proofs.find(p => p.cycle_id === savedCycle.id);
+        if (!proof) return false;
+        const cycle = { ...savedCycle, ...proof };
+        // to_jsonb encodes timestamptz with an offset; normal pg rows provide a
+        // Date. Restore that representation before the shared exact ISO check.
+        const checkout = cycle.checkout_proof && { ...cycle.checkout_proof, expires_at:new Date(cycle.checkout_proof.expires_at) };
+        const attempt = cycle.attempt_proof && { ...cycle.attempt_proof, counted_at:new Date(cycle.attempt_proof.counted_at) };
+        const order = cycle.order_proof;
+        uuid(cycle.id); uuid(cycle.checkout_id); uuid(cycle.attempt_id);
+        if (!checkout || checkout.id !== cycle.checkout_id || !cycle.submission_started_at || !attempt || attempt.id !== cycle.attempt_id
+          || attempt.payment_id !== cycle.payment_id || attempt.status !== 'succeeded' || attempt.issue != null || !attempt.counted_at
+          || !money(attempt.fee_minor) || attempt.actual_fee_minor !== attempt.fee_minor
+          || cycle.capture_status !== attempt.status || date(cycle.captured_at) !== date(attempt.counted_at)
+          || cycle.captured_gross_minor !== attempt.gross_minor || cycle.captured_tax_minor !== attempt.tax_minor
+          || cycle.expected_fee_minor !== attempt.fee_minor || cycle.captured_fee_minor !== attempt.actual_fee_minor
+          || !order || order.checkout_id !== checkout.id || order.attempt_id !== attempt.id || order.payment_id !== attempt.payment_id
+          || order.store_id !== saved.store_id || order.owner_id !== saved.owner_id || order.account_id !== saved.account_id
+          || order.shop_id !== saved.shop_id || order.shop_domain !== saved.shop_domain || order.state !== 'recorded' || order.issue != null
+          || !order.recorded_at || !/^gid:\/\/shopify\/Order\/[1-9][0-9]*$/.test(order.shopify_order_id || '')
+          || order.checkout_tag !== `mulch-checkout-${checkout.id}`) return false;
+        verifyCapturedCheckout(checkout, attempt, cycle.fee_store_proof);
+        const snapshot = openOrderSnapshot(checkout, key);
+        if (!permanentMatches(snapshot.binding, saved) || checkout.product_id !== saved.product_id
+          || cycle.cycle_number === 0 && checkout.id !== saved.initial_checkout_id
+          || cycle.cycle_number > 0 && (checkout.id === saved.initial_checkout_id || checkout.request_id !== cycle.id)
+          || snapshot.catalog.variants.find(v => v.id === saved.terms.variantId)?.priceMinor !== saved.terms.catalogUnitMinor
+          || snapshot.catalog.variants.find(v => v.id === saved.terms.variantId)?.productId !== saved.terms.shopifyProductId
+          || !same(snapshot.input.items, original.input.items) || !same(snapshot.input.billing, original.input.billing)) return false;
+        const expected = await historicalPricing(saved, cycle, checkout, snapshot, original, key, client);
+        if (['priceMinor','grossMinor','taxMinor'].some(k => snapshot.cart[k] !== expected.prices[k])
+          || snapshot.goodsMinor !== expected.prices.goodsMinor || snapshot.shippingMinor !== expected.prices.shippingMinor
+          || snapshot.cart.overrideTaxType !== expected.prices.taxMode || !same(snapshot.input.shippingAddress, expected.address)) return false;
+        const payload = buildShopperOrderPayload(checkout, attempt, snapshot);
+        const hash = createHmac('sha256', deliveryVault.key).update('mulch-shopper-order-v1\0').update(JSON.stringify(payload)).digest('hex');
+        if (hash !== order.payload_hash) return false;
+      }
+      return true;
+    } catch { return false; }
+  }
   async function resumePlan(saved, client = pool) {
     const denied = reason => ({ reason, at: null });
     if (TERMINAL.has(saved.state)) return denied('terminal_subscription');
@@ -162,45 +348,53 @@ export function createCustomerSubscriptionPortalAdapter({ pool, models, env = {}
       AND a.command_key='mulch-checkout-' || c.checkout_id::text
       AND a.order_reference='mulch-checkout:' || c.checkout_id::text
       WHERE c.subscription_id=$1 ORDER BY c.cycle_number LIMIT 122`, [saved.id, saved.store_id])).rows;
-    if (saved.current_cycle === 0 && saved.terms.trialDays > 0) {
+    const hasTrial = saved.terms.trialDays > 0;
+    if (hasTrial) {
       const trial = cycles[0], end = Date.parse(date(saved.trial_ends_at));
-      if (!Number.isSafeInteger(saved.terms.trialDays) || saved.terms.trialDays > 90 || cycles.length !== 1
-        || trial.subscription_id !== saved.id || trial.cycle_number !== 0 || trial.state !== 'trial'
+      if (!Number.isSafeInteger(saved.terms.trialDays) || saved.terms.trialDays > 90 || !trial
+        || trial.subscription_id !== saved.id || trial.cycle_number !== 0 || trial.state !== 'trial' || trial.reconcile_count !== 0
+        || saved.terms.trialChargeMinor !== '0' || saved.terms.trialCreatesOrder !== false
         || trial.checkout_id || trial.attempt_id || trial.payment_id || trial.submission_started_at
+        || date(trial.due_at) !== date(saved.accepted_at) || !Number.isFinite(end)
         || end !== Date.parse(date(saved.accepted_at)) + saved.terms.trialDays * 86400000) return denied('original_trial_receipt_unverified');
-      const now = Date.parse(date((await client.query('SELECT clock_timestamp() AS observed_at')).rows[0]?.observed_at));
-      if (!Number.isFinite(now) || !Number.isFinite(end) || end <= now) return denied('original_trial_expired_new_consent_required');
-      return { at: date(saved.trial_ends_at), reason: null };
-    }
-    // No unresolved, failed, unknown or even pre-created unpaid future cycle can
-    // be reused at an old due_at. Resume never alters those immutable cycle dates.
-    if (cycles.some(c => c.state !== 'paid')) return denied('unpaid_cycle_requires_reconciliation');
+      uuid(trial.id);
+      if (saved.current_cycle === 0) {
+        if (cycles.length !== 1) return denied('unpaid_cycle_requires_reconciliation');
+        const now = Date.parse(date((await client.query('SELECT clock_timestamp() AS observed_at')).rows[0]?.observed_at));
+        if (!Number.isFinite(now) || end <= now) return denied('original_trial_expired_new_consent_required');
+        return { at: date(saved.trial_ends_at), reason: null };
+      }
+    } else if (saved.trial_ends_at != null) return denied('original_trial_receipt_unverified');
+    const paid = hasTrial ? cycles.slice(1) : cycles;
+    // Validate trial zero independently; it remains a no-money immutable receipt
+    // after cycle one and every later paid cycle, never a paid-zero substitute.
+    if (paid.some(c => c.state !== 'paid')) return denied('unpaid_cycle_requires_reconciliation');
     if (cycles.length !== saved.current_cycle + 1) return denied('missing_paid_cycle_proof');
-    for (const [number, cycle] of cycles.entries()) {
-      if (cycle.subscription_id !== saved.id || cycle.cycle_number !== number
+    for (const [number, cycle] of paid.entries()) {
+      if (cycle.subscription_id !== saved.id || cycle.cycle_number !== number + (hasTrial ? 1 : 0)
         || !/^pay_[A-Za-z0-9]{1,100}$/.test(cycle.payment_id || '') || !cycle.attempt_id || !cycle.checkout_id
         || cycle.capture_status !== 'succeeded' || cycle.captured_at == null
-        || cycle.captured_gross_minor !== saved.terms.grossMinor || cycle.captured_tax_minor !== saved.terms.taxMinor
-        || !/^(0|[1-9][0-9]*)$/.test(cycle.expected_fee_minor || '')
-        || cycle.captured_fee_minor !== cycle.expected_fee_minor) return denied('missing_paid_cycle_proof');
-      uuid(cycle.id); uuid(cycle.attempt_id); uuid(cycle.checkout_id);
+        || !money(cycle.captured_gross_minor) || !money(cycle.captured_tax_minor)
+        || !money(cycle.expected_fee_minor) || cycle.captured_fee_minor !== cycle.expected_fee_minor) return denied('missing_paid_cycle_proof');
     }
-    const first = cycles[0], latest = cycles.at(-1), step = days * 86400000;
-    if (first.checkout_id !== saved.initial_checkout_id) return denied('missing_paid_cycle_proof');
-    const originalAnchor = Date.parse(date(first.captured_at));
+    if (['payment_id','attempt_id','checkout_id'].some(k => new Set(paid.map(c => c[k])).size !== paid.length)) return denied('missing_paid_cycle_proof');
+    if (!await paidHistory(saved, paid, client)) return denied('missing_paid_cycle_proof');
+    const first = paid[0], latest = paid.at(-1), step = days * 86400000;
+    const originalAnchor = Date.parse(date(hasTrial ? saved.trial_ends_at : first.captured_at));
+    if (hasTrial && date(first.due_at) !== date(saved.trial_ends_at)) return denied('paid_cycle_cadence_mismatch');
     const paidAnchor = latest.cycle_number === 0 ? originalAnchor : Date.parse(date(latest.due_at));
     // Initial due_at is enrollment time, NOT the first capture. Every later paid
     // due_at must already be on that original captured cadence, including skips.
     if (paidAnchor < originalAnchor || (paidAnchor - originalAnchor) % step !== 0) return denied('paid_cycle_cadence_mismatch');
-    let previousDue = originalAnchor;
-    for (const cycle of cycles.slice(1)) {
+    let previousDue = hasTrial ? originalAnchor - step : originalAnchor;
+    for (const cycle of hasTrial ? paid : paid.slice(1)) {
       const due = Date.parse(date(cycle.due_at));
       if (due <= previousDue || (due - originalAnchor) % step !== 0 || due > paidAnchor) return denied('paid_cycle_cadence_mismatch');
       previousDue = due;
     }
     const now = Date.parse(date((await client.query('SELECT clock_timestamp() AS observed_at')).rows[0]?.observed_at));
     if (!Number.isFinite(now) || paidAnchor > now) return denied('paid_cycle_time_unverified');
-    if (cycles.some(cycle => {
+    if (paid.some(cycle => {
       const captured = Date.parse(date(cycle.captured_at));
       return captured > now || captured < Date.parse(date(cycle.due_at));
     })) return denied('paid_cycle_time_unverified');

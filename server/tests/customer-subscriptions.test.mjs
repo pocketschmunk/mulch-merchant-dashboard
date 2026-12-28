@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { createCustomerSubscriptions, customerSubscriptionTerms, matchesCustomerSubscriptionsPublic,
   customerSubscriptionsSchemaReady, createCustomerSubscriptionProvider, CustomerSubscriptionPaymentAdapter } from '../src/customer-subscriptions.js';
 import { discountedGoodsMinor, offerDiscountBasisPoints } from '../src/shopper-offer-pricing.js';
+import { customerRetentionTermsHash } from '../src/customer-retention.js';
 import { createCustomerUpsellPaymentAdapter } from '../src/customer-upsells-provider.js';
 import { CUSTOMER_SUBSCRIPTION_SCOPES } from '../src/customer-subscriptions-provider.js';
 import { errorResponse } from '../src/security.js';
@@ -88,6 +89,7 @@ function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 
     cadence: 'monthly', discountPercent, trialDays, productId: 'gid://shopify/Product/1', priceMinor, currency: 'usd', taxMode,
     ...(deliveryLeadDays === undefined ? {} : { deliveryLeadDays }) } };
   const checkouts = new Map(), subscriptions = new Map(), cycles = new Map(), held = new Set(), queue = [], orders = [];
+  const retentionAgreements = new Map();
   const provider = new TestProvider();
   if (taxMode === 'inclusive') {
     const baseQuote = provider.fixture.quote.bind(provider.fixture);
@@ -123,7 +125,8 @@ function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 
     if (/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL)/.test(q) || q.startsWith('SELECT pg_advisory_xact_lock')) return { rows };
     if (q.includes('pg_try_advisory_lock')) { rows = [{ locked: !held.has(p[0]) }]; if (rows[0].locked) held.add(p[0]); }
     else if (q.includes('pg_advisory_unlock')) held.delete(p[0]);
-    else if (q.includes('to_regclass')) rows = [{ migrations: 'm', subscriptions: 's', cycles: 'c', checkouts: 'ch', attempts: 'a', fees: 'f', accounts: 'ac', completion: 'co', orders: 'o' }];
+    else if (q.includes('to_regclass')) rows = [{ migrations: 'm', subscriptions: 's', cycles: 'c', checkouts: 'ch', attempts: 'a', fees: 'f', accounts: 'ac', completion: 'co', orders: 'o', agreements: 'r' }];
+    else if (q.includes('FROM mulch_customer_retention_agreements')) rows = [...retentionAgreements.values()].filter(a => a.subscription_id === p[0] && a.cycle_number === p[1]);
     else if (q.includes('FROM mulch_schema_migrations')) rows = [6, 7, 8, 9, 21].map(version => ({ version }));
     else if (q.startsWith('SELECT DISTINCT s.id')) rows = [...subscriptions.values()].filter(s => ['active','trialing'].includes(s.state) && Date.parse(s.next_renewal_at) <= Date.now()
       || [...cycles.values()].some(c => c.subscription_id === s.id && ['submitting', 'pending', 'unknown'].includes(c.state) && c.reconcile_count < 12)).slice(0, 5).map(s => ({ id: s.id }));
@@ -253,7 +256,7 @@ function fixture({ trialDays = 0, quantity = 1, priceMinor = '10000', taxMode = 
   const controller = createCustomerSubscriptions(options);
   const req = { headers: { 'x-mulch-checkout-token': 'SYNTHETIC_BUYER_CAPABILITY' } };
   const terms = customerSubscriptionTerms(offer, initial, openOrderSnapshot(initial, env.PAYLOAD_ENCRYPTION_KEY));
-  return { options, controller, provider, ledger, pool, appRow, binding, offer, initial, req, subscriptions, cycles, checkouts, orders, queue, terms, nativeCounts, approved,
+  return { options, controller, provider, ledger, pool, appRow, binding, offer, initial, req, subscriptions, cycles, checkouts, orders, queue, terms, nativeCounts, approved, retentionAgreements,
     setTaxExtra(v) { taxExtra = BigInt(v); },
     setSetupMethod(id, paymentMethodId) { setupMethods.set(id, paymentMethodId); },
     setCustomer(v) { customerSubject = v; }, setSetup(v) { setupSubject = v; }, setScopes(v) { scopes = v; }, setAccess(v) { access = v; } };
@@ -1363,3 +1366,105 @@ test('missing-member GET and unknown event reject wrong identities, setup, scope
     });
   }
 });
+
+// Durable retention rows below are in-memory fixtures, never native acceptance.
+function acceptedRetention(f, id) {
+  const row = f.subscriptions.get(id), agreement = { id: randomUUID(), quote_id: randomUUID(), intent_id: randomUUID(),
+    store_id: row.store_id, owner_id: row.owner_id, subscription_id: id, cycle_number: row.current_cycle + 1,
+    consent_hash: 'b'.repeat(64) };
+  const contract = { version: 1, subscriptionId: id, cycleNumber: agreement.cycle_number, subscriptionTermsHash: row.terms_hash,
+    dueAt: row.next_renewal_at, binding: { store_id: row.store_id, owner_id: row.owner_id, account_id: row.account_id,
+      shop_id: row.shop_id, shop_domain: row.shop_domain }, totals: { originalGoodsMinor: '10000', goodsMinor: '8000',
+      discountMinor: '2000', shippingMinor: '0', priceMinor: '8000', taxMinor: '640', grossMinor: '8640', taxMode: 'exclusive' } };
+  agreement.terms_hash = customerRetentionTermsHash(contract);
+  f.retentionAgreements.set(agreement.id, agreement);
+  const adjustment = { acceptanceId: agreement.id, quoteId: agreement.quote_id, intentId: agreement.intent_id,
+    cycleNumber: agreement.cycle_number, termsHash: row.terms_hash, agreementTermsHash: agreement.terms_hash,
+    contract, pricing: clone(contract.totals) };
+  return { agreement, adjustment, runtime: { configured: true, async ready() { return true; },
+    async forCycle() { return clone(adjustment); }, async createCycleCheckout() { return null; },
+    assertCheckout() { assert.fail('No retained checkout should reach verification'); },
+    async guardAcceptedCycle() { assert.fail('No retained checkout should reach collection'); } } };
+}
+function assertNoRenewalSideEffects(f, original) {
+  assert.equal(f.checkouts.size, 1, 'No baseline or replacement checkout');
+  assert.equal(f.provider.fixture.paymentCalls.length, 1, 'No renewal payment');
+  assert.equal(f.provider.fixture.quoteCalls.length, original.quoteCalls, 'No renewal quote');
+  assert.equal(f.ledger.attempts.size, 1); assert.equal(f.orders.length, 1);
+  assert.deepEqual(f.checkouts.get(f.initial.id), original.checkout);
+  const next = [...f.cycles.values()].find(c => c.cycle_number === 1);
+  assert.equal(next.checkout_id, null); assert.equal(next.submission_started_at, null);
+  assert.equal(next.attempt_id, null); assert.equal(next.payment_id, null);
+}
+for (const mode of ['disabled-flag', 'missing-runtime', 'unavailable-runtime', 'missing-ready', 'missing-executor',
+  'throwing-ready', 'null-agreement', 'wrong-agreement', 'missing-pricing', 'forged-pricing', 'null-checkout', 'wrong-checkout-adjustment']) {
+  test(`accepted durable retention blocks before checkout/payment with ${mode}`, async () => {
+    const f = fixture(); await http(f, async request => {
+      const { id } = await started(f, request), accepted = acceptedRetention(f, id);
+      const original = { checkout: clone(f.checkouts.get(f.initial.id)), quoteCalls: f.provider.fixture.quoteCalls.length };
+      const runtime = { ...accepted.runtime };
+      if (mode === 'disabled-flag') { runtime.configured = false; runtime.forCycle = async () => assert.fail('Disabled runtime is not an absence reader'); }
+      if (mode === 'unavailable-runtime') runtime.ready = async () => false;
+      if (mode === 'missing-ready') delete runtime.ready;
+      if (mode === 'missing-executor') delete runtime.createCycleCheckout;
+      if (mode === 'throwing-ready') runtime.ready = async () => { throw Error('Synthetic private runtime failure'); };
+      if (mode === 'null-agreement') runtime.forCycle = async () => null;
+      if (mode === 'wrong-agreement') runtime.forCycle = async () => ({ ...accepted.adjustment, acceptanceId: randomUUID() });
+      if (mode === 'missing-pricing') runtime.forCycle = async () => ({ ...accepted.adjustment, pricing: undefined });
+      if (mode === 'forged-pricing') runtime.forCycle = async () => ({ ...accepted.adjustment,
+        contract: { ...accepted.adjustment.contract, totals: f.terms }, pricing: f.terms });
+      if (mode === 'wrong-checkout-adjustment') runtime.createCycleCheckout = async () => ({ created: { id: randomUUID() },
+        adjustment: { ...accepted.adjustment, quoteId: randomUUID() } });
+      f.controller = createCustomerSubscriptions({ ...f.options, ...(mode === 'missing-runtime' ? {} : { retention: runtime }) });
+      assert.equal(f.controller.configured, true, 'Subscription authority is independent');
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id); assert.equal(result.state, 'blocked');
+        assert.equal(JSON.stringify(result).includes('private runtime'), false);
+      });
+      assertNoRenewalSideEffects(f, original); assert.deepEqual(f.retentionAgreements.get(accepted.agreement.id), accepted.agreement);
+    });
+  });
+}
+for (const mode of ['schema-read-error', 'agreement-read-error', 'indeterminate-schema']) {
+  test(`retention ${mode} is not interpreted as no agreement`, async () => {
+    const f = fixture(); await http(f, async request => {
+      const { id } = await started(f, request);
+      const original = { checkout: clone(f.checkouts.get(f.initial.id)), quoteCalls: f.provider.fixture.quoteCalls.length };
+      const query = f.pool.query.bind(f.pool);
+      f.pool.query = async (sql, params) => {
+        if (sql.includes("to_regclass('mulch_customer_retention_agreements')")) {
+          if (mode === 'schema-read-error') throw Error('Synthetic private database failure');
+          if (mode === 'indeterminate-schema') return { rows: [{}] };
+        }
+        if (mode === 'agreement-read-error' && sql.includes('FROM mulch_customer_retention_agreements')) throw Error('Synthetic private database failure');
+        return query(sql, params);
+      };
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id); assert.equal(result.state, 'blocked');
+        assert.equal(JSON.stringify(result).includes('private database'), false);
+      });
+      assertNoRenewalSideEffects(f, original);
+    });
+  });
+}
+for (const mode of ['disabled-runtime', 'missing-runtime', 'absent-optional-table']) {
+  test(`ordinary subscription with genuinely no retention keeps authorized renewal path: ${mode}`, async () => {
+    const f = fixture(); await http(f, async request => {
+      const { id } = await started(f, request), original = clone(f.checkouts.get(f.initial.id));
+      const runtime = { configured: false, async ready() { assert.fail('No agreement needs no execution runtime'); },
+        async forCycle() { assert.fail('Injected runtime must not determine durable absence'); } };
+      if (mode === 'absent-optional-table') {
+        const query = f.pool.query.bind(f.pool);
+        f.pool.query = async (sql, params) => sql.includes("to_regclass('mulch_customer_retention_agreements')")
+          ? { rows: [{ agreements: null }] } : query(sql, params);
+      }
+      f.controller = createCustomerSubscriptions({ ...f.options, ...(mode === 'missing-runtime' ? {} : { retention: runtime }) });
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id); assert.equal(result.state, 'active', JSON.stringify(result));
+        assert.equal(result.currentCycle, 1); await f.controller.processSubscription(id);
+      });
+      assert.equal(f.provider.fixture.paymentCalls.length, 2); assert.equal(f.checkouts.size, 2); assert.equal(f.orders.length, 2);
+      assert.deepEqual(f.checkouts.get(f.initial.id), original);
+    });
+  });
+}

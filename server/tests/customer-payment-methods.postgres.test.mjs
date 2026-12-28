@@ -77,12 +77,15 @@ test('buyer-present replacement uses concrete OAuth, setup transport and immutab
           if (f.mode === 'lost-post') throw Error('Synthetic network uncertainty');
           const n = { id: `sint_New${suffix}${native.size}`, account_id: accountId, member_id: memberId, user: { id: subject }, payment_method_type: 'card',
             payment_method_id: `payt_New${suffix}${native.size}`, metadata: body.metadata, return_url: body.return_url, status: f.postStatus };
-          n.client_secret = `${n.id}_secret_SYNTHETIC`; native.set(n.id, n);
+          n.client_secret = f.postSecret === null ? null : `${n.id}_secret_SYNTHETIC`; native.set(n.id, n);
           if (f.mode === 'wrong-post-subject') return Response.json({ ...n, user: { id: 'user_Foreign' } }, { status: 201 });
           return Response.json(n, { status: 201 });
         }
         assert.equal(init.method, 'GET'); const n = native.get(path.split('/').at(-1)); assert.ok(n);
         let result = { ...n, status: f.getStatus };
+        if (f.getSecret !== undefined) result.client_secret = f.getSecret;
+        if (f.mode === 'wrong-get-id') result.id = 'sint_Foreign';
+        if (f.mode === 'wrong-get-return-url') result.return_url = 'https://foreign.example';
         if (f.mode === 'wrong-get-member') result.member_id = 'mber_Foreign';
         if (f.mode === 'wrong-get-metadata') result.metadata = {};
         if (f.mode === 'wrong-get-account') result.account_id = parent;
@@ -185,15 +188,54 @@ test('buyer-present replacement uses concrete OAuth, setup transport and immutab
       assert.equal(f.calls.filter(c => c.init.method === 'POST' && c.path.includes('setup_intents')).length, 1);
       assert.equal((await f.methods.currentMethodForSubscription(f.subscription)).version, 0);
     });
+    await t.test('missing creation secret and rotated GET actions use only latest encrypted evidence without changing original binding', async () => {
+      const f = await fixture(); await f.signin(); f.postStatus = 'processing'; f.postSecret = null;
+      const command = f.command(), created = await f.publicCall(f.setupPath, command);
+      assert.equal(created.value.state, 'processing'); assert.equal(created.value.clientSecret, undefined);
+      const readIntent = async () => (await pool.query('SELECT * FROM mulch_customer_method_intents WHERE id=$1', [created.value.setupId])).rows[0];
+      const original = await readIntent(); assert.equal(original.result_ciphertext, null);
+      f.getStatus = 'requires_action'; f.getSecret = `${original.native_id}_secret_LATE`;
+      const late = await f.publicCall(f.completePath(created.value.setupId), {});
+      assert.equal(late.value.clientSecret, f.getSecret); assert.equal(late.value.nativeVerified, false); assert.equal(late.value.version, 0);
+      let stored = await readIntent(); assert.doesNotMatch(stored.result_ciphertext, /secret_LATE/);
+      assert.deepEqual(new Vault(f.env.MULCH_CUSTOMER_AUTH_KEY).open(stored.result_ciphertext, `mulch-customer-method-result:${stored.id}`), { clientSecret: f.getSecret });
+      f.recreate(); f.getSecret = `${original.native_id}_secret_ROTATED`;
+      const rotated = await f.publicCall(f.completePath(created.value.setupId), {});
+      assert.equal(rotated.value.clientSecret, f.getSecret); assert.notEqual(rotated.value.clientSecret, late.value.clientSecret);
+      assert.equal((await f.publicCall(f.setupPath, command)).value.clientSecret, f.getSecret);
+      const status = await f.publicCall(`subscriptions/${f.subscription.id}/payment-method`);
+      assert.equal(status.value.setup.clientSecret, f.getSecret);
+      f.getSecret = null; assert.equal((await f.publicCall(f.completePath(created.value.setupId), {})).value.clientSecret, undefined);
+      assert.equal((await readIntent()).result_ciphertext, null);
+      f.getStatus = 'processing'; f.getSecret = `${original.native_id}_secret_STALE`;
+      assert.equal((await f.publicCall(f.completePath(created.value.setupId), {})).value.clientSecret, undefined);
+      assert.equal((await readIntent()).result_ciphertext, null);
+      f.getStatus = 'requires_action'; await f.publicCall(f.completePath(created.value.setupId), {});
+      f.getStatus = 'succeeded'; const done = await f.publicCall(f.completePath(created.value.setupId), {});
+      assert.equal(done.value.state, 'succeeded'); assert.equal(done.value.clientSecret, undefined);
+      stored = await readIntent(); assert.equal(stored.result_ciphertext, null);
+      for (const key of ['private_ciphertext','request_hash','original_hash','native_id','base_version','submitted_at']) assert.deepEqual(stored[key], original[key]);
+      assert.deepEqual((await pool.query('SELECT * FROM mulch_customer_subscriptions WHERE id=$1', [f.subscription.id])).rows[0], f.subscription);
+      assert.equal(f.calls.filter(c => c.init.method === 'POST' && c.path.includes('setup_intents')).length, 1);
+    });
     await t.test('native GET must match exact member, user, child, metadata and card type', async () => {
       const f = await fixture(); await f.signin(); const created = await f.publicCall(f.setupPath, f.command());
       assert.equal(created.value.state, 'requires_action'); assert.match(created.value.clientSecret, /^sint_.*_secret_/);
-      for (const mode of ['wrong-get-member','wrong-get-subject','wrong-get-account','wrong-get-metadata','wrong-get-method-type']) {
+      const original = (await pool.query('SELECT * FROM mulch_customer_method_intents WHERE id=$1', [created.value.setupId])).rows[0];
+      f.getStatus = 'requires_action'; f.getSecret = `${original.native_id}_secret_UNTRUSTED`;
+      for (const mode of ['wrong-get-id','wrong-get-return-url','wrong-get-member','wrong-get-subject','wrong-get-account','wrong-get-metadata','wrong-get-method-type']) {
         f.mode = mode; const result = await f.publicCall(f.completePath(created.value.setupId), {}); assert.equal(result.status, 503);
+        assert.equal(result.value.clientSecret, undefined);
+        const unchanged = (await pool.query('SELECT * FROM mulch_customer_method_intents WHERE id=$1', [created.value.setupId])).rows[0];
+        assert.equal(unchanged.result_ciphertext, original.result_ciphertext); assert.equal(unchanged.state, original.state);
         assert.equal((await f.methods.currentMethodForSubscription(f.subscription)).version, 0);
       }
-      f.mode = ''; f.getStatus = 'processing'; assert.equal((await f.publicCall(f.completePath(created.value.setupId), {})).value.state, 'processing');
-      f.getStatus = 'succeeded'; assert.equal((await f.publicCall(f.completePath(created.value.setupId), {})).value.state, 'succeeded');
+      f.mode = ''; f.getStatus = 'processing'; const processing = await f.publicCall(f.completePath(created.value.setupId), {});
+      assert.equal(processing.value.state, 'processing'); assert.equal(processing.value.clientSecret, undefined);
+      assert.equal((await pool.query('SELECT * FROM mulch_customer_method_intents WHERE id=$1', [created.value.setupId])).rows[0].result_ciphertext, null);
+      f.getStatus = 'succeeded'; const done = await f.publicCall(f.completePath(created.value.setupId), {});
+      assert.equal(done.value.state, 'succeeded'); assert.equal(done.value.clientSecret, undefined);
+      assert.equal((await pool.query('SELECT * FROM mulch_customer_method_intents WHERE id=$1', [created.value.setupId])).rows[0].result_ciphertext, null);
     });
     await t.test('replacement cannot race worker submission lock; immutable pins preserve submitted original identity', async () => {
       const f = await fixture(); await f.signin(); const client = await pool.connect();

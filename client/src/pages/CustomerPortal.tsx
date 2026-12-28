@@ -321,15 +321,26 @@ export function CustomerPortalPaymentMethodControls({ status, disabled, onConsen
     return () => { controller.abort(); card.current?.destroy(); card.current = null; };
   }, [canSetup, status?.paymentAccountId, status?.returnUrl]);
   async function finish(value: PortalPaymentMethodSetup) {
-    if (abort.current?.signal.aborted) return;
+    const signal = abort.current?.signal;
+    if (!signal || signal.aborted) return;
     setSetup(value);
     // SDK output and redirect are never completion evidence. Only this scoped
     // server complete operation does a native GET and optimistic receipt commit.
-    if (value.state === 'requires_action' && value.clientSecret && abort.current)
-      await continueShopperPayment(value.clientSecret, abort.current.signal);
-    if (abort.current?.signal.aborted) return;
-    if (onComplete && !['succeeded','canceled','conflict'].includes(value.state)) value = await onComplete(value.setupId);
-    if (!abort.current?.signal.aborted) { setSetup(value); if (['succeeded','canceled','conflict'].includes(value.state)) command.current = null; }
+    if (onComplete && !['succeeded','canceled','conflict'].includes(value.state)
+      && !(value.state === 'requires_action' && value.clientSecret)) {
+      value = await onComplete(value.setupId);
+      if (signal.aborted) return;
+      setSetup(value);
+    }
+    // Creation may have no secret: use the action first discovered by verified
+    // GET. One SDK action per invocation; a rotated/repeated action remains on
+    // this same intent for an explicit check, never an automatic polling loop.
+    if (value.state === 'requires_action' && value.clientSecret) {
+      await continueShopperPayment(value.clientSecret, signal);
+      if (signal.aborted) return;
+      if (onComplete) value = await onComplete(value.setupId);
+    }
+    if (!signal.aborted) { setSetup(value); if (['succeeded','canceled','conflict'].includes(value.state)) command.current = null; }
   }
   async function save(check = false) {
     if (disabled || working || !onCreate || !onComplete || !abort.current) return;

@@ -191,7 +191,7 @@ async function fixture({trialDays=0,deliveryLeadDays}={}){
   }catch(e){await close();throw e;}
 }
 
-function integration(f, { delivery = false, retention = false, loseSeedResponse = false } = {}) {
+function integration(f, { delivery = false, retention = false, loseSeedResponse = false, missingMember = false } = {}) {
   const trace = [], clients = new Set(); let sequence = 0, lost = false;
   const trackedPool = { query: f.pool.query.bind(f.pool), async connect() {
     const actual = await f.pool.connect();
@@ -235,7 +235,11 @@ function integration(f, { delivery = false, retention = false, loseSeedResponse 
     return { data: actions.map(action => ({ action, granted: true })) };
   }, async setupIntent(id) { return { id, account_id: f.account, user: { id: f.subject }, member_id: 'mber_RetentionFixture',
     status: 'succeeded', payment_method_id: 'payt_RetentionFixture', payment_method_type: 'card' };
-  }, async member(id) { return { id, account_id: f.account, user: { id: f.subject }, status: 'joined' }; } };
+  }, async member(id) {
+    trace.push({ kind: 'member' });
+    if (missingMember) throw new Error('Synthetic pre-purchase member has not materialized.');
+    return { id, account_id: f.account, user: { id: f.subject }, status: 'joined' };
+  } };
   const customers = { async authenticate() { return { provider: 'whop', subject: f.subject, accountId: f.account, expiresAt: future() }; } };
   const controller = createCustomerSubscriptions({ pool: trackedPool, env: f.env, models: f.models, provider: f.provider,
     shopperCheckout: checkout, shopperOrders: f.writeback, authority: f.authority, review: f.review, customers,
@@ -278,7 +282,7 @@ test('parent concrete integration owns one disposable PG16 cluster and never use
       for (const loseSeedResponse of [false, true]) {
         const f = await fixture({ trialDays: 1, deliveryLeadDays: 2 });
         try {
-          const i = integration(f, { delivery: true, loseSeedResponse });
+          const i = integration(f, { delivery: true, loseSeedResponse, missingMember: true });
           await withHttp(f, i.controller, async request => {
             const terms = await request(`/api/customer-subscriptions/checkouts/${f.initial.id}/offers/${f.offer}`); assert.equal(terms.status, 200);
             const input = { requestId: randomUUID(), checkoutId: f.initial.id, offerId: f.offer, setupIntentId: 'sint_RetentionFixture',
@@ -302,6 +306,7 @@ test('parent concrete integration owns one disposable PG16 cluster and never use
             assert.equal((await f.pool.query('SELECT count(*)::int n FROM mulch_customer_delivery_seeds')).rows[0].n, 1);
             assert.equal((await f.pool.query('SELECT count(*)::int n FROM mulch_customer_subscription_cycles')).rows[0].n, 1);
             assert.equal(f.calls.payments, 0); assert.equal(f.calls.orders, 0);
+            assert.equal(i.trace.filter(e => e.kind === 'member').length, 0, 'Native succeeded setup suffices before the first purchase');
             const bad = await request('/api/customer-subscriptions/enrollments', { ...input, setupIntentId: 'sint_Changed' }); assert.equal(bad.status, 409);
           });
         } finally { await f.close(); }

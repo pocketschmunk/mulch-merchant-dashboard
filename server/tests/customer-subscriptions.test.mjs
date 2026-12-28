@@ -963,3 +963,63 @@ test('fully native-approved unsealed zero-discount legacy initial and paid repla
     assert.equal(f.provider.fixture.chargeCount, 1); assert.deepEqual(f.checkouts.get(f.initial.id), original);
   });
 });
+
+// A setup-mode save can supply the authorized member/method before the member
+// becomes a joined, retrievable purchaser. These are synthetic-only fixtures.
+test('pre-purchase succeeded setup enrolls once without requiring a joined member, including trials', async () => {
+  for (const trialDays of [0, 1]) {
+    const f = fixture({ trialDays }); let memberReads = 0;
+    f.options.subscriptionProvider.member = async () => { memberReads++; throw new FeeError('not_found', 'Synthetic pre-purchase member is not materialized.', 404); };
+    await http(f, async request => {
+      const e = await enroll(f, request);
+      assert.equal(f.subscriptions.size, 1); assert.equal(f.cycles.size, 1);
+      assert.equal(f.provider.fixture.paymentCalls.length, 0); assert.equal(f.ledger.attempts.size, 0); assert.equal(memberReads, 0);
+      f.checkouts.get(f.initial.id).expires_at = new Date(0).toISOString();
+      const replay = await request('/api/customer-subscriptions/enrollments', { method: 'POST', body: e.body });
+      assert.equal(replay.status, 201); assert.equal(replay.data.id, e.id); assert.equal(f.subscriptions.size, 1); assert.equal(memberReads, 0);
+    });
+  }
+});
+test('buyer-confirmed first payment uses exact saved setup before membership exists and never reposts', async () => {
+  const f = fixture(); let memberReads = 0;
+  f.options.subscriptionProvider.member = async () => { memberReads++; throw new FeeError('not_found', 'Synthetic pre-purchase member is not materialized.', 404); };
+  await http(f, async request => {
+    const { id } = await started(f, request);
+    assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(f.orders.length, 1); assert.equal(memberReads, 0);
+    const replay = await request(`/api/customer-subscriptions/${id}/start`, { method: 'POST', body: { confirmationToken: 'ctok_UnusedReplay' } });
+    assert.equal(replay.status, 200); assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(memberReads, 0);
+  });
+});
+test('first real post-trial charge carries setup-only proof through quote and pre-submit guards', async () => {
+  for (const uncertain of [false, true]) {
+    const f = fixture({ trialDays: 1 }); let memberReads = 0;
+    f.options.subscriptionProvider.member = async () => { memberReads++; throw new FeeError('not_found', 'Synthetic pre-purchase member is not materialized.', 404); };
+    await http(f, async request => {
+      const { id } = await enroll(f, request); assert.equal(f.provider.fixture.paymentCalls.length, 0);
+      if (uncertain) f.provider.fixture.failOnce = true;
+      await withCycleClock(f, id, async () => {
+        const result = await f.controller.processSubscription(id);
+        if (!uncertain) { assert.equal(result.state, 'active', JSON.stringify(result)); assert.equal(f.orders.length, 1); }
+        for (let i = 0; i < 3; i++) await f.controller.processSubscription(id);
+        assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(memberReads, 0);
+        assert.equal([...f.cycles.values()][0].state, 'trial');
+      });
+    });
+  }
+});
+test('after a paid cycle every later renewal still requires the exact joined member', async () => {
+  for (const problem of ['missing', 'account', 'subject', 'id', 'left']) {
+    const f = fixture(); await http(f, async request => {
+      const { id } = await started(f, request); let memberReads = 0;
+      f.options.subscriptionProvider.member = async memberId => {
+        memberReads++;
+        if (problem === 'missing') throw new FeeError('not_found', 'Synthetic unavailable purchaser.', 404);
+        return { id: problem === 'id' ? 'mber_Foreign' : memberId,
+          account_id: problem === 'account' ? 'biz_Foreign' : f.binding.accountId,
+          user: { id: problem === 'subject' ? 'user_Foreign' : 'user_SyntheticBuyer' }, status: problem === 'left' ? 'left' : 'joined' };
+      };
+      await withCycleClock(f, id, async () => { await f.controller.processSubscription(id); });
+      assert.ok(memberReads > 0); assert.equal(f.provider.fixture.paymentCalls.length, 1); assert.equal(f.orders.length, 1);
+    });
+  }
+});

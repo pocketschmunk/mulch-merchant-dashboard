@@ -187,12 +187,17 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       fail('customer_subscription_scopes_required', 'The original shopper credential needs charge/payment reads; a separate parent-verified read-only subscription credential needs setup-intent/member reads.', 503);
     }
   }
-  async function method(row, deadline) {
+  // A succeeded setup authorizes this exact member/method before a first
+  // purchase materializes a joined Member. This is not a member-read fallback.
+  async function savedMethod(row, deadline) {
     await scoped(row.account_id, deadline);
     const setup = await native.setupIntent(row.setup_intent_id, deadline);
     if (setup?.id !== row.setup_intent_id || setup.account_id !== row.account_id || setup.user?.id !== row.customer_subject
       || setup.member_id !== row.member_id || setup.status !== 'succeeded' || setup.payment_method_id !== row.payment_method_id
       || setup.payment_method_type !== 'card') conflict();
+  }
+  async function method(row, deadline) {
+    await savedMethod(row, deadline);
     const member = await native.member(row.member_id, deadline);
     if (member?.id !== row.member_id || member.account_id !== row.account_id || member.user?.id !== row.customer_subject || member.status !== 'joined') conflict();
   }
@@ -399,7 +404,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
         }
         const identity = { ...prepared.row, setup_intent_id: setup.id, customer_subject: principal.subject,
           member_id: setup.member_id, payment_method_id: setup.payment_method_id };
-        await method(identity, context.binding.expiresAt);
+        await savedMethod(identity, context.binding.expiresAt);
         const currentOffer = (await client.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='subscription-rule' FOR SHARE", [input.offerId, prepared.row.store_id])).rows[0];
         if (!same(customerSubscriptionTerms(currentOffer, prepared.row, prepared.snapshot), prepared.terms)) conflict();
         await context.assertCurrent();
@@ -558,7 +563,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       if (saved?.first_submit_at || saved?.payment_id) return reconcileCycle(row, first, lockClient);
       await guardInitialCheckout(found.row, found.snapshot);
       await storeAuthority.withStore(row.store_id, async context => {
-        assertBinding(context, row); await method(row, context.binding.expiresAt); await context.assertCurrent();
+        assertBinding(context, row); await savedMethod(row, context.binding.expiresAt); await context.assertCurrent();
         await guardInitialCheckout(found.row, found.snapshot);
         // This committed marker survives every thrown/ambiguous outcome. It is
         // intentionally stricter than the one-time shopper core's replay behavior.
@@ -571,7 +576,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       return reconcileCycle(row, await cycle(row, 0), lockClient);
     });
   }
-  async function currentRenewal(context, row, checkoutRow, snapshot, { readCatalog = true, buyer, retained, savedCycle, attemptId } = {}) {
+  async function currentRenewal(context, row, checkoutRow, snapshot, { readCatalog = true, buyer, retained, savedCycle, attemptId, firstTrialCharge = false } = {}) {
     const fresh = await context.assertCurrent();
     assertBinding({ ...context, ...fresh }, row);
     if (!samePermanent(fresh?.binding ?? context.binding, snapshot.binding)) conflict();
@@ -614,7 +619,8 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       || !Number.isFinite(time(proof.expiresAt)) || time(proof.expiresAt) <= Date.now()) conflict();
     const consent = await pool.query('SELECT id FROM mulch_app_consents WHERE store_id=$1 AND user_id=$2 AND policy_version=$3', [row.store_id, row.owner_id, POLICY_VERSION]);
     if (consent.rows.length !== 1) conflict();
-    await method(buyer ? { ...row, setup_intent_id: buyer.setupIntentId, payment_method_id: buyer.paymentMethodId,
+    if (firstTrialCharge && (row.state !== 'trialing' || row.current_cycle !== 0 || row.terms.trialDays <= 0 || savedCycle?.cycle_number !== 1)) conflict();
+    await (firstTrialCharge ? savedMethod : method)(buyer ? { ...row, setup_intent_id: buyer.setupIntentId, payment_method_id: buyer.paymentMethodId,
       member_id: buyer.memberId, customer_subject: buyer.subject } : row, Math.min(context.binding.expiresAt, time(proof.expiresAt)));
     if (retained) await retention.guardAcceptedCycle(row, savedCycle, checkoutRow, snapshot, retained.adjustment, { context, readCatalog });
     await ledgerBinding(row); pin(); const last = await context.assertCurrent(); assertBinding({ ...context, ...last }, row);
@@ -643,6 +649,9 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       next = (await pool.query('INSERT INTO mulch_customer_subscription_cycles(id,subscription_id,cycle_number,due_at) VALUES($1,$2,$3,$4) RETURNING *', [randomUUID(), row.id, number, row.next_renewal_at])).rows[0];
     }
     if (next.submission_started_at) return reconcileCycle(row, next, lockClient); // Absolute no-recharge rule.
+    // Derived only from the immutable, validated no-money trial receipt above.
+    // Carry it across the active/current-cycle transition and every quote guard.
+    const firstTrialCharge = previous.state === 'trial' && row.state === 'trialing' && row.current_cycle === 0 && number === 1;
     let saved;
     try { saved = vault.open(row.snapshot_ciphertext, `mulch-customer-subscription:${row.id}`); } catch { conflict(); }
     // The concrete creator obtains its own Shopify lock. Never call it while
@@ -665,7 +674,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     if (delivery) await futureDeliveries.bindCycleCheckout({ ...scope, cycleId: next.id, checkoutId: created.id }, { client: lockClient });
     await storeAuthority.withStore(row.store_id, async context => {
       const buyer = await renewalBuyer(row, context.binding.expiresAt);
-      assertBinding(context, row); await method({ ...row, setup_intent_id: buyer.setupIntentId,
+      assertBinding(context, row); await (firstTrialCharge ? savedMethod : method)({ ...row, setup_intent_id: buyer.setupIntentId,
         payment_method_id: buyer.paymentMethodId }, context.binding.expiresAt); await ledgerBinding(row);
       if (!samePermanent(context.binding, saved.binding)) conflict();
       // Durable cycle UUID is also the cart request ID; a crash never creates a
@@ -702,7 +711,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       if (found.row.command_hash && found.row.command_hash !== commandHash) conflict();
       const oldAttempt = await attempt(found.row);
       if (oldAttempt) conflict(); // A different entrypoint must never take over this cycle.
-      const guards = { buyer, retained, savedCycle: next };
+      const guards = { buyer, retained, savedCycle: next, firstTrialCharge };
       await currentRenewal(context, row, found.row, found.snapshot, guards);
       const sealed = vault.seal(intent, `mulch-shopper-command:${created.id}`);
       await transaction(async client => {

@@ -54,11 +54,16 @@ function fixture(overrides = {}) {
     config: { name: 'Test Physical Subscription', cadence: 'monthly', discountPercent: 0, trialDays: 0, productId: 'gid://shopify/Product/1', priceMinor: '1000', currency: 'usd', taxMode: 'exclusive' } };
   const data = Object.fromEntries(names.map(n => [n, new Map()])), logs = [], calls = [];
   const f = { env, store, binding, c, cap, offer, data, logs, calls, schema: true, subject: 'user_TestBuyer', scopes: 'openid member:payment_methods:use',
-    access: 'SYNTHETIC_NATIVE_ACCESS', refresh: 'SYNTHETIC_NATIVE_REFRESH', tokenExpires: 7200, nativeStatus: 'succeeded' };
+    access: 'SYNTHETIC_NATIVE_ACCESS', refresh: 'SYNTHETIC_NATIVE_REFRESH', tokenExpires: 7200, nativeStatus: 'succeeded', outcomes: new Map() };
   const now = () => new Date().toISOString();
   const query = async (sql, p = []) => {
     logs.push({ sql, p: clone(p) });
     const result = rows => ({ rows: clone(rows), rowCount: rows.length });
+    if (sql.startsWith('INSERT INTO mulch_customer_setup_outcomes')) {
+      if (f.throwOutcome) throw new Error('Synthetic failed evidence storage DO_NOT_EXPOSE');
+      if (!f.outcomes.has(p[0])) f.outcomes.set(p[0], { outcome: p[1] }); return result([]);
+    }
+    if (sql.startsWith('SELECT outcome FROM mulch_customer_setup_outcomes')) return result(f.outcomes.has(p[0]) ? [f.outcomes.get(p[0])] : []);
     if (sql === 'COMMIT') {
       if (f.throwCommit) throw new Error('Synthetic failed COMMIT DO_NOT_EXPOSE');
       f.commitCount = (f.commitCount || 0) + 1; return result([]);
@@ -153,6 +158,7 @@ function fixture(overrides = {}) {
       const row = [...data[names[2]].values()][0]; assert.equal(row.state, 'submitting'); assert.ok(row.submitted_at);
       assert.equal(init.headers['Idempotency-Key'], row.idempotency_key); assert.equal(init.headers['Api-Version-Date'], VERSION);
       assert.equal(init.headers.Authorization, `Bearer ${f.access}`);
+      if (f.setupResponse) return f.setupResponse;
       if (f.throwSetup) throw new Error('Synthetic lost POST response DO_NOT_EXPOSE'); value = nativeSetup();
     } else if (path === '/api/v1/accounts/me' && init.method === 'GET') {
       assert.equal(init.headers['Api-Version-Date'], '2026-12-01');
@@ -802,4 +808,54 @@ test('private auth hook checks current expiry, revocation and session replacemen
     await assert.rejects(f.controller.authenticateForCheckout(req,initialExpected(f),heldCheckoutContext(f)));
     assert.equal(f.calls.filter(c=>c.init.method==='POST'&&c.path!=='/oauth/token').length,0);
   }
+});
+
+
+test('HTTP setup rejection preserves safe evidence once, reports a stop reason and never retries', async t => {
+  const output=[]; t.mock.method(console,'warn',value=>output.push(JSON.parse(value)));
+  for (const status of [400,403,429,500]) {
+    const f=fixture(); await f.signIn(); const command=f.command(), requestId=randomUUID();
+    f.setupResponse=new Response(JSON.stringify({error:{type:'bad_request',code:'insufficient_scope',message:'DO_NOT_EXPOSE ctok_Test SYNTHETIC_NATIVE_ACCESS'}}),
+      {status,headers:{'x-request-id':requestId,'Idempotent-Replayed':'true'}});
+    const saved=await f.call('setup',{body:command});
+    assert.equal(saved.status,202);assert.equal(saved.value.status,'unknown');assert.equal(saved.value.canCheckStatus,false);
+    assert.equal(saved.value.failureReason,status<500?'provider_refused':'provider_unavailable');
+    const evidence=JSON.parse(f.outcomes.get(saved.value.setupId).outcome);
+    assert.equal(evidence.kind,'http_error');assert.equal(evidence.httpStatus,status);assert.equal(evidence.providerCode,'insufficient_scope');
+    assert.equal(evidence.providerRequestId,requestId);assert.equal(evidence.apiVersion,VERSION);assert.equal(evidence.replayed,true);
+    assert.ok(Number.isSafeInteger(evidence.elapsedMs));noPrivate(evidence);noPrivate(saved.value);noPrivate(output);
+    f.setupResponse=undefined;
+    assert.deepEqual((await f.call('setup',{body:command})).value,saved.value);
+    assert.deepEqual((await f.call('/api/customer-auth/setups/'+saved.value.setupId)).value,saved.value);
+    assert.equal(count(f,'/api/v1/setup_intents','POST'),1);assert.equal(f.outcomes.size,1);
+    assert.equal((await f.call('setup',{body:{...command,requestId:randomUUID()}})).status,409);
+  }
+});
+
+test('malformed and missing-ID setup responses retain distinct evidence without promoting success', async t => {
+  t.mock.method(console,'warn',()=>{});
+  for(const [body,kind] of [['not-json','invalid_json'],['[]','invalid_shape'],[JSON.stringify({status:'succeeded'}),'missing_setup_id'],['x'.repeat(30001),'body_too_large']]) {
+    const f=fixture();await f.signIn();f.setupResponse=new Response(body,{status:201});
+    const saved=await f.call('setup',{body:f.command()});assert.equal(saved.value.status,'unknown');assert.equal(saved.value.failureReason,'response_invalid');
+    assert.equal(saved.value.canCheckStatus,false);assert.equal(JSON.parse(f.outcomes.get(saved.value.setupId).outcome).kind,kind);
+    assert.equal(f.setupRow().native_id,null);assert.equal(count(f,'/api/v1/setup_intents','POST'),1);noPrivate(saved.value);
+  }
+});
+
+test('historical ID-less unknown remains unverified without manufacturing diagnostic evidence', async t => {
+  t.mock.method(console,'warn',()=>{});const f=fixture();await f.signIn();f.throwSetup=true;
+  const command=f.command(),saved=await f.call('setup',{body:command});f.outcomes.clear();f.throwSetup=false;
+  const read=await f.call('/api/customer-auth/setups/'+saved.value.setupId);
+  assert.equal(read.value.status,'unknown');assert.equal(read.value.failureReason,'evidence_unavailable');assert.equal(read.value.canCheckStatus,false);
+  assert.equal(f.outcomes.size,0);assert.equal(count(f,'/api/v1/setup_intents','POST'),1);
+  assert.deepEqual((await f.call('setup',{body:command})).value,read.value);
+});
+
+test('failed outcome persistence leaves the committed submission sealed and never reposts', async t => {
+  const output=[];t.mock.method(console,'warn',value=>output.push(JSON.parse(value)));
+  const f=fixture();await f.signIn();f.throwOutcome=true;const command=f.command();
+  const failed=await f.call('setup',{body:command});assert.equal(failed.status,503);assert.ok(f.setupRow().submitted_at);
+  assert.equal(f.setupRow().state,'submitting');noPrivate(failed.value);noPrivate(output);
+  f.throwOutcome=false;const read=await f.call('setup',{body:command});assert.equal(read.value.status,'unknown');assert.equal(read.value.canCheckStatus,false);
+  assert.equal(count(f,'/api/v1/setup_intents','POST'),1);assert.equal(f.outcomes.size,0);
 });

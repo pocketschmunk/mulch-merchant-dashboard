@@ -5,6 +5,7 @@ import { premium } from './validation.js';
 import { customerSubscriptionTerms } from './customer-subscriptions.js';
 import { openOrderSnapshot } from './shopper-order-contract.js';
 import { customerOAuthCallbackIssue, validCustomerOAuthCode } from './customer-oauth-callback.js';
+import { customerNativeRequest, CustomerNativeRequestError } from './customer-native-request.js';
 
 const ORIGIN = 'https://mulch-merchant-dashboard.onrender.com', APP = 'app_kvKMQEHEskWmPe';
 const PARENT = 'biz_9mMz04b8KEJcd7', API = 'https://api.whop.com', VERSION = '2026-11-23-3';
@@ -82,12 +83,16 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     && (!readKey || readerConfigured);
   const vault = configured ? new Vault(key) : null;
   const portalIdentities = new WeakMap();
+  const nativeOutcomes = new WeakMap();
   async function ready() {
     if (!configured) return false;
     try {
       const result = await pool.query(`SELECT EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=17)
         AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('mulch_customer_setup_intents')
-        AND tgname='mulch_customer_setup_immutable' AND tgenabled='O') AS ready`);
+        AND tgname='mulch_customer_setup_immutable' AND tgenabled='O')
+        AND EXISTS(SELECT 1 FROM mulch_schema_migrations WHERE version=31)
+        AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('mulch_customer_setup_outcomes')
+        AND tgname='mulch_customer_setup_outcome_immutable' AND tgenabled='O') AS ready`);
       if (result.rows[0]?.ready !== true) return false;
       const attrs = (await pool.query(`SELECT c.relname AS table_name,a.attname AS column_name,
         format_type(a.atttypid,a.atttypmod) AS type,a.attnotnull AS required FROM pg_attribute a
@@ -164,14 +169,19 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
   }
   async function native(path, credential, body, idempotencyKey, version = VERSION) {
     try {
-      const response = await fetcher(`${API}${path}`, { method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(15000),
-        headers: { Accept: 'application/json', ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
-          ...(body ? { 'Content-Type': 'application/json' } : {}), ...(path.startsWith('/api/v1/') ? { 'Api-Version-Date': version } : {}),
-          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
-      if (!response.ok) unavailable();
-      const text = await response.text(); if (text.length > 30000) unavailable();
-      const result = JSON.parse(text); if (!result || typeof result !== 'object' || Array.isArray(result)) unavailable(); return result;
-    } catch { unavailable(); }
+      const { result, outcome } = await customerNativeRequest({ fetcher, path, credential, body, idempotencyKey, version });
+      nativeOutcomes.set(result, outcome); return result;
+    } catch (error) {
+      if (error instanceof CustomerNativeRequestError) {
+        const operation = path === '/api/v1/setup_intents' ? 'setup_create'
+          : path.startsWith('/api/v1/setup_intents/') ? 'setup_read'
+          : path === '/api/v1/accounts/me' ? 'reader_identity'
+          : path === '/oauth/token' ? 'token_exchange' : path === '/oauth/userinfo' ? 'user_identity' : 'token_revoke';
+        console.warn(JSON.stringify({ event: 'customer_whop_request_failed', operation, ...error.outcome }));
+        throw error;
+      }
+      unavailable();
+    }
   }
   async function verifySession(req, expected, ownership) {
     const row = await byCookie(req, 'session'); if (!row || !prefix(row.subject, 'user')) denied();
@@ -269,21 +279,42 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
   const dto = (row, clientSecret) => ({ setupId: row.id, termsHash: row.terms_hash, status: ['reserved', 'submitting'].includes(row.state) ? 'unknown' : row.state,
     ...(row.state === 'succeeded' ? { nativeSetupIntentId: row.native_id } : {}),
     ...(row.state === 'requires_action' && clientSecret ? { clientSecret } : {}) });
-  async function accept(row, result) {
+  const failureReason = outcome => outcome?.kind === 'http_error'
+    ? outcome.httpStatus >= 400 && outcome.httpStatus < 500 ? 'provider_refused' : 'provider_unavailable'
+    : ['timeout', 'transport_error'].includes(outcome?.kind) ? 'provider_unavailable' : 'response_invalid';
+  const failureReasons = new Set(['provider_refused', 'provider_unavailable', 'response_invalid', 'identity_mismatch', 'method_unverified', 'evidence_unavailable']);
+  async function retainOutcome(row, outcome, reason) {
+    const evidence = { ...outcome, ...(reason ? { reason } : {}) };
+    // Only fixed classifications and sanitized native fields, never request bodies,
+    // credentials, confirmation tokens, client secrets or provider messages.
+    console.warn(JSON.stringify({ event: 'customer_saved_setup_outcome', setupId: row.id, ...evidence }));
+    await pool.query('INSERT INTO mulch_customer_setup_outcomes(setup_id,outcome) VALUES($1,$2) ON CONFLICT DO NOTHING', [row.id, JSON.stringify(evidence)]);
+  }
+  async function setupDto(row, clientSecret) {
+    const value = dto(row, clientSecret);
+    if (!['unknown', 'reserved', 'submitting', 'review', 'rejected'].includes(row.state)) return value;
+    const stored = (await pool.query('SELECT outcome FROM mulch_customer_setup_outcomes WHERE setup_id=$1', [row.id])).rows[0];
+    let reason = 'evidence_unavailable';
+    try { const evidence = JSON.parse(stored?.outcome); if (failureReasons.has(evidence.reason)) reason = evidence.reason; } catch {}
+    return { ...value, failureReason: reason, canCheckStatus: !!row.native_id && !terminal(row.state) && row.read_count < 12 };
+  }
+  async function accept(row, result, creating = false) {
     let state = result.status, id = result.id, member = null, method = null;
+    let reason;
     if (!prefix(id, 'sint') || (row.native_id && id !== row.native_id) || result.account_id !== row.account_id || result.user?.id !== row.subject) {
-      state = 'review'; id = row.native_id;
-    } else if (!['succeeded', 'processing', 'requires_action', 'canceled'].includes(state)) state = 'review';
+      state = 'review'; id = row.native_id; reason = 'identity_mismatch';
+    } else if (!['succeeded', 'processing', 'requires_action', 'canceled'].includes(state)) { state = 'review'; reason = 'response_invalid'; }
     if (state === 'succeeded') {
-      if (result.payment_method_type !== 'card' || !prefix(result.member_id, 'mber') || !prefix(result.payment_method_id, 'payt')) state = 'review';
+      if (result.payment_method_type !== 'card' || !prefix(result.member_id, 'mber') || !prefix(result.payment_method_id, 'payt')) { state = 'review'; reason = 'method_unverified'; }
       else { member = result.member_id; method = result.payment_method_id; }
     }
+    if (creating) await retainOutcome(row, nativeOutcomes.get(result), reason);
     const clientSecret = state === 'requires_action' && typeof result.client_secret === 'string'
       && /^[A-Za-z0-9_.:-]{1,2000}$/.test(result.client_secret) ? result.client_secret : undefined;
     const saved = (await pool.query(`UPDATE mulch_customer_setup_intents SET state=$2,native_id=COALESCE(native_id,$3),
       member_id=COALESCE(member_id,$4),payment_method_id=COALESCE(payment_method_id,$5),updated_at=clock_timestamp()
       WHERE id=$1 AND state NOT IN ('succeeded','canceled','review','rejected') RETURNING *`, [row.id, state, id || null, member, method])).rows[0];
-    return dto(saved ?? (await pool.query('SELECT * FROM mulch_customer_setup_intents WHERE id=$1', [row.id])).rows[0], clientSecret);
+    return setupDto(saved ?? (await pool.query('SELECT * FROM mulch_customer_setup_intents WHERE id=$1', [row.id])).rows[0], clientSecret);
   }
   async function setup(req, scope, input) {
     object(input, ['requestId', 'termsHash', 'confirmationToken', 'accepted', 'allowOffSession'], ['requestId', 'termsHash', 'confirmationToken', 'accepted', 'allowOffSession']);
@@ -307,35 +338,42 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
         return_url: ORIGIN + cleanPage(scope.binding), state: 'reserved' });
       return { row, created: true };
     });
-    if (!reserved.created) return dto(reserved.row); // Including a pre-marker crash: never resubmit on replay.
+    if (!reserved.created) return setupDto(reserved.row); // Including a pre-marker crash: never resubmit on replay.
     await fresh(session.row); if (time(session.row.expires_at) <= Date.now() || !equal(input.termsHash, await terms(scope))) conflict();
     const row = (await pool.query(`UPDATE mulch_customer_setup_intents SET state='submitting',submitted_at=clock_timestamp(),updated_at=clock_timestamp()
       WHERE id=$1 AND state='reserved' AND submitted_at IS NULL RETURNING *`, [reserved.row.id])).rows[0];
-    if (!row) return dto(reserved.row); // Marker COMMITTED before the single network POST.
+    if (!row) return setupDto(reserved.row); // Marker COMMITTED before the single network POST.
     let result;
     try { result = await native('/api/v1/setup_intents', session.data.accessToken, { account_id: row.account_id, currency: 'usd',
       confirmation_token: input.confirmationToken, return_url: row.return_url, metadata: { mulch_setup_id: row.id } }, row.idempotency_key); }
-    catch { const unknown = (await pool.query("UPDATE mulch_customer_setup_intents SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting' RETURNING *", [row.id])).rows[0]; return dto(unknown ?? row); }
-    if (!prefix(result.id, 'sint')) { const unknown = (await pool.query("UPDATE mulch_customer_setup_intents SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting' RETURNING *", [row.id])).rows[0]; return dto(unknown ?? row); }
-    return accept(row, result);
+    catch (error) {
+      const outcome = error instanceof CustomerNativeRequestError ? error.outcome : { version: 1, kind: 'transport_error' };
+      await retainOutcome(row, outcome, failureReason(outcome));
+      const unknown = (await pool.query("UPDATE mulch_customer_setup_intents SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting' RETURNING *", [row.id])).rows[0]; return setupDto(unknown ?? row);
+    }
+    if (!prefix(result.id, 'sint')) {
+      await retainOutcome(row, { ...nativeOutcomes.get(result), kind: 'missing_setup_id' }, 'response_invalid');
+      const unknown = (await pool.query("UPDATE mulch_customer_setup_intents SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting' RETURNING *", [row.id])).rows[0]; return setupDto(unknown ?? row);
+    }
+    return accept(row, result, true);
   }
   async function readSetup(req, id) {
     uuid(id); const row = (await pool.query('SELECT * FROM mulch_customer_setup_intents WHERE id=$1', [id])).rows[0]; if (!row) denied();
     const scope = await checkoutScope(req, row.checkout_id, row.offer_id), session = await sessionFor(req, scope);
     if (row.subject !== session.row.subject || row.account_id !== session.row.account_id || row.store_id !== session.row.store_id || row.owner_id !== session.row.owner_id) denied();
-    if (!row.native_id || terminal(row.state)) return dto(row);
+    if (!row.native_id || terminal(row.state)) return setupDto(row);
     // The reader is intentionally independent of buyer OAuth and every app key.
     // Verify the exact root on every read before touching a child setup or budget.
     try {
-      if (!readerConfigured) return dto(row);
+      if (!readerConfigured) return { ...dto(row), failureReason: 'provider_unavailable', canCheckStatus: false };
       const parent = await native('/api/v1/accounts/me', readKey, undefined, undefined, '2026-12-01');
-      if (parent.id !== PARENT) return dto(row);
-    } catch { return dto(row); }
+      if (parent.id !== PARENT) return { ...dto(row), failureReason: 'identity_mismatch', canCheckStatus: false };
+    } catch { return { ...dto(row), failureReason: 'provider_unavailable', canCheckStatus: false }; }
     const claimed = (await pool.query(`UPDATE mulch_customer_setup_intents SET read_count=read_count+1,updated_at=clock_timestamp()
       WHERE id=$1 AND read_count<12 AND native_id IS NOT NULL AND state NOT IN ('succeeded','canceled','review','rejected') RETURNING *`, [id])).rows[0];
-    if (!claimed) return dto(row);
+    if (!claimed) return { ...dto(row), failureReason: 'provider_unavailable', canCheckStatus: false };
     try { return await accept(claimed, await native(`/api/v1/setup_intents/${row.native_id}`, readKey)); }
-    catch { return dto(claimed); } // READ ONLY; a missing read permission cannot imply success.
+    catch (error) { return { ...dto(claimed), failureReason: failureReason(error instanceof CustomerNativeRequestError ? error.outcome : null), canCheckStatus: false }; } // READ ONLY; stop this failed check, never POST.
   }
   async function callback(req, res, url) {
     const issue = customerOAuthCallbackIssue(url, req.method); if (issue) callbackDenied(issue);

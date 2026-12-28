@@ -477,3 +477,35 @@ test('read-only enrollment lookup accepts only a validated receipt or explicit a
     await assert.rejects(createEnrollmentApi(route,token,fetcher).enrollment(setupId,signal));
   }
 });
+
+
+test('setup diagnostics decode fixed reasons only and never expose native evidence',async()=>{
+  const {setupFailureMessage}=await import('../src/lib/customer-subscription-enrollment');
+  const signal=new AbortController().signal;
+  const response=(failureReason:unknown,canCheckStatus:unknown=false)=>((async()=>new Response(JSON.stringify({setupId,status:'unknown',termsHash,failureReason,canCheckStatus,
+    providerCode:'private',providerRequestId:'private',outcome:{raw:'secret'}}),{headers:{'content-type':'application/json'}})) as typeof fetch);
+  const saved=await createEnrollmentApi(route,token,response('provider_refused')).setup(setupId,signal);
+  assert.deepEqual(saved,{setupId,status:'unknown',termsHash,failureReason:'provider_refused',canCheckStatus:false});
+  assert.match(setupFailureMessage(saved),/Whop refused/);assert.match(setupFailureMessage(saved),/Do not save again or make a payment/);
+  assert.doesNotMatch(JSON.stringify(saved),/private|secret|providerCode|providerRequestId/);
+  for(const reason of ['raw provider message', '__proto__',{},'ctok_Secret'])await assert.rejects(createEnrollmentApi(route,token,response(reason)).setup(setupId,signal));
+  await assert.rejects(createEnrollmentApi(route,token,response('provider_refused','false')).setup(setupId,signal));
+  assert.match(setupFailureMessage({setupId,termsHash,status:'unknown'}),/has not been verified/);
+  assert.equal(setupFailureMessage({setupId,termsHash,status:'succeeded'}),'');
+});
+
+test('unverifiable saved setup stops status checks and cannot offer another save, enrollment or payment',async()=>{
+  const f=await mountEnrollment('setup');
+  try{
+    await f.start();
+    await React.act(async()=>{f.tokenResult.resolve(syntheticCardResult);});
+    await React.act(async()=>{f.submissionResult.resolve({setupId,status:'unknown',termsHash,failureReason:'response_invalid',canCheckStatus:false});});
+    assert.match(f.win.document.body.textContent||'',/incomplete or invalid saved-card response/);
+    assert.match(f.win.document.body.textContent||'',/Do not save again or make a payment/);
+    const status=[...f.win.document.querySelectorAll('button')].find(v=>v.textContent==='Check this enrollment’s status');
+    assert.ok(status);assert.equal(status.disabled,true);
+    assert.doesNotMatch(f.win.document.body.textContent||'',/Save card — no charge|Enroll with these terms|Confirm .* USD first payment/);
+    const before=f.calls.length;await React.act(async()=>{status.click();});assert.equal(f.calls.length,before);
+    assert.equal(f.calls.filter(v=>v.path.endsWith('/setup')&&v.request.method==='POST').length,1);
+  }finally{await f.close();}
+});

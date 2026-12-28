@@ -6,9 +6,22 @@ export type EnrollmentRoute = { checkoutId: string; offerId: string };
 export type EnrollmentSession = { signedIn: boolean; csrf: string; setupId?: string };
 export type EnrollmentDeliveryPolicy = { version: 1; kind: 'requested-dispatch'; anchor: 'renewal-due-at'; leadDays: number; promisedArrival: false };
 export type EnrollmentTerms = { storeId: string; title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string; trialDays: number; discountPercent: number; quantity: number; deliveryPolicy?: EnrollmentDeliveryPolicy };
-export type SetupState = { setupId: string; termsHash: string; status: string; nativeSetupIntentId?: string; clientSecret?: string };
+export type SetupState = { setupId: string; termsHash: string; status: string; nativeSetupIntentId?: string; clientSecret?: string; failureReason?: string; canCheckStatus?: boolean };
 export type SubscriptionState = { id: string; storeId?: string; state: string; nextRenewalAt?: string | null; trialEndsAt?: string | null };
 const invalid = () => new Error('Customer enrollment could not be verified. Contact the merchant; do not submit another payment.');
+const setupFailures:Record<string,string>={
+  provider_refused:'Whop refused the saved-card request. The save has not been verified.',
+  provider_unavailable:'Whop could not confirm the saved-card setup.',
+  response_invalid:'Whop returned an incomplete or invalid saved-card response.',
+  identity_mismatch:'The saved-card response did not match the verified customer and store.',
+  method_unverified:'The saved-card response did not verify the required card and member.',
+  evidence_unavailable:'The original card save could not be verified, and its error details are unavailable.'
+};
+export function setupFailureMessage(value:SetupState):string{
+  const message=value.failureReason&&Object.hasOwn(setupFailures,value.failureReason)?setupFailures[value.failureReason]
+    :['unknown','review','rejected'].includes(value.status)?'The saved-card setup has not been verified.':'';
+  return message?message+' Do not save again or make a payment. Contact the merchant.':'';
+}
 class OfferCheckoutRequired extends Error {}
 export const enrollmentOfferCheckoutRequired = (error:unknown) => error instanceof OfferCheckoutRequired;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -68,7 +81,9 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
     if (!string(value.setupId,36) || !UUID.test(value.setupId) || !['reserved','submitting','unknown','processing','requires_action','succeeded','canceled','review','rejected'].includes(String(status))) throw invalid();
     if (value.nativeSetupIntentId !== undefined && !/^sint_[A-Za-z0-9]{1,100}$/.test(String(value.nativeSetupIntentId))) throw invalid();
     if (value.clientSecret !== undefined && (status!=='requires_action' || !string(value.clientSecret,4096))) throw invalid();
-    return{setupId:value.setupId,termsHash:value.termsHash,status:String(status),...(status==='succeeded'&&value.nativeSetupIntentId?{nativeSetupIntentId:String(value.nativeSetupIntentId)}:{}),...(value.clientSecret?{clientSecret:String(value.clientSecret)}:{})};
+    if(value.failureReason!==undefined&&(typeof value.failureReason!=='string'||!Object.hasOwn(setupFailures,value.failureReason)))throw invalid();
+    if(value.canCheckStatus!==undefined&&typeof value.canCheckStatus!=='boolean')throw invalid();
+    return{setupId:value.setupId,termsHash:value.termsHash,status:String(status),...(status==='succeeded'&&value.nativeSetupIntentId?{nativeSetupIntentId:String(value.nativeSetupIntentId)}:{}),...(value.clientSecret?{clientSecret:String(value.clientSecret)}:{}),...(value.failureReason?{failureReason:String(value.failureReason)}:{}),...(value.canCheckStatus!==undefined?{canCheckStatus:value.canCheckStatus as boolean}:{})};
   }
   function subscription(value: Record<string,unknown>): SubscriptionState {
     if (!string(value.id,36)||!UUID.test(value.id)||!['enrolled','trialing','active','paused','canceling','canceled','failed','review'].includes(String(value.state))) throw invalid();

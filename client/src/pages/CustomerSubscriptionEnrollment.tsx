@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Brand, Loading, Notice, money } from '../components/UI';
 import { continueShopperPayment, createShopperApi } from '../lib/shopper-checkout';
 import type { ShopperCard, ShopperCheckout } from '../lib/shopper-checkout';
-import { createEnrollmentApi, enrollmentCapability, enrollmentOfferCheckoutRequired, enrollmentRequestId, mountSubscriptionSetup, parseEnrollmentRoute } from '../lib/customer-subscription-enrollment';
+import { createEnrollmentApi, enrollmentCapability, enrollmentOfferCheckoutRequired, enrollmentRequestId, mountSubscriptionSetup, parseEnrollmentRoute, setupFailureMessage } from '../lib/customer-subscription-enrollment';
 import type { EnrollmentSession, EnrollmentTerms, SetupState, SubscriptionState } from '../lib/customer-subscription-enrollment';
 const problem='The current customer enrollment could not be verified. No replacement payment will be submitted. Contact the merchant or check the same enrollment again.';
 export function CustomerSubscriptionEnrollment(){
@@ -63,7 +63,7 @@ export function CustomerSubscriptionEnrollment(){
     const next=await api.current.setup(setupId.current,signal);if(signal.aborted)return;setSetup(next);
     if(next.status==='requires_action'&&next.clientSecret&&!handled.current.has(next.clientSecret)){handled.current.add(next.clientSecret);await continueShopperPayment(next.clientSecret,signal);}
   }
-  useEffect(()=>{if(!setupId.current||!setup||!['submitting','processing','requires_action'].includes(setup.status)||!scope.current)return;const signal=scope.current.signal;const timer=setTimeout(()=>{void readSetup(signal).catch(()=>{if(!signal.aborted)setError(problem);});},3000);return()=>clearTimeout(timer);},[setup]);
+  useEffect(()=>{if(!setupId.current||!setup||setup.canCheckStatus===false||!['submitting','processing','requires_action'].includes(setup.status)||!scope.current)return;const signal=scope.current.signal;const timer=setTimeout(()=>{void readSetup(signal).catch(()=>{if(!signal.aborted)setError(problem);});},3000);return()=>clearTimeout(timer);},[setup]);
   // A started save must keep its secure SDK and DOM alive until the existing confirmation settles.
   const showSetupCard=(!checkoutExpired||setupPending)&&!subscription&&!setup&&accepted&&future&&(!setupStarted||setupPending);
   const showFirstPayment=!checkoutExpired&&subscription?.state==='enrolled'&&terms?.trialDays===0&&checkout?.status==='prepared'&&!paymentStarted;
@@ -98,7 +98,7 @@ export function CustomerSubscriptionEnrollment(){
     try{const next=await api.current.start(subscription.id,terms.termsHash,signal);if(signal.aborted)return;setSubscription(next);await readCheckout(signal,true);if(signal.aborted)return;const current=await api.current.subscription(subscription.id,signal);if(!signal.aborted)setSubscription(current);}
     catch{if(!signal.aborted)setError(problem);}finally{if(!signal.aborted)setBusy(false);}
   }
-  async function check(){if(!scope.current||scope.current.signal.aborted||!api.current||busy)return;const signal=scope.current.signal;setBusy(true);
+  async function check(){if(!scope.current||scope.current.signal.aborted||!api.current||busy||(!subscription&&setup?.canCheckStatus===false))return;const signal=scope.current.signal;setBusy(true);
     try{const restored=await restoreSubscription(signal);if(signal.aborted)return;
       if(restored){await readCheckout(signal,true);if(signal.aborted)return;const current=await api.current.subscription(restored.id,signal);if(!signal.aborted){setSubscription(current);if(current.state!=='enrolled'||!paymentAttempted.current)setError('');}}
       else if(setupId.current)await readSetup(signal);
@@ -119,6 +119,7 @@ export function CustomerSubscriptionEnrollment(){
         {showSetupCard&&<><h2>Save your card</h2><p>This step saves the method only. It does not charge the first payment.</p><div ref={emailNode}/><div ref={setupNode}/><div ref={setupBrand}/><button className="button primary" disabled={busy||checkoutExpired||!ready||!complete} onClick={()=>void saveMethod()}>Save card — no charge</button></>}
         {setup&&setup.termsHash!==terms.termsHash&&<Notice error>The recurring terms changed after this card setup. Contact the merchant; these new terms have not been accepted.</Notice>}
         {setup&&<Notice>Saved-card setup: {setup.status}. Only provider-verified success permits enrollment.</Notice>}
+        {setup&&setupFailureMessage(setup)&&<Notice error>{setupFailureMessage(setup)}</Notice>}
         {!subscription&&setup?.status==='succeeded'&&<button className="button primary" disabled={busy||!accepted||!future||enrollmentStarted||checkoutExpired||setup.termsHash!==terms.termsHash} onClick={()=>void enroll()}>Enroll with these terms</button>}
         {subscription&&<>{subscription.state==='trialing'&&<Notice>Trial active — no charge now{subscription.trialEndsAt?` · Ends ${new Date(subscription.trialEndsAt).toLocaleDateString()}`:''}. Saving a card is consent for the first real post-trial charge, not a purchase today.</Notice>}<Notice>Subscription status: {subscription.state}{subscription.nextRenewalAt?` · Next renewal ${new Date(subscription.nextRenewalAt).toLocaleDateString()}`:''}</Notice>
           {showFirstPayment&&<><h2>Confirm the first payment</h2><p>This charges the same verified card saved above, using the agreed checkout total and billing details. Saving the card and enrolling do not charge this first payment.</p><button className="button primary" disabled={busy} onClick={()=>void firstPayment()}>Confirm {money(Number(terms.grossMinor))} USD first payment</button></>}
@@ -127,7 +128,7 @@ export function CustomerSubscriptionEnrollment(){
       </>}
       {subscription&&!terms&&<><Notice>Subscription status: {subscription.state}{subscription.nextRenewalAt?` · Next renewal ${new Date(subscription.nextRenewalAt).toLocaleDateString()}`:''}</Notice><p>Existing subscription status remains available without preparing another checkout or accepting new terms.</p></>}
       {checkoutExpired&&<Notice>The initial checkout window ended. No new first payment is permitted. Existing subscription status can still be checked.</Notice>}
-      {(setupStarted||enrollmentStarted||paymentStarted||subscription)&&<><p className="fine-print">An uncertain submission is checked read-only, never automatically charged again.</p><button className="button" disabled={busy} onClick={()=>void check()}>Check this enrollment’s status</button></>}
+      {(setupStarted||enrollmentStarted||paymentStarted||subscription)&&<><p className="fine-print">An uncertain submission is checked read-only, never automatically charged again.</p><button className="button" disabled={busy||(!subscription&&setup?.canCheckStatus===false)} onClick={()=>void check()}>Check this enrollment’s status</button></>}
       {subscription&&session?.signedIn&&!busy&&portalStore&&<p><a className="button" href={`/customer-portal/${portalStore}`} referrerPolicy="no-referrer">Manage my subscription</a></p>}
     </>}
   </>}</section></main></div>;

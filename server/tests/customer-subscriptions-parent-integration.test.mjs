@@ -63,7 +63,7 @@ async function fixture({trialDays=0,deliveryLeadDays,freshInitial=false}={}){
       CREATE TABLE mulch_merchant_whop_accounts(store_id uuid,owner_id uuid,account_id text,shop_id text,shop_domain text,parent_account_id text,state text,external_id text);`);
     await pool.query(await readFile(new URL('../../fee-service/migrations/001_fee_ledger.sql',import.meta.url),'utf8'));
     for(const file of ['006_shopper_checkout.sql','007_shopper_orders.sql','008_shopper_completion.sql','009_customer_subscriptions.sql','010_customer_portal.sql','011_customer_upsells.sql','018_customer_subscription_portal_changes.sql','020_customer_portal_updates.sql','025_customer_delivery_execution.sql',
-      '017_customer_whop_auth.sql','021_subscription_offer_extensions.sql','022_customer_offer_extensions.sql','026_customer_retention_execution.sql']){
+      '017_customer_whop_auth.sql','021_subscription_offer_extensions.sql','022_customer_offer_extensions.sql','026_customer_retention_execution.sql','031_customer_setup_outcomes.sql']){
       await pool.query(await readFile(new URL(`../migrations/${file}`,import.meta.url),'utf8'));
     }
     await pool.query(await readFile(new URL('../migrations/026_customer_retention_execution.sql',import.meta.url),'utf8'));

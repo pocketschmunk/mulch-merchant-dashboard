@@ -182,8 +182,9 @@ export function createCustomerRetention({pool,env={},models,provider,review,auth
       const latest=await context.assertCurrent();if(latest?.binding && !sameBinding(row,bound({...context,...latest})))changed();
       await publication(context,selection);const latestRow=await first('SELECT * FROM mulch_customer_subscriptions WHERE id=$1',[row.id]);assertSubscription(latestRow,proof);
       if(await first('SELECT id FROM mulch_customer_subscription_cycles WHERE subscription_id=$1 AND cycle_number=$2',[row.id,proof.cycleNumber]))changed();
+      if(context.native.deadline<=Date.now())changed();
       const expiresAt=new Date(Math.min(Date.now()+15*60000,time(proof.expiresAt),time(row.next_renewal_at),time(normalized.expiresAt),
-        time(approved.expires_at),time(reviewProof.expiresAt),time(context.binding.expiresAt),context.native.deadline)).toISOString();if(time(expiresAt)<=Date.now())changed();
+        time(approved.expires_at),time(reviewProof.expiresAt),time(context.binding.expiresAt))).toISOString();if(time(expiresAt)<=Date.now())changed();
       const totals={...pricing,shippingMinor,priceMinor,taxMinor:normalized.taxMinor,grossMinor:normalized.grossMinor,taxMode:row.terms.taxMode};
       const contract={version:1,intentId:proof.id,subscriptionId:row.id,cycleNumber:proof.cycleNumber,subscriptionTermsHash:row.terms_hash,
         dueAt:iso(row.next_renewal_at),binding:bound(context),...selection,basisPoints,baselineBasisPoints:row.terms.discountBasisPoints??0,

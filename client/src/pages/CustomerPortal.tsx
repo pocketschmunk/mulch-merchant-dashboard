@@ -120,6 +120,15 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
     } catch (err) { if (current(scope)) setError(errorText(err)); }
     finally { if (current(scope)) setBusy(false); }
   }
+  async function reviewRetentionOffer() {
+    if (!display || !subscription || busy || pending || !signInCsrf) return;
+    const scope = bound(); setBusy(true); setError(''); setMessage('');
+    try {
+      const url = await client.createRetentionIntent(subscription.id, signInCsrf, crypto.randomUUID());
+      if (current(scope)) window.location.assign(url);
+    } catch (err) { if (current(scope)) setError(errorText(err)); }
+    finally { if (current(scope)) setBusy(false); }
+  }
   async function methodOperation(input: { requestId: string; confirmationToken: string; expectedVersion: number; accepted: boolean } | string): Promise<PortalPaymentMethodSetup> {
     if (!display || !subscription || busy || pending || !signInCsrf) throw new CustomerPortalError('portal_unauthorized', 401);
     const scope = bound(); setBusy(true); setError('');
@@ -208,7 +217,8 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
         {subscription.pauseReason && <Notice>{subscription.pauseReason}</Notice>}
         <label className="check-field"><input type="checkbox" disabled={busy || !!pending} checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />I confirm the selected subscription action and understand it affects future billing.</label>
         <div className="row wrap">{(['cancel', 'pause', 'resume'] as const).map(type => <button key={type} type="button" className="button" disabled={busy || !!pending || !confirmed || !(type === 'cancel' ? subscription.capabilities.cancelAtPeriodEnd && !subscription.cancelAtPeriodEnd : type === 'pause' ? subscription.capabilities.pause && !subscription.paused : subscription.capabilities.resume && subscription.paused)}
-          onClick={() => { setAction(null); void submit({ subscriptionId: subscription.id, type, requestId: crypto.randomUUID(), confirmed: true }); }}>{type === 'cancel' ? 'Cancel at period end' : type === 'pause' ? 'Pause billing' : 'Resume billing'}</button>)}</div>
+          onClick={() => { setAction(null); void submit({ subscriptionId: subscription.id, type, requestId: crypto.randomUUID(), confirmed: true }); }}>{type === 'cancel' ? 'Cancel at period end' : type === 'pause' ? 'Pause billing' : 'Resume billing'}</button>)}
+          {signInCsrf && subscription.capabilities.cancelAtPeriodEnd && !subscription.cancelAtPeriodEnd && !subscription.paused && <button type="button" className="button" disabled={busy || !!pending} onClick={() => { void reviewRetentionOffer(); }}>Review retention offer</button>}</div>
         {subscription.capabilities.delivery && <section><h3>Delivery management</h3><p>Billed, past, paid and Shopify-order-bound deliveries are immutable. Eligible future fulfillment dates can be changed without moving billing cadence or changing accepted totals.</p>
           {deliveries.length === 0 && <p>No deliveries were returned.</p>}
           {!deliveries.some(value=>value.editable)&&<CustomerPortalDeliverySchedule key={subscription.id} disabled={busy||!!pending} onSchedule={async input=>{

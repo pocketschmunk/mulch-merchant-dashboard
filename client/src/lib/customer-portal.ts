@@ -179,6 +179,25 @@ export function createCustomerPortalClient(storeId: string, transport: PortalTra
       return request<PortalAction>(`subscriptions/${resourceId(subscriptionId)}/${type === 'delivery' ? `deliveries/${resourceId(deliveryId || '')}` : type}`,
         session, type === 'delivery' ? 'PATCH' : 'POST', body);
     },
+    createRetentionIntent: async (subscriptionId: string, csrf: string, requestId: string, origin = typeof window === 'undefined' ? '' : window.location.origin) => {
+      resourceId(subscriptionId); resourceId(requestId);
+      if (!/^[A-Za-z0-9_-]{43}$/.test(csrf)) throw new CustomerPortalError('csrf_invalid', 403);
+      const response = await transport(`/api/customer-upsells/subscriptions/${subscriptionId}/cancellation-intents`, {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', referrerPolicy: 'no-referrer',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Mulch-Customer-CSRF': csrf },
+        body: JSON.stringify({ requestId, requested: true })
+      });
+      let data: unknown;
+      try { data = await response.json(); } catch { throw new CustomerPortalError('portal_unavailable', response.status); }
+      if (!response.ok) throw new CustomerPortalError(typeof data === 'object' && data && 'error' in data ? String((data as { error?: unknown }).error) : 'portal_unavailable', response.status);
+      const value = data as { id?: unknown; token?: unknown; expiresAt?: unknown; cancellationPerformed?: unknown } | null;
+      if (!value || typeof value.id !== 'string' || typeof value.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.token)
+        || value.cancellationPerformed !== false || typeof value.expiresAt !== 'string' || !Number.isFinite(Date.parse(value.expiresAt)) || Date.parse(value.expiresAt) <= Date.now()) {
+        throw new CustomerPortalError('portal_unavailable', 503);
+      }
+      resourceId(value.id);
+      return `${origin}/customer-offers/cancellation-intents/${value.id}#token=${value.token}`;
+    },
     action: (session: PortalSession, actionId: string) => request<PortalAction>(`actions/${resourceId(actionId)}`, session),
     logout: (session: PortalSession) => request<{ revoked: true }>('logout', session, 'POST', {}),
   };

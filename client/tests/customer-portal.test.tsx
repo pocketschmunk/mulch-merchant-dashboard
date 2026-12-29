@@ -136,3 +136,23 @@ test('standalone portal sign-in never redirects to an arbitrary host, callback, 
   const html = renderToStaticMarkup(<CustomerPortal storeId={storeId} />);
   assert.match(html, /Sign in with Whop/); assert.match(html, /No new purchase or checkout is required/);
 });
+
+test('createRetentionIntent requires customer CSRF, verifies cancellationPerformed false, and builds exact same-origin offer URL', async () => {
+  const subId = '43aa8326-c819-4213-800e-8bf9043bc630';
+  const reqId = '11111111-1111-4111-8111-111111111111';
+  const intentId = '22222222-2222-4222-8222-222222222222';
+  const token = 't'.repeat(43);
+  const csrf = 'c'.repeat(43);
+  const expiresAt = new Date(Date.now() + 600000).toISOString();
+  const ok = fixture({ id: intentId, token, expiresAt, cancellationPerformed: false }, 201);
+  const url = await ok.client.createRetentionIntent(subId, csrf, reqId, 'https://merchant.example.test');
+  assert.equal(url, `https://merchant.example.test/customer-offers/cancellation-intents/${intentId}#token=${token}`);
+  assert.equal(ok.calls[0].path, `/api/customer-upsells/subscriptions/${subId}/cancellation-intents`);
+  assert.equal(ok.calls[0].options.method, 'POST');
+  assert.equal(ok.calls[0].options.credentials, 'same-origin');
+  assert.equal((ok.calls[0].options.headers as Record<string, string>)['X-Mulch-Customer-CSRF'], csrf);
+  assert.deepEqual(JSON.parse(String(ok.calls[0].options.body)), { requestId: reqId, requested: true });
+  await assert.rejects(ok.client.createRetentionIntent(subId, 'short', reqId, 'https://merchant.example.test'), CustomerPortalError);
+  await assert.rejects(fixture({ id: intentId, token, expiresAt, cancellationPerformed: true }, 201).client.createRetentionIntent(subId, csrf, reqId, 'https://merchant.example.test'), CustomerPortalError);
+  await assert.rejects(fixture({ id: intentId, token, expiresAt: '2000-01-01T00:00:00.000Z', cancellationPerformed: false }, 201).client.createRetentionIntent(subId, csrf, reqId, 'https://merchant.example.test'), CustomerPortalError);
+});

@@ -415,6 +415,14 @@ test('delivery address quotation is authenticated, CSRF guarded, no-charge and m
   assert.equal(quotes,0);const result=await f.request(route,{method:'POST',body,session});assert.equal(result.status,200);
   assert.equal(result.data.prices.grossMinor,'1188');assert.equal(result.data.chargePerformed,false);assert.equal(f.db.actions.size,0);
   assert.doesNotMatch(JSON.stringify(result.data),/PRIVATE_|accountId|customerId/);
+  f.adapter.quoteAddressChange=async()=>fail('shopper_address_region_invalid','raw private message',400);
+  const badRegion=await f.request(route,{method:'POST',body,session});
+  assert.equal(badRegion.status,400);assert.equal(badRegion.data.error,'portal_delivery_address_invalid');
+  assert.doesNotMatch(JSON.stringify(badRegion.data),/raw private message/);
+  f.adapter.quoteAddressChange=async()=>{throw Error('secret provider trace');};
+  const rawErr=await f.request(route,{method:'POST',body,session});
+  assert.equal(rawErr.status,503);assert.equal(rawErr.data.error,'portal_unavailable');
+  assert.doesNotMatch(JSON.stringify(rawErr.data),/secret provider trace/);
 }));
 
 test('quoted address action confirms exact committed proposal without reconstructing a masked address; lost result is read-only reconciled', async()=>withPortal(async f=>{

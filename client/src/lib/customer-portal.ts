@@ -28,7 +28,13 @@ export class CustomerPortalError extends Error { constructor(readonly code: stri
     portal_action_unresolved: 'An earlier action is unresolved. Check its status before submitting another action.', portal_rate_limited: 'Too many requests. Wait briefly and try again.',
     portal_method_version_conflict: 'The saved card changed. Reload before starting a replacement.',
     portal_method_unresolved: 'An earlier card setup is unresolved. Check the same setup instead of starting another.',
-    portal_method_unavailable: 'Card setup could not be verified. No replacement or charge is implied.' } as Record<string, string>)[code]
+    portal_method_unavailable: 'Card setup could not be verified. No replacement or charge is implied.',
+    invalid_input: 'Enter a valid future delivery date and complete shipping address (line 1, city, state/region, postal code, and two-letter country code).',
+    portal_delivery_address_invalid: 'Enter a valid state or province name or code for this country (for example, DE or CA for US).',
+    portal_delivery_shipping_unsupported: 'No reviewed shipping zone supports this destination country.',
+    portal_delivery_tax_unverified: 'Tax could not verify this shipping address. Check the street, city, state, postal code, and country.',
+    portal_delivery_quote_expired: 'This address quote expired. Request a fresh quote.',
+    customer_subscription_busy: 'This subscription is currently processing. Wait briefly and try again.' } as Record<string, string>)[code]
     ?? 'The customer portal operation could not be confirmed. No provider success is implied.');
 } }
 function storePath(storeId: string) {

@@ -175,8 +175,29 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
   if (!vault && /^[a-fA-F0-9]{64}$/.test(env.MULCH_CUSTOMER_AUTH_KEY || '') && !/^0{64}$/.test(env.MULCH_CUSTOMER_AUTH_KEY)) vault = new Vault(env.MULCH_CUSTOMER_AUTH_KEY);
   const db = repository ?? new CustomerPortalRepository(pool, vault);
   const adapter = subscriptionAdapter;
+  const SAFE_ADAPTER_ERRORS = new Map([
+    ['invalid_input', ['invalid_input', 400, 'Enter a valid future delivery date and complete shipping address.']],
+    ['shopper_address_region_invalid', ['portal_delivery_address_invalid', 400, 'Enter a valid state or province name or code for this country.']],
+    ['shopper_shipping_unsupported', ['portal_delivery_shipping_unsupported', 409, 'No reviewed shipping zone supports this destination country.']],
+    ['shopper_location_unverified', ['portal_delivery_tax_unverified', 409, 'Tax location could not be verified for this shipping address.']],
+    ['quote_not_payable', ['portal_delivery_tax_unverified', 409, 'Tax could not be calculated for this shipping address.']],
+    ['portal_delivery_immutable', ['portal_delivery_immutable', 409, 'Only an unbilled future scheduled delivery can change.']],
+    ['portal_delivery_version_conflict', ['portal_delivery_version_conflict', 409, 'This delivery changed. Reload before requesting a new quote.']],
+    ['portal_delivery_pricing_required', ['portal_delivery_pricing_required', 409, 'Address changes need fresh tax/shipping pricing and consent to changed totals.']],
+    ['portal_delivery_quote_expired', ['portal_delivery_quote_expired', 409, 'This address quote expired. Request a fresh quote.']],
+    ['portal_delivery_consent_required', ['portal_delivery_consent_required', 409, 'Explicitly accept the exact quoted total and quote hash.']],
+    ['portal_idempotency_conflict', ['portal_idempotency_conflict', 409, 'The request ID is bound to a different action.']],
+    ['customer_subscription_busy', ['customer_subscription_busy', 409, 'This subscription is currently processing. Wait briefly and try again.']],
+  ]);
   async function callAdapter(method, input) {
-    try { return await adapter[method](input); } catch { unavailable(); }
+    try { return await adapter[method](input); }
+    catch (error) {
+      const code = typeof error?.code === 'string' ? error.code : 'unknown';
+      console.warn({ event: 'mulch_customer_portal_adapter_error', method, code, status: Number.isInteger(error?.status) ? error.status : 500 });
+      const mapped = SAFE_ADAPTER_ERRORS.get(code);
+      if (mapped) fail(mapped[0], mapped[2], mapped[1]);
+      unavailable();
+    }
   }
   async function ready() {
     if (!models?.storeRow || adapter?.configured !== true || typeof adapter.resolveCustomer !== 'function'
@@ -584,7 +605,7 @@ export function createCustomerPortal({ pool, env = {}, models, subscriptionAdapt
     } catch (error) {
       // Own errors are static and safe. Never leak arbitrary adapter AppErrors.
       if (error instanceof AppError && /^(portal_|csrf_invalid|invalid_input|not_found|premium_required|unsupported_media_type|body_too_large|invalid_json|unknown_field|customer_subscription_busy$)/.test(error.code)) {
-        const safeCodes = new Set(['portal_unauthorized', 'csrf_invalid', 'premium_required', 'invalid_input', 'not_found', 'portal_consent_required', 'portal_confirmation_required', 'portal_action_unsupported', 'portal_delivery_immutable', 'portal_delivery_version_conflict', 'portal_delivery_pricing_required', 'portal_idempotency_conflict', 'portal_action_unresolved', 'portal_rate_limited']);
+        const safeCodes = new Set(['portal_unauthorized', 'csrf_invalid', 'premium_required', 'invalid_input', 'not_found', 'portal_consent_required', 'portal_confirmation_required', 'portal_action_unsupported', 'portal_delivery_immutable', 'portal_delivery_version_conflict', 'portal_delivery_pricing_required', 'portal_delivery_address_invalid', 'portal_delivery_shipping_unsupported', 'portal_delivery_tax_unverified', 'portal_delivery_quote_expired', 'portal_delivery_consent_required', 'portal_idempotency_conflict', 'portal_action_unresolved', 'portal_rate_limited', 'customer_subscription_busy']);
         send(res, error.status, { error: error.code, message: safeCodes.has(error.code) ? error.message : 'The customer portal request could not be completed.' });
       } else send(res, 503, { error: 'portal_unavailable', message: 'Customer portal is unavailable. No provider success is implied.' });
       return true;

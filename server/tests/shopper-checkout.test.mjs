@@ -197,6 +197,15 @@ test('one-time grant cannot create a subscription cart or subscription quote', a
   assert.equal(f.provider.native.quoteCalls.length,0);assert.equal(f.ledger.attempts.size,0);
 });
 
+test('subscription grant succeeds for private lifecycle quote with exact shop and product binding', async () => {
+  const f=fixture(), policy=scopedPolicy(f,['subscription']);
+  const quoted=await f.checkout.quoteForSubscription(f.row.id,f.input);
+  assert.equal(quoted.nativeQuoteVerified,true);assert.equal(quoted.chargePerformed,false);
+  assert.equal(quoted.grossMinor,'11340');assert.equal(f.provider.native.chargeCount,0);
+  assert.ok(policy.assertions.length>=2);
+  assert.ok(policy.assertions.every(a=>a.shopId===f.binding.shopId && a.productId===f.reviewed.product_id && a.operation==='subscription'));
+});
+
 test('exact full tax-inclusive amount is reserved for the original fee attempt before native payment', async () => {
   const f=fixture(),policy=scopedPolicy(f);const result=await paid(f);
   assert.equal(result.status,'succeeded');assert.equal(policy.reservations.length,1);

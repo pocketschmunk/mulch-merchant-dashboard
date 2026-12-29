@@ -413,7 +413,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       Object.assign(cart, { grossMinor: quoted.grossMinor, taxMinor: quoted.taxMinor });
       const snapshot = { input: clean, binding: permanent(context.binding), review: approved,
         catalog: priced.catalog, config: priced.config, cart };
-      const row = { id, store_id: storeId, owner_id: cart.ownerId, account_id: cart.accountId,
+      const row = { id, store_id: storeId, owner_id: cart.ownerId, parent_account_id: MERCHANT_WHOP_PARENT,
+        account_id: cart.accountId, product_id: cart.productId, shop_id: cart.shopId,
         review_id: approved.id, binding_hash: mac('binding', snapshot.binding), review_hash: mac('review', approved),
         cart_hash: mac('catalog', priced.catalog), config_hash: mac('config', priced.config), expires_at: expiresAt };
       await current(context, snapshot, row);

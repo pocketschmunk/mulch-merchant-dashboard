@@ -221,3 +221,47 @@ test('mounted reload checks the existing setup and destroys SDK on unmount befor
     assert.equal(f.win.document.getElementById('method-root')!.textContent, '');
   } finally { await f.close(); }
 });
+
+test('portal card replacement blocks stored Whop cards and requires a freshly entered card', async () => {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<div id="method-stored"></div>', { url: ready.returnUrl });
+  const win = dom.window, names = ['window', 'document', 'navigator', 'HTMLElement', 'IS_REACT_ACT_ENVIRONMENT'] as const;
+  const previous = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  for (const [name, value] of Object.entries({ window: win, document: win.document, navigator: win.navigator, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true })) {
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  }
+  (win as unknown as { WhopElements: typeof localSdk }).WhopElements = localSdk;
+  let paymentChange: ((v: { complete: boolean; paymentMethod: { id: string | null; type: string } | null }) => void) | undefined;
+  let tokens = 0;
+  mountedSdk = { payments: {
+    create() {
+      return {
+        create(kind: string, callbacks: { autoSelect?: boolean; onReady: () => void; onChange?: typeof paymentChange }) {
+          if (kind === 'payment') { assert.equal(callbacks.autoSelect, false); paymentChange = callbacks.onChange; }
+          return { mount() { callbacks.onReady(); if (kind === 'payment') callbacks.onChange?.({ complete: true, paymentMethod: { id: 'payt_Existing', type: 'card' } }); } };
+        },
+        async createConfirmationToken() { tokens++; return { type: 'card', confirmationToken: 'ctok_FRESH' }; },
+        destroy() {},
+      };
+    },
+    async handleNextAction() { return { status: 'succeeded' }; },
+  } };
+  const { createRoot } = await import('react-dom/client'), root = createRoot(win.document.getElementById('method-stored')!);
+  try {
+    await React.act(async () => root.render(<CustomerPortalPaymentMethodControls status={ready} disabled={false}
+      onConsent={() => { throw Error(); }} onCreate={async () => pending} onComplete={async () => pending} />));
+    await React.act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    const checkbox = win.document.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await React.act(async () => { checkbox.click(); });
+    const button = [...win.document.querySelectorAll('button')].find(v => v.textContent === 'Save replacement card')!;
+    assert.equal(button.disabled, true);
+    assert.match(win.document.body.textContent!, /Previously saved Whop cards cannot be submitted/);
+    await React.act(async () => { paymentChange?.({ complete: true, paymentMethod: { id: null, type: 'card' } }); });
+    assert.equal(button.disabled, false);
+    assert.doesNotMatch(win.document.body.textContent!, /Previously saved Whop cards cannot be submitted/);
+    assert.equal(tokens, 0);
+  } finally {
+    await React.act(async () => root.unmount()); dom.window.close();
+    for (const name of names) { const d = previous.get(name); if (d) Object.defineProperty(globalThis, name, d); else Reflect.deleteProperty(globalThis, name); }
+  }
+});

@@ -541,3 +541,41 @@ test('published storefront offer route and API validate strict payloads without 
   assert.match(html,/Checking the published subscription offer/);
   assert.doesNotMatch(html,/Save card|Confirm .* first payment|Shop Pay/);
 });
+
+test('hosted setup disables autoSelect, selects fresh card on ready, and refuses stored Whop cards',async()=>{
+  let paymentOptions:Record<string,unknown>|undefined;
+  const selected:string[]=[],completes:boolean[]=[],storedEvents:boolean[]=[];
+  let tokenCalls=0;
+  const events:Record<string,{onReady?:()=>void;onChange?:(v:unknown)=>void}>={};
+  const loader=(async()=>()=>({payments:{create:()=>({
+    create:(kind:string,settings:{autoSelect?:boolean;onReady?:()=>void;onChange?:(v:unknown)=>void})=>{
+      events[kind]=settings;
+      if(kind==='payment'){paymentOptions=settings as Record<string,unknown>;return{mount(){},async select(v:string){selected.push(v);}};}
+      return{mount(){}};
+    },
+    destroy(){},
+    async createConfirmationToken(){tokenCalls++;return{type:'card',confirmationToken:'ctok_FreshCard'};}
+  })}})) as never;
+  const c=new AbortController();
+  const element=await mountSubscriptionSetup('biz_Fixture','https://merchant.example.test/customer-subscriptions',
+    {email:{} as HTMLElement,payment:{} as HTMLElement,branding:{} as HTMLElement},
+    {onReady(){},onComplete(v){completes.push(v);},onStoredMethod(v){storedEvents.push(v);},onError(){assert.fail('Unexpected error');}},
+    c.signal,loader);
+  assert.equal(paymentOptions?.autoSelect,false);
+  events.payment.onReady?.();
+  assert.deepEqual(selected,['card']);
+  events.payment.onChange?.({complete:true,paymentMethod:{id:'payt_AlreadySaved',type:'card'}});
+  assert.equal(completes.at(-1),false);
+  assert.equal(storedEvents.at(-1),true);
+  await assert.rejects(element.createConfirmationToken({}));
+  assert.equal(tokenCalls,0);
+  events.payment.onChange?.({complete:true,paymentMethod:{id:null,type:'cashapp'}});
+  assert.equal(completes.at(-1),false);
+  assert.equal(storedEvents.at(-1),false);
+  events.payment.onChange?.({complete:true,paymentMethod:{id:null,type:'card'}});
+  assert.equal(completes.at(-1),true);
+  assert.equal(storedEvents.at(-1),false);
+  assert.equal((await element.createConfirmationToken({})).confirmationToken,'ctok_FreshCard');
+  assert.equal(tokenCalls,1);
+  c.abort();
+});

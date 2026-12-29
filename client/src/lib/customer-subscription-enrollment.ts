@@ -200,12 +200,29 @@ export function createEnrollmentApi(route: EnrollmentRoute, token: string, fetch
     async subscription(id:string,signal:AbortSignal){if(!UUID.test(id))throw invalid();return subscription(await request(`/api/customer-subscriptions/${id}`,'GET',signal));}
   };
 }
-export async function mountSubscriptionSetup(accountId:string,returnUrl:string,nodes:{email:HTMLElement;payment:HTMLElement;branding:HTMLElement},callbacks:{onReady:()=>void;onComplete:(v:boolean)=>void;onError:()=>void},signal:AbortSignal,loader:WhopLoader=loadWhop):Promise<ShopperCard>{
+export async function mountSubscriptionSetup(accountId:string,returnUrl:string,nodes:{email:HTMLElement;payment:HTMLElement;branding:HTMLElement},callbacks:{onReady:()=>void;onComplete:(v:boolean)=>void;onError:()=>void;onStoredMethod?:(v:boolean)=>void},signal:AbortSignal,loader:WhopLoader=loadWhop):Promise<ShopperCard>{
   if(!/^biz_[A-Za-z0-9]+$/.test(accountId)||signal.aborted)throw invalid();
   const make=await loader();if(signal.aborted)throw invalid();
   const payments=make({environment:'production'}).payments.create({accountId,mode:'setup',currency:'usd',returnUrl,paymentMethodConfiguration:{enabled:['card'],disabled:['shop_pay'],include_platform_defaults:false}});
   let destroyed=false;const destroy=()=>{if(destroyed)return;destroyed=true;signal.removeEventListener('abort',destroy);payments.destroy();};signal.addEventListener('abort',destroy,{once:true});
   const ready=new Set<string>();const onReady=(kind:string)=>()=>{if(signal.aborted||destroyed)return;const prior=ready.size;ready.add(kind);if(prior!==3&&ready.size===3)callbacks.onReady();};
   const onError=()=>{if(!signal.aborted&&!destroyed)callbacks.onError();};
-  try{payments.create('email',{onReady:onReady('email'),onError}).mount(nodes.email);payments.create('payment',{onReady:onReady('payment'),onError,onChange:e=>{if(!signal.aborted&&!destroyed)callbacks.onComplete(e.complete===true);}}).mount(nodes.payment);payments.create('branding',{onReady:onReady('branding'),onError}).mount(nodes.branding);if(signal.aborted){destroy();throw invalid();}return{createConfirmationToken:v=>{if(destroyed||signal.aborted)return Promise.reject(invalid());return payments.createConfirmationToken(v);},destroy};}catch(e){destroy();throw e;}
+  let storedSelected=false;
+  let payment:{mount:(target:HTMLElement)=>void;select?:(input:string|null)=>Promise<void>}|null=null;
+  try{
+    payments.create('email',{onReady:onReady('email'),onError}).mount(nodes.email);
+    payment=payments.create('payment',{autoSelect:false,onReady:()=>{if(!signal.aborted&&!destroyed&&typeof payment?.select==='function')void Promise.resolve(payment.select('card')).catch(()=>{});onReady('payment')();},onError,onChange:e=>{
+      if(signal.aborted||destroyed)return;
+      const method=e.paymentMethod;
+      const stored=typeof method?.id==='string'&&method.id.length>0;
+      const freshCard=method===undefined?true:method!==null&&method.id==null&&method.type==='card';
+      storedSelected=stored;
+      callbacks.onStoredMethod?.(stored);
+      callbacks.onComplete(e.complete===true&&!stored&&freshCard);
+    }});
+    payment.mount(nodes.payment);
+    payments.create('branding',{onReady:onReady('branding'),onError}).mount(nodes.branding);
+    if(signal.aborted){destroy();throw invalid();}
+    return{createConfirmationToken:v=>{if(destroyed||signal.aborted||storedSelected)return Promise.reject(invalid());return payments.createConfirmationToken(v);},destroy};
+  }catch(e){destroy();throw e;}
 }

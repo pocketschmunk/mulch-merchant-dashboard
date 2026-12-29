@@ -305,16 +305,16 @@ export function CustomerPortalPaymentMethodControls({ status, disabled, onConsen
   const canSetup = status?.setupCreationAvailable === true && !!onCreate && !!onComplete;
   const email = React.useRef<HTMLDivElement>(null), payment = React.useRef<HTMLDivElement>(null), branding = React.useRef<HTMLDivElement>(null);
   const card = React.useRef<ShopperCard | null>(null), abort = React.useRef<AbortController | null>(null);
-  const [ready, setReady] = React.useState(false), [complete, setComplete] = React.useState(false), [working, setWorking] = React.useState(false);
+  const [ready, setReady] = React.useState(false), [complete, setComplete] = React.useState(false), [storedMethodSelected, setStoredMethodSelected] = React.useState(false), [working, setWorking] = React.useState(false);
   const [error, setError] = React.useState(''), [setup, setSetup] = React.useState<PortalPaymentMethodSetup | null>(null);
   const command = React.useRef<{ requestId: string; confirmationToken: string; expectedVersion: number; accepted: boolean } | null>(null);
   const active = setup || status?.setup;
   const unresolved = !!command.current || (!!active && !['succeeded','canceled','conflict'].includes(active.state));
   React.useEffect(() => {
-    const controller = new AbortController(); abort.current = controller; setReady(false); setComplete(false);
+    const controller = new AbortController(); abort.current = controller; setReady(false); setComplete(false); setStoredMethodSelected(false);
     if (canSetup && email.current && payment.current && branding.current && status?.paymentAccountId && status.returnUrl) {
       void mountSubscriptionSetup(status.paymentAccountId, status.returnUrl, { email: email.current, payment: payment.current, branding: branding.current },
-        { onReady: () => setReady(true), onComplete: setComplete, onError: () => setError('Whop card setup is unavailable. No card was replaced.') }, controller.signal)
+        { onReady: () => setReady(true), onComplete: setComplete, onStoredMethod: setStoredMethodSelected, onError: () => setError('Whop card setup is unavailable. No card was replaced.') }, controller.signal)
         .then(value => { if (!controller.signal.aborted) card.current = value; else value.destroy(); })
         .catch(() => { if (!controller.signal.aborted) setError('Whop card setup is unavailable. No card was replaced.'); });
     }
@@ -348,7 +348,7 @@ export function CustomerPortalPaymentMethodControls({ status, disabled, onConsen
     try {
       if (check && active) { await finish(await onComplete(active.setupId)); return; }
       if (!command.current) {
-        if (!consent || !ready || !complete || !card.current || status?.version === undefined) return;
+        if (!consent || !ready || !complete || storedMethodSelected || !card.current || status?.version === undefined) return;
         const result = await card.current.createConfirmationToken({});
         if (signal.aborted) return;
         if (result.type !== 'card') throw new CustomerPortalError('portal_method_unavailable', 503);
@@ -367,10 +367,10 @@ export function CustomerPortalPaymentMethodControls({ status, disabled, onConsen
       <label className="check-field"><input type="checkbox" disabled={disabled || !status?.consentAvailable} checked={consent}
       onChange={event => setConsent(event.target.checked)} />I authorize Whop buyer permission for a new saved method for this subscription’s future off-session charges. I understand no card is replaced now.</label>
       <button type="button" className="button" disabled={disabled || !status?.consentAvailable || !consent} onClick={onConsent}>Request Whop buyer permission</button></>}
-    {canSetup && <><div ref={email} /><div ref={payment} /><div ref={branding} />
+    {canSetup && <><div ref={email} /><div ref={payment} />{storedMethodSelected && <Notice>Select the Card option and enter your replacement card details directly. Previously saved Whop cards cannot be submitted in this setup form.</Notice>}<div ref={branding} />
       <label className="check-field"><input type="checkbox" disabled={disabled || working || unresolved} checked={consent} onChange={event => setConsent(event.target.checked)} />
         I explicitly authorize this new card for this subscription’s future recurring off-session charges under the existing accepted terms. Setup charges nothing and does not enroll a new subscription.</label>
-      <button type="button" className="button" disabled={disabled || working || !ready || !complete || !consent || unresolved || active?.state === 'succeeded'} onClick={() => { void save(); }}>Save replacement card</button></>}
+      <button type="button" className="button" disabled={disabled || working || !ready || !complete || storedMethodSelected || !consent || unresolved || active?.state === 'succeeded'} onClick={() => { void save(); }}>Save replacement card</button></>}
     {active?.state === 'succeeded' && <Notice>Native card setup and replacement were verified. Future unsubmitted renewals use method version {active.version}. Submitted payments are unchanged.</Notice>}
     {(active?.state === 'canceled' || active?.state === 'conflict') && <Notice>The card was not replaced. Reload and reauthorize before starting another setup.</Notice>}
     {unresolved && <Notice>Card setup outcome is {active?.state || 'response not received'}. Do not start another setup. A redirect or buyer permission is not proof of replacement.

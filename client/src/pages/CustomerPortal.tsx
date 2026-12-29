@@ -126,7 +126,7 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
     try {
       const url = await client.createRetentionIntent(subscription.id, signInCsrf, crypto.randomUUID());
       if (current(scope)) window.location.assign(url);
-    } catch (err) { if (current(scope)) setError(errorText(err)); }
+    } catch (err) { if (current(scope)) { setError(errorText(err)); if (typeof window !== 'undefined') window.scrollTo?.({ top: 0, behavior: 'smooth' }); } }
     finally { if (current(scope)) setBusy(false); }
   }
   async function methodOperation(input: { requestId: string; confirmationToken: string; expectedVersion: number; accepted: boolean } | string): Promise<PortalPaymentMethodSetup> {

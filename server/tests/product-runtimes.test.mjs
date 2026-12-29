@@ -100,6 +100,18 @@ test('card replacement setup delegates preserve the exact combined buyer scope a
  assert.equal(await runtime.customerPortalAuth.beginPaymentMethodConsent(req,res,scope),scope);assert.equal(seen.length,4);
 });
 
+test('customerUpsellAuth bridges portalWhopAuth and customerWhopAuth for retention authenticate and portalSession',async()=>{
+ const storeId=randomUUID(),accountId='biz_SyntheticChild',req={headers:{}};
+ const expected={provider:'whop',subject:'user_PortalBuyer',accountId,expiresAt:'2027-01-01T00:00:00.000Z'};
+ const runtime=portalAuthRuntime({async authenticate(){throw Error('no checkout session');},async portalSession(){return{authenticated:false};}},
+   {async authenticate(r,scope){assert.equal(r,req);assert.deepEqual(scope,{storeId,accountId});return expected;},
+    async portalSession(){return{authenticated:true,csrfToken:'c'.repeat(43),expiresAt:'2027-01-01T00:00:00.000Z'};}});
+ assert.deepEqual(await runtime.customerUpsellAuth.authenticate(req,{storeId,accountId}),expected);
+ assert.equal((await runtime.customerUpsellAuth.portalSession(req,{storeId})).authenticated,true);
+ const denied=portalAuthRuntime({async authenticate(){throw Error('denied');}},{async authenticate(){throw Error('denied');}});
+ await assert.rejects(()=>denied.customerUpsellAuth.authenticate(req,{storeId,accountId}),error=>error.code==='customer_auth_required');
+});
+
 test('automatic Shopify monetary posting scans at most five original recorded orders, rotates fairly, isolates failures and revisits old orders',async()=>{
  const f=fixture(),rows=Array.from({length:7},()=>({attempt_id:randomUUID(),store_id:f.row.id,payment_id:'pay_Synthetic',account_id:'biz_SyntheticChild'})).sort((a,b)=>a.attempt_id.localeCompare(b.attempt_id));
  const scanned=[],posted=[];f.runtimeAdapters.refunds={...f.runtimeAdapters.refunds,configured:true,async postingSchemaReady(){return true;},async postEvent(job){posted.push(job);if(job.attemptId===rows[0].attempt_id)throw Error('Synthetic native read failure');}};

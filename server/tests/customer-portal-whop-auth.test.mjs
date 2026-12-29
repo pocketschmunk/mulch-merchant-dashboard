@@ -464,8 +464,12 @@ test('all writes are dedicated auth/rate rows; no capability, identity attachmen
     assert.doesNotMatch(entry.sql, /mulch_shopper_checkouts|mulch_customer_setup_intents|mulch_customer_subscriptions|mulch_portal_sessions|mulch_fee|mulch_entitlements/);
   }
   assert.deepEqual([...new Set(f.calls.map(c => c.path))].sort(), ['/oauth/token', '/oauth/userinfo']);
-  assert.deepEqual(Object.keys(f.controller).sort(), ['configured', 'ready', 'handleStart', 'maybeHandleCallback', 'portalSession', 'verify', 'verifyCsrf', 'beginPaymentMethodConsent', 'paymentMethodStatus',
+  assert.deepEqual(Object.keys(f.controller).sort(), ['configured', 'ready', 'handleStart', 'maybeHandleCallback', 'portalSession', 'verify', 'verifyCsrf', 'authenticate', 'beginPaymentMethodConsent', 'paymentMethodStatus',
     'createPaymentMethodSetup','completePaymentMethodSetup','currentMethodForSubscription','pinRenewalMethod'].sort());
+  const principal = await f.controller.authenticate(req, { storeId: f.store.id, accountId: f.account.account_id });
+  assert.equal(principal.provider, 'whop'); assert.equal(principal.subject, identity.customerId); assert.equal(principal.accountId, f.account.account_id);
+  await assert.rejects(() => f.controller.authenticate(req, { storeId: f.store.id, accountId: 'biz_WrongChild' }));
+  await assert.rejects(() => f.controller.authenticate(f.proofReq({ 'x-mulch-customer-csrf': 'x'.repeat(43) }), { storeId: f.store.id, accountId: f.account.account_id }), err => err.code === 'csrf_invalid');
   noPrivate(f.logs); assert.equal(f.session().capability_hash, undefined); assert.equal(f.session().checkout_id, undefined);
 });
 

@@ -398,7 +398,20 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       return same(row, original.row, ['id', ...BINDING, 'subject', 'cookie_hash', 'csrf_hash', 'private_ciphertext', 'expires_at']);
     } catch { return false; }
   }
-  return Object.freeze({ configured, ready, handleStart, maybeHandleCallback, portalSession, verify, verifyCsrf,
+  async function authenticate(req, expected) {
+    await requireReady();
+    if (!expected?.storeId || !expected.accountId) denied();
+    const { row } = await proof(req, { storeId: expected.storeId });
+    if (row.account_id !== expected.accountId) denied();
+    if (req.method !== 'GET') {
+      exactOrigin(req);
+      if (!token(req.headers['x-mulch-customer-csrf']) || !equal(sha(req.headers['x-mulch-customer-csrf']), row.csrf_hash)) {
+        fail('csrf_invalid', 'Current buyer CSRF is required.', 403);
+      }
+    }
+    return { provider: 'whop', subject: row.subject, accountId: row.account_id, expiresAt: new Date(row.expires_at).toISOString() };
+  }
+  return Object.freeze({ configured, ready, handleStart, maybeHandleCallback, portalSession, verify, verifyCsrf, authenticate,
     beginPaymentMethodConsent, paymentMethodStatus, createPaymentMethodSetup, completePaymentMethodSetup,
     currentMethodForSubscription: paymentMethods.currentMethodForSubscription, pinRenewalMethod: paymentMethods.pinRenewalMethod });
 }

@@ -115,7 +115,17 @@ export function createProductRuntimes(options) {
   const portalAdapter = supplied.portalAdapter ?? createCustomerSubscriptionPortalAdapter({pool,models,env,deliveryVault,futureDeliveryEngine:futureDeliveries});
   const portal = supplied.portal ?? createCustomerPortal({...shared,subscriptionAdapter:portalAdapter,customerAuth:customerPortalAuth,deliveryVault});
   engagement = supplied.engagement ?? createCustomerEngagement(shared);
-  const upsells = supplied.upsells ?? createCustomerUpsells({...shared,customers:supplied.customers ?? customerWhopAuth,
+  const customerUpsellAuth = supplied.customers ?? Object.freeze({
+    async authenticate(req,expected) {
+      for (const auth of [portalWhopAuth,customerWhopAuth]) {
+        if (typeof auth?.authenticate !== 'function') continue;
+        try { return await auth.authenticate(req,expected); } catch {}
+      }
+      fail('customer_auth_required','A current genuine Whop customer sign-in is required.',401);
+    },
+    portalSession(req,scope) { return customerPortalAuth.portalSession(req,scope); }
+  });
+  const upsells = supplied.upsells ?? createCustomerUpsells({...shared,customers:customerUpsellAuth,
     subscriptionProvider:supplied.subscriptionProvider,upsellsProvider:supplied.upsellsProvider,retentionProvider:supplied.retentionProvider,retentionRuntime:retention});
   const storefront = supplied.storefront ?? {async publishedStore(storeId) {
     uuid(storeId);
@@ -184,5 +194,5 @@ export function createProductRuntimes(options) {
     if(!working)working=Promise.allSettled([tracking.configured?tracking.dispatchOutbox({limit:5}):Promise.resolve(),dispatchRefunds()]).finally(()=>{working=null;});
   },30000);worker.unref?.();}}
   async function stop(){if(worker)clearInterval(worker);worker=null;await subscriptions.stopWorker();if(working)await working;}
-  return Object.freeze({handle,checkout,completed,start,stop,dispatchRefunds,guardHost:domains.guardHost,customerPortalAuth,retention,futureDeliveries,...controllers});
+  return Object.freeze({handle,checkout,completed,start,stop,dispatchRefunds,guardHost:domains.guardHost,customerPortalAuth,customerUpsellAuth,retention,futureDeliveries,...controllers});
 }

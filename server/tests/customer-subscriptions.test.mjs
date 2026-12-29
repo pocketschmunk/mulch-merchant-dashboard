@@ -1468,3 +1468,86 @@ for (const mode of ['disabled-runtime', 'missing-runtime', 'absent-optional-tabl
     });
   });
 }
+
+test('public published subscription offer entry exposes only safe offer metadata and creates an unsealed subscription-scoped checkout without one_time permission', async () => {
+  const f = fixture({ priceMinor: '200', discountPercent: 0, paymentOperation: 'subscription' });
+  const storeId = f.binding.storeId, offerId = f.offer.id;
+  const variantId = f.approved.allowed_variants[0];
+  const sampleInput = openOrderSnapshot(f.initial, env.PAYLOAD_ENCRYPTION_KEY).input;
+  const authCalls = [];
+  let createdWithOffer = null;
+  f.appRow.name = 'Synthetic Test Store';
+  const scopedPolicy = {
+    async schemaReady() { return true; },
+    async assertAllowed(input) {
+      authCalls.push(clone(input));
+      if (input.operation !== 'subscription') throw new FeeError('payment_scope_denied', 'Only subscription scope is authorized.', 403);
+      return { mode: 'verification', scopes: ['subscription'] };
+    },
+    async assertReserved() { return { mode: 'verification', operation: 'subscription' }; },
+    async withPayment() { assert.fail('Preparing an offer checkout must never reserve or charge a payment'); }
+  };
+  f.ledger.paymentAuthorization = scopedPolicy;
+  f.options.models.fees.paymentAuthorization = scopedPolicy;
+  f.options.env = { ...env, TAX_INCLUSIVE_SANDBOX_VERIFIED: 'false', MULCH_SCOPED_PAYMENT_VERIFICATION_ENABLED: 'yes' };
+  const originalCreateWithOffer = f.options.shopperCheckout.createWithOffer;
+  f.options.shopperCheckout.createWithOffer = async (targetStoreId, input, selectedOffer) => {
+    createdWithOffer = { storeId: targetStoreId, input: clone(input), selectedOffer: clone(selectedOffer) };
+    const created = await originalCreateWithOffer(targetStoreId, input, selectedOffer);
+    return { id: created.id, token: 'A'.repeat(43), summary: { storeName: f.appRow.name } };
+  };
+  f.controller = createCustomerSubscriptions(f.options);
+  await http(f, async request => {
+    const read = await request(`/api/customer-subscriptions/stores/${storeId}/offers/${offerId}`);
+    assert.equal(read.status, 200, JSON.stringify(read));
+    assert.equal(read.data.available, true);
+    assert.equal(read.data.storeId, storeId);
+    assert.equal(read.data.storeName, 'Synthetic Test Store');
+    assert.equal(read.data.offerId, offerId);
+    assert.equal(read.data.offerVersion, 1);
+    assert.equal(read.data.catalogUnitMinor, '200');
+    assert.equal(read.data.unitGoodsMinor, '200');
+    assert.deepEqual(read.data.allowedVariants, [variantId]);
+    assert.equal(JSON.stringify(read.data).includes(f.binding.accountId), false, 'Never expose provider account IDs publicly');
+    assert.equal(JSON.stringify(read.data).includes(f.binding.email), false, 'Never expose merchant emails publicly');
+    assert.equal(createdWithOffer, null);
+    assert.equal(f.provider.fixture.paymentCalls.length, 0);
+
+    const badOrigin = await request(`/api/customer-subscriptions/stores/${storeId}/offers/${offerId}/checkouts`, {
+      method: 'POST', headers: { Origin: 'https://evil.example.test' },
+      body: { requestId: randomUUID(), confirmed: true, variantId, quantity: 1, billing: sampleInput.billing, shippingAddress: sampleInput.shippingAddress }
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const unconfirmed = await request(`/api/customer-subscriptions/stores/${storeId}/offers/${offerId}/checkouts`, {
+      method: 'POST',
+      body: { requestId: randomUUID(), confirmed: false, variantId, quantity: 1, billing: sampleInput.billing, shippingAddress: sampleInput.shippingAddress }
+    });
+    assert.equal(unconfirmed.status, 400);
+
+    const reqId = randomUUID();
+    const created = await request(`/api/customer-subscriptions/stores/${storeId}/offers/${offerId}/checkouts`, {
+      method: 'POST',
+      body: { requestId: reqId, confirmed: true, variantId, quantity: 1, billing: sampleInput.billing, shippingAddress: sampleInput.shippingAddress }
+    });
+    assert.equal(created.status, 201, JSON.stringify(created));
+    assert.equal(created.data.offerId, offerId);
+    assert.equal(created.data.token, 'A'.repeat(43));
+    assert.equal(created.data.chargePerformed, false);
+    assert.equal(created.data.enrollmentPath, `/customer-subscriptions/checkouts/${created.data.id}/offers/${offerId}`);
+    assert.deepEqual(createdWithOffer.selectedOffer, { offerId, offerVersion: 1 });
+    assert.deepEqual(createdWithOffer.input.items, [{ variantId, quantity: 1 }]);
+    assert.equal(createdWithOffer.input.requestId, reqId);
+    assert.equal(f.provider.fixture.paymentCalls.length, 0);
+    assert.ok(authCalls.length >= 2 && authCalls.every(call => call.operation === 'subscription'));
+
+    f.offer.status = 'configured';
+    const unpublishedRead = await request(`/api/customer-subscriptions/stores/${storeId}/offers/${offerId}`);
+    assert.equal(unpublishedRead.status, 404);
+    const unpublishedCreate = await request(`/api/customer-subscriptions/stores/${storeId}/offers/${offerId}/checkouts`, {
+      method: 'POST',
+      body: { requestId: randomUUID(), confirmed: true, variantId, quantity: 1, billing: sampleInput.billing, shippingAddress: sampleInput.shippingAddress }
+    });
+    assert.equal(unpublishedCreate.status, 404);
+  });
+});

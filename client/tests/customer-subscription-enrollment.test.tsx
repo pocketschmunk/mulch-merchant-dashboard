@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {CustomerSubscriptionEnrollment} from '../src/pages/CustomerSubscriptionEnrollment';
-import {createEnrollmentApi,enrollmentCapability,enrollmentRequestId,mountSubscriptionSetup,parseEnrollmentRoute} from '../src/lib/customer-subscription-enrollment';
+import {CustomerSubscriptionOfferEntry} from '../src/pages/CustomerSubscriptionOfferEntry';
+import {createEnrollmentApi,createStoreOfferApi,enrollmentCapability,enrollmentRequestId,mountSubscriptionSetup,parseEnrollmentRoute,parseStoreOfferRoute} from '../src/lib/customer-subscription-enrollment';
 const checkoutId='f6fffe8a-c003-43da-a14b-970bcae57664',offerId='00000000-0000-4000-8000-000000000101',setupId='93b48ba8-0066-4b37-88c9-42ad9c311b94';
 const route={checkoutId,offerId},token='isolated-test-capability-token',csrf='isolated-test-customer-csrf',termsHash='3'.repeat(64);
 function storage(){const values=new Map<string,string>();return{getItem:(k:string)=>values.get(k)??null,setItem:(k:string,v:string)=>{values.set(k,v);},values};}
@@ -508,4 +509,35 @@ test('unverifiable saved setup stops status checks and cannot offer another save
     const before=f.calls.length;await React.act(async()=>{status.click();});assert.equal(f.calls.length,before);
     assert.equal(f.calls.filter(v=>v.path.endsWith('/setup')&&v.request.method==='POST').length,1);
   }finally{await f.close();}
+});
+
+test('published storefront offer route and API validate strict payloads without performing any charge',async()=>{
+  const storeId='b853bec8-7176-4562-badb-5afedb17b15f',variantId='gid://shopify/ProductVariant/68657535156478';
+  assert.deepEqual(parseStoreOfferRoute(`/customer-subscriptions/stores/${storeId}/offers/${offerId}`),{storeId,offerId});
+  for(const bad of ['/customer-subscriptions/stores/x/offers/y',`/customer-subscriptions/stores/${storeId}/offers/${offerId}/extra`,'/dashboard'])assert.equal(parseStoreOfferRoute(bad),null);
+  const calls:{path:string;request:RequestInit}[]=[];
+  const cap='Z'.repeat(43);
+  const fetcher=(async(path:RequestInfo|URL,request:RequestInit)=>{
+    calls.push({path:String(path),request});
+    if(request.method==='GET')return new Response(JSON.stringify({
+      available:true,storeId,storeName:'Test Store',offerId,offerVersion:1,title:'Weekly test',
+      cadence:'weekly',billingPeriodDays:7,catalogUnitMinor:'200',unitGoodsMinor:'200',
+      discountPercent:0,trialDays:0,taxMode:'exclusive',currency:'usd',
+      allowedVariants:[variantId],supportedQuantity:{min:1,max:20},accountId:'biz_Private'
+    }),{headers:{'content-type':'application/json'}});
+    return new Response(JSON.stringify({
+      id:checkoutId,offerId,token:cap,chargePerformed:false,
+      enrollmentPath:`/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}`
+    }),{status:201,headers:{'content-type':'application/json'}});
+  }) as typeof fetch;
+  const api=createStoreOfferApi({storeId,offerId},fetcher),signal=new AbortController().signal;
+  const loaded=await api.read(signal);
+  assert.equal(loaded.storeName,'Test Store');assert.equal(loaded.cadence,'weekly');assert.equal('accountId' in loaded,false);
+  const target=await api.prepareCheckout({requestId:setupId,variantId,quantity:1,billing:originalBilling,shippingAddress:originalBilling.address},signal);
+  assert.equal(target,`/customer-subscriptions/checkouts/${checkoutId}/offers/${offerId}#token=${cap}`);
+  assert.equal(calls[1].path,`/api/customer-subscriptions/stores/${storeId}/offers/${offerId}/checkouts`);
+  assert.equal(JSON.parse(String(calls[1].request.body)).confirmed,true);
+  const html=renderToStaticMarkup(<CustomerSubscriptionOfferEntry/>);
+  assert.match(html,/Checking the published subscription offer/);
+  assert.doesNotMatch(html,/Save card|Confirm .* first payment|Shop Pay/);
 });

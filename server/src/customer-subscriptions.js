@@ -32,7 +32,7 @@ const samePermanent = (a, b) => permanentKeys.every(k => a?.[k] === b?.[k]);
 const unavailable = () => fail('customer_subscriptions_unavailable', 'Subscriptions require installed schema, dedicated approved payment configuration, verified customer authentication and current store authority.', 503);
 const conflict = () => fail('customer_subscription_identity_changed', 'The original subscription binding or consent changed. No replacement payment was submitted.', 409);
 const notFound = () => fail('not_found', 'Subscription or customer access not found.', 404);
-const publicRoute = /^\/api\/customer-subscriptions\/(?:enrollments|checkouts\/[^/]+\/offers(?:\/[^/]+(?:\/enrollments\/[^/]+)?)?|[^/]+(?:\/(?:start|cancel|pause))?)$/;
+const publicRoute = /^\/api\/customer-subscriptions\/(?:enrollments|stores\/[^/]+\/offers\/[^/]+(?:\/checkouts)?|checkouts\/[^/]+\/offers(?:\/[^/]+(?:\/enrollments\/[^/]+)?)?|[^/]+(?:\/(?:start|cancel|pause))?)$/;
 export const matchesCustomerSubscriptionsPublic = pathname => typeof pathname === 'string' && publicRoute.test(pathname);
 
 export async function customerSubscriptionsSchemaReady(pool) {
@@ -305,6 +305,67 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     await guardInitialCheckout(priced.row, priced.snapshot);
     // The shared creator independently rechecks owner, exact product/version,
     // unit price, goods discount, shipping, tax, review and policy consent.
+    return { id: created.id, offerId, token: created.token, chargePerformed: false,
+      enrollmentPath: `/customer-subscriptions/checkouts/${created.id}/offers/${offerId}`, summary: created.summary };
+  }
+  async function publishedStoreOffer(storeId, offerId) {
+    uuid(storeId); uuid(offerId); await requireReady();
+    const context = await storeAuthority.context(storeId); premium(context.row.plan);
+    const currentReview = await review.current(context.row);
+    if (!currentReview || currentReview.enabled !== true || !Number.isFinite(time(currentReview.expires_at))
+      || time(currentReview.expires_at) <= Date.now() || !Array.isArray(currentReview.allowed_variants)
+      || currentReview.allowed_variants.length < 1) {
+      fail('shopper_review_required', 'A current exact-store product, tax and catalog review is required.', 409);
+    }
+    if (repository.paymentAuthorization) {
+      await repository.paymentAuthorization.assertAllowed({ storeId, operation: 'subscription' });
+    }
+    const offer = (await pool.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='subscription-rule'", [offerId, storeId])).rows[0];
+    if (!offer || offer.status !== 'active') notFound();
+    const config = validateConfig('subscription-rule', offer.config, 'premium');
+    if (!config.priceMinor) fail('customer_subscription_offer_unsupported', 'An explicit USD catalog unit price and tax treatment are required.', 409);
+    const basisPoints = offerDiscountBasisPoints(config.discountPercent);
+    const unit = discountedGoodsMinor(config.priceMinor, basisPoints);
+    await models.storeRow(context.row.owner_id, context.row.id);
+    return {
+      available: true, storeId: context.row.id,
+      storeName: typeof context.row.name === 'string' && context.row.name.trim() ? context.row.name.trim() : 'Store',
+      offerId: offer.id, offerVersion: offer.version, title: config.name,
+      cadence: config.cadence, billingPeriodDays: PERIOD[config.cadence],
+      catalogUnitMinor: config.priceMinor, unitGoodsMinor: unit.goodsMinor,
+      discountPercent: config.discountPercent, trialDays: config.trialDays,
+      taxMode: config.taxMode, currency: 'usd',
+      allowedVariants: [...currentReview.allowed_variants].sort(),
+      ...(config.deliveryLeadDays === undefined ? {} : { deliveryLeadDays: config.deliveryLeadDays }),
+      supportedQuantity: { min: 1, max: 20 }
+    };
+  }
+  async function createStoreOfferCheckout(storeId, offerId, input) {
+    uuid(storeId); uuid(offerId);
+    object(input, ['requestId', 'confirmed', 'variantId', 'quantity', 'billing', 'shippingAddress'],
+      ['requestId', 'confirmed', 'variantId', 'quantity', 'billing', 'shippingAddress']);
+    uuid(input.requestId);
+    if (input.confirmed !== true) fail('customer_subscription_consent_required', 'Explicitly request a separately priced published-offer checkout. This does not charge or enroll you.', 400);
+    if (typeof input.variantId !== 'string' || !/^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/.test(input.variantId)
+      || !Number.isSafeInteger(input.quantity) || input.quantity < 1 || input.quantity > 20) {
+      fail('invalid_input', 'A reviewed Shopify variant and quantity from 1 to 20 are required.', 400);
+    }
+    await requireReady();
+    if (typeof shopperCheckout.createWithOffer !== 'function') unavailable();
+    await shopperCheckout.rateLimit(`store:${storeId}:subscription-offer-create`, 30, 60);
+    const context = await storeAuthority.context(storeId); premium(context.row.plan);
+    const offer = (await pool.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='subscription-rule'", [offerId, storeId])).rows[0];
+    if (!offer || offer.status !== 'active') notFound();
+    const config = validateConfig('subscription-rule', offer.config, 'premium');
+    if (!config.priceMinor) fail('customer_subscription_offer_unsupported', 'An explicit USD catalog unit price and tax treatment are required.', 409);
+    const created = await shopperCheckout.createWithOffer(storeId,
+      { requestId: input.requestId, items: [{ variantId: input.variantId, quantity: input.quantity }], billing: input.billing, shippingAddress: input.shippingAddress },
+      { offerId, offerVersion: offer.version });
+    const priced = await checkout(created.id);
+    if (priced.row.owner_id !== context.row.owner_id || priced.row.store_id !== context.row.id
+      || priced.row.engine_input_ciphertext || priced.row.command_hash) conflict();
+    customerSubscriptionTerms(offer, priced.row, priced.snapshot);
+    await guardInitialCheckout(priced.row, priced.snapshot);
     return { id: created.id, offerId, token: created.token, chargePerformed: false,
       enrollmentPath: `/customer-subscriptions/checkouts/${created.id}/offers/${offerId}`, summary: created.summary };
   }
@@ -1031,6 +1092,12 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
         fail('origin_required', 'Use the configured customer application origin.', 403);
       }
       await shopperCheckout.rateLimit(`peer:${req.socket?.remoteAddress || 'unknown'}:customer-subscriptions`, mutation ? 30 : 120, 60);
+      const storeOffer = /^\/api\/customer-subscriptions\/stores\/([^/]+)\/offers\/([^/]+)(?:\/(checkouts))?$/.exec(url.pathname);
+      if (storeOffer) {
+        if (!storeOffer[3] && req.method === 'GET') { send(res, 200, await publishedStoreOffer(storeOffer[1], storeOffer[2])); return true; }
+        if (storeOffer[3] === 'checkouts' && req.method === 'POST') { send(res, 201, await createStoreOfferCheckout(storeOffer[1], storeOffer[2], await readBody(req))); return true; }
+        notFound();
+      }
       const enrollmentRead = /^\/api\/customer-subscriptions\/checkouts\/([^/]+)\/offers\/([^/]+)\/enrollments\/([^/]+)$/.exec(url.pathname);
       if (enrollmentRead && req.method === 'GET') {
         // Rate-limit bookkeeping remains required; this lookup never creates an
@@ -1055,7 +1122,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       unavailable();
     }
   }
-  return Object.freeze({ configured, publishedOffers, publishOffer, createOfferCheckout, handle, matchesPublic: matchesCustomerSubscriptionsPublic, status, ready,
+  return Object.freeze({ configured, publishedOffers, publishedStoreOffer, publishOffer, createOfferCheckout, createStoreOfferCheckout, handle, matchesPublic: matchesCustomerSubscriptionsPublic, status, ready,
     readForCustomer, cancelForCustomer: (req, id, input) => changeForCustomer(req, id, input, 'cancel'),
     pauseForCustomer: (req, id, input) => changeForCustomer(req, id, input, 'pause'),
     paymentEvent, processSubscription, drain, startWorker, stopWorker });

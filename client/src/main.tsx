@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { parseShopperRoute } from './lib/shopper-checkout';
 import { parseEngagementRoute } from './lib/customer-engagement';
-import { parseEnrollmentRoute } from './lib/customer-subscription-enrollment';
+import { parseEnrollmentRoute, parseStoreOfferRoute } from './lib/customer-subscription-enrollment';
 import './styles.css';
 export { parseShopperRoute } from './lib/shopper-checkout';
 const root = document.getElementById('root');
@@ -14,6 +14,8 @@ if (parseShopperRoute(path)) {
   void Promise.all([import('./pages/ShopperCheckout'), import('./shopper-checkout.css')]).then(([{ ShopperCheckoutPage }]) => appRoot.render(<ShopperCheckoutPage />));
 } else if (parseEnrollmentRoute(path)) {
   void Promise.all([import('./pages/CustomerSubscriptionEnrollment'), import('./shopper-checkout.css')]).then(([{ CustomerSubscriptionEnrollment }]) => appRoot.render(<CustomerSubscriptionEnrollment />));
+} else if (parseStoreOfferRoute(path)) {
+  void Promise.all([import('./pages/CustomerSubscriptionOfferEntry'), import('./shopper-checkout.css')]).then(([{ CustomerSubscriptionOfferEntry }]) => appRoot.render(<CustomerSubscriptionOfferEntry />));
 } else if (parseEngagementRoute(path)) {
   void import('./pages/CustomerEngagement').then(({ CustomerEngagementPublic }) => appRoot.render(<CustomerEngagementPublic />));
 } else if (portal) {

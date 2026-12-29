@@ -1,8 +1,18 @@
 import { loadWhop } from '@whop/elements';
-import type { ShopperCard, WhopLoader } from './shopper-checkout';
+import { cleanShopperAddress, cleanShopperBilling } from './shopper-checkout';
+import type { ShopperAddress, ShopperBilling, ShopperCard, WhopLoader } from './shopper-checkout';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const VARIANT = /^gid:\/\/shopify\/ProductVariant\/[1-9][0-9]{0,19}$/;
 const TOKEN = /^[A-Za-z0-9_-]{16,512}$/;
 export type EnrollmentRoute = { checkoutId: string; offerId: string };
+export type StoreOfferRoute = { storeId: string; offerId: string };
+export type PublishedStoreOffer = {
+  available: true; storeId: string; storeName: string; offerId: string; offerVersion: number;
+  title: string; cadence: 'weekly' | 'monthly' | 'quarterly'; billingPeriodDays: number;
+  catalogUnitMinor: string; unitGoodsMinor: string; discountPercent: number; trialDays: number;
+  taxMode: 'exclusive' | 'inclusive'; currency: 'usd'; allowedVariants: string[];
+  deliveryLeadDays?: number; supportedQuantity: { min: number; max: number };
+};
 export type EnrollmentSession = { signedIn: boolean; csrf: string; setupId?: string };
 export type EnrollmentDeliveryPolicy = { version: 1; kind: 'requested-dispatch'; anchor: 'renewal-due-at'; leadDays: number; promisedArrival: false };
 export type EnrollmentTerms = { storeId: string; title: string; cadence: string; grossMinor: string; taxMinor: string; shippingMinor: string; termsHash: string; trialDays: number; discountPercent: number; quantity: number; deliveryPolicy?: EnrollmentDeliveryPolicy };
@@ -29,6 +39,61 @@ const string = (v: unknown, max = 512): v is string => typeof v === 'string' && 
 export function parseEnrollmentRoute(path: string): EnrollmentRoute | null {
   const m = /^\/customer-subscriptions\/checkouts\/([^/]+)\/offers\/([^/]+)$/.exec(path);
   return m && UUID.test(m[1]) && UUID.test(m[2]) ? { checkoutId: m[1].toLowerCase(), offerId: m[2].toLowerCase() } : null;
+}
+export function parseStoreOfferRoute(path: string): StoreOfferRoute | null {
+  const m = /^\/customer-subscriptions\/stores\/([^/]+)\/offers\/([^/]+)$/.exec(path);
+  return m && UUID.test(m[1]) && UUID.test(m[2]) ? { storeId: m[1].toLowerCase(), offerId: m[2].toLowerCase() } : null;
+}
+export function createStoreOfferApi(route: StoreOfferRoute, fetcher: typeof fetch = fetch) {
+  if (!UUID.test(route.storeId) || !UUID.test(route.offerId)) throw invalid();
+  const base = `/api/customer-subscriptions/stores/${route.storeId}/offers/${route.offerId}`;
+  async function request(path: string, method: 'GET'|'POST', signal: AbortSignal, body?: unknown) {
+    const response = await fetcher(path, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', signal,
+      headers: { Accept: 'application/json', ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    if (!response.headers.get('content-type')?.includes('application/json')) throw invalid();
+    if (!response.ok) throw invalid();
+    const value: unknown = await response.json(); if (!record(value)) throw invalid(); return value;
+  }
+  return {
+    async read(signal: AbortSignal): Promise<PublishedStoreOffer> {
+      const v = await request(base, 'GET', signal);
+      if (v.available !== true || !string(v.storeId, 36) || v.storeId.toLowerCase() !== route.storeId
+        || !string(v.offerId, 36) || v.offerId.toLowerCase() !== route.offerId || !string(v.storeName, 200)
+        || !string(v.title, 200) || !Number.isSafeInteger(v.offerVersion) || Number(v.offerVersion) < 1
+        || !['weekly', 'monthly', 'quarterly'].includes(String(v.cadence))
+        || !Number.isSafeInteger(v.billingPeriodDays) || ![7, 30, 90].includes(Number(v.billingPeriodDays))
+        || !['catalogUnitMinor', 'unitGoodsMinor'].every(k => typeof v[k] === 'string' && /^(0|[1-9][0-9]{0,15})$/.test(String(v[k])))
+        || typeof v.discountPercent !== 'number' || !Number.isFinite(v.discountPercent) || v.discountPercent < 0 || v.discountPercent > 100
+        || !Number.isSafeInteger(v.trialDays) || Number(v.trialDays) < 0 || Number(v.trialDays) > 90
+        || !['exclusive', 'inclusive'].includes(String(v.taxMode)) || v.currency !== 'usd'
+        || !Array.isArray(v.allowedVariants) || v.allowedVariants.length < 1 || v.allowedVariants.length > 100
+        || v.allowedVariants.some(id => !string(id, 100) || !VARIANT.test(id))
+        || !record(v.supportedQuantity) || v.supportedQuantity.min !== 1 || v.supportedQuantity.max !== 20) throw invalid();
+      if (v.deliveryLeadDays !== undefined && (!Number.isSafeInteger(v.deliveryLeadDays) || Number(v.deliveryLeadDays) < 1 || Number(v.deliveryLeadDays) > 90)) throw invalid();
+      return {
+        available: true, storeId: route.storeId, storeName: v.storeName, offerId: route.offerId,
+        offerVersion: Number(v.offerVersion), title: v.title, cadence: v.cadence as PublishedStoreOffer['cadence'],
+        billingPeriodDays: Number(v.billingPeriodDays), catalogUnitMinor: String(v.catalogUnitMinor),
+        unitGoodsMinor: String(v.unitGoodsMinor), discountPercent: v.discountPercent, trialDays: Number(v.trialDays),
+        taxMode: v.taxMode as PublishedStoreOffer['taxMode'], currency: 'usd',
+        allowedVariants: v.allowedVariants.map(String),
+        ...(v.deliveryLeadDays === undefined ? {} : { deliveryLeadDays: Number(v.deliveryLeadDays) }),
+        supportedQuantity: { min: 1, max: 20 }
+      };
+    },
+    async prepareCheckout(input: { requestId: string; variantId: string; quantity: number; billing: ShopperBilling; shippingAddress: ShopperAddress }, signal: AbortSignal): Promise<string> {
+      if (!UUID.test(input.requestId) || !VARIANT.test(input.variantId) || !Number.isSafeInteger(input.quantity) || input.quantity < 1 || input.quantity > 20) throw invalid();
+      const body = {
+        requestId: input.requestId.toLowerCase(), confirmed: true, variantId: input.variantId, quantity: input.quantity,
+        billing: cleanShopperBilling(input.billing), shippingAddress: cleanShopperAddress(input.shippingAddress),
+      };
+      const v = await request(`${base}/checkouts`, 'POST', signal, body);
+      if (!string(v.id, 36) || !UUID.test(v.id) || v.offerId !== route.offerId || !string(v.token, 43) || !/^[A-Za-z0-9_-]{43}$/.test(v.token)
+        || v.chargePerformed !== false || v.enrollmentPath !== `/customer-subscriptions/checkouts/${v.id}/offers/${route.offerId}`) throw invalid();
+      return `${v.enrollmentPath}#token=${v.token}`;
+    }
+  };
 }
 export function enrollmentCapability(route: EnrollmentRoute, fragment: string, storage: Pick<Storage,'getItem'|'setItem'>): string {
   const key = `mulch-customer-enrollment:${route.checkoutId}:${route.offerId}:capability`;

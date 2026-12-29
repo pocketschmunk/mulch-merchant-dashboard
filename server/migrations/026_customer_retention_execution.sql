@@ -97,7 +97,7 @@ BEGIN
     IF delivery_conflict THEN RAISE EXCEPTION 'Delivery already consumed this cycle' USING ERRCODE='23514'; END IF;
   END IF;
   IF TG_TABLE_NAME IN ('mulch_customer_retention_quotes','mulch_customer_retention_agreements') THEN
-    IF s.current_cycle+1<>q.cycle_number OR s.next_renewal_at IS DISTINCT FROM q.due_at OR q.expires_at<=clock_timestamp()
+    IF s.current_cycle+1<>q.cycle_number OR date_trunc('milliseconds',s.next_renewal_at) IS DISTINCT FROM date_trunc('milliseconds',q.due_at) OR q.expires_at<=clock_timestamp()
       OR EXISTS(SELECT 1 FROM mulch_customer_subscription_cycles WHERE subscription_id=s.id AND cycle_number=q.cycle_number)
       OR NOT EXISTS(SELECT 1 FROM mulch_customer_offer_cancellation_intents i WHERE i.id=q.intent_id AND i.subscription_id=s.id
         AND i.store_id=s.store_id AND i.owner_id=s.owner_id AND i.cycle_number=q.cycle_number AND i.expires_at>=q.expires_at)
@@ -115,10 +115,10 @@ BEGIN
     SELECT * INTO c FROM mulch_customer_subscription_cycles WHERE id=NEW.cycle_id FOR UPDATE;
     SELECT * INTO k FROM mulch_shopper_checkouts WHERE id=NEW.checkout_id;
     IF c.id IS NULL OR k.id IS NULL OR c.subscription_id<>NEW.subscription_id OR c.cycle_number<>NEW.cycle_number
-      OR c.due_at IS DISTINCT FROM q.due_at OR c.submission_started_at IS NOT NULL OR c.checkout_id IS DISTINCT FROM NEW.checkout_id
+      OR date_trunc('milliseconds',c.due_at) IS DISTINCT FROM date_trunc('milliseconds',q.due_at) OR c.submission_started_at IS NOT NULL OR c.checkout_id IS DISTINCT FROM NEW.checkout_id
       OR k.request_id<>c.id OR k.store_id<>NEW.store_id OR k.owner_id<>NEW.owner_id OR k.account_id<>q.account_id OR k.shop_id<>q.shop_id
       OR k.config_hash<>NEW.snapshot_config_hash OR k.command_hash IS NOT NULL OR k.engine_input_ciphertext IS NOT NULL
-      OR s.current_cycle+1<>NEW.cycle_number OR s.next_renewal_at IS DISTINCT FROM q.due_at
+      OR s.current_cycle+1<>NEW.cycle_number OR date_trunc('milliseconds',s.next_renewal_at) IS DISTINCT FROM date_trunc('milliseconds',q.due_at)
       OR clock_timestamp()>q.due_at+interval '24 hours'
     THEN RAISE EXCEPTION 'One exact fresh pre-submission cycle checkout required' USING ERRCODE='23514'; END IF;
   END IF;

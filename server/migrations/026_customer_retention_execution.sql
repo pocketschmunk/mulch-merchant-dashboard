@@ -78,7 +78,7 @@ BEGIN
   END IF;
   IF s.account_id<>q.account_id OR s.shop_id<>q.shop_id OR s.shop_domain<>q.shop_domain OR s.terms_hash<>q.subscription_terms_hash
     OR s.state<>'active' OR s.canceled_at IS NOT NULL OR s.issue IS NOT NULL
-    OR NOT EXISTS(SELECT 1 FROM mulch_app_stores WHERE id=s.store_id AND owner_id=s.owner_id AND plan='premium' AND shop_domain=s.shop_domain)
+    OR NOT EXISTS(SELECT 1 FROM mulch_app_stores WHERE id=s.store_id AND owner_id=s.owner_id AND shop_domain=s.shop_domain)
     OR NOT EXISTS(SELECT 1 FROM mulch_customer_upsell_publications p JOIN mulch_app_resources r ON r.id=p.offer_id AND r.store_id=p.store_id
       WHERE p.id=q.publication_id AND p.enabled AND p.kind='retention' AND p.offer_id=q.offer_id AND p.offer_version=q.offer_version
         AND r.version=q.offer_version AND r.kind='cancel-flow' AND (r.config->>'retentionDiscountPercent')::integer=q.discount_percent

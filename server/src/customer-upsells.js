@@ -653,6 +653,8 @@ export function createCustomerUpsells({ pool, env = {}, models, shopify, merchan
     } catch (error) {
       // Native/SQL errors are never exposed, including a provider key in its error message.
       if (error instanceof AppError) throw error;
+      const pgCode = typeof error?.code === 'string' && /^[0-9A-Z]{5}$/.test(error.code) ? error.code : undefined;
+      console.warn(JSON.stringify({ event: 'mulch_customer_upsells_unexpected_error', action: url.pathname.split('/').at(-1), ...(pgCode ? { pgCode } : {}) }));
       fail('customer_upsells_unavailable', 'Customer offer verification is unavailable. Do not submit another payment or discount.', 503);
     }
   }

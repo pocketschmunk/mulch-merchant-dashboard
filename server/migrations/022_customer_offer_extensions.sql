@@ -48,10 +48,20 @@ CREATE TABLE IF NOT EXISTS mulch_customer_offer_cancellation_intents (
   proof_ciphertext text NOT NULL CHECK (octet_length(proof_ciphertext)<=150000),
   expires_at timestamptz NOT NULL,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  UNIQUE(subscription_id,cycle_number),
   UNIQUE(store_id,request_id),
   CHECK (expires_at>created_at AND expires_at<=created_at+interval '15 minutes')
 );
+DO $$ DECLARE constraint_name text; BEGIN
+  -- Expired, unaccepted review intents remain immutable audit records and must
+  -- not permanently lock a customer out of reviewing retention for that cycle.
+  -- Single-agreement uniqueness remains enforced on acceptance/discount tables.
+  FOR constraint_name IN SELECT conname FROM pg_constraint
+    WHERE conrelid='mulch_customer_offer_cancellation_intents'::regclass AND contype='u'
+    AND pg_get_constraintdef(oid) LIKE '%subscription_id, cycle_number%'
+  LOOP EXECUTE format('ALTER TABLE mulch_customer_offer_cancellation_intents DROP CONSTRAINT %I',constraint_name); END LOOP;
+END $$;
+CREATE INDEX IF NOT EXISTS mulch_customer_offer_cancellation_intents_cycle_idx
+  ON mulch_customer_offer_cancellation_intents(subscription_id,cycle_number,created_at DESC);
 CREATE TABLE IF NOT EXISTS mulch_customer_offer_retention_discounts (
   id uuid PRIMARY KEY REFERENCES mulch_customer_upsell_acceptances(id) ON DELETE RESTRICT,
   intent_id uuid NOT NULL UNIQUE REFERENCES mulch_customer_offer_cancellation_intents(id) ON DELETE RESTRICT,

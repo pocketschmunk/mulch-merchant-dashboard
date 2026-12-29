@@ -210,11 +210,21 @@ export function createCustomerUpsellsProvider({ pool, env = {}, customers, shopp
       if (locked?.locked !== true) unsupported();
       const current = await subscription(id, req, client, true);
       if (hash(current.row.terms) !== hash(row.terms) || current.row.current_cycle !== row.current_cycle) unsupported();
-      let saved = await first('SELECT * FROM mulch_customer_offer_cancellation_intents WHERE subscription_id=$1 AND cycle_number=$2', [id, row.current_cycle + 1], client);
+      const hasAgreements = (await first("SELECT to_regclass('mulch_customer_retention_agreements') AS t", [], client))?.t;
+      if (hasAgreements && await first('SELECT id FROM mulch_customer_retention_agreements WHERE subscription_id=$1 AND cycle_number=$2', [id, row.current_cycle + 1], client)) unsupported();
+      const expectedRenewalAt = new Date(row.next_renewal_at).toISOString();
+      let saved = await first(`SELECT * FROM mulch_customer_offer_cancellation_intents
+        WHERE subscription_id=$1 AND cycle_number=$2 AND expires_at>clock_timestamp()
+        ORDER BY created_at DESC LIMIT 1`, [id, row.current_cycle + 1], client);
+      if (saved) {
+        const existingProof = open(saved);
+        if (existingProof.subject !== principal.subject || !sameBinding(existingProof, row)
+          || existingProof.termsHash !== row.terms_hash || existingProof.nextRenewalAt !== expectedRenewalAt) saved = null;
+      }
       if (!saved) {
         const intentId = randomUUID(), expiresAt = new Date(Math.min(Date.now() + 15 * 60000, date(principal.expiresAt), date(row.next_renewal_at))).toISOString();
         const proof = { ...binding(row), subject: principal.subject, subscriptionId: id, termsHash: row.terms_hash,
-          cycleNumber: row.current_cycle + 1, nextRenewalAt: new Date(row.next_renewal_at).toISOString() };
+          cycleNumber: row.current_cycle + 1, nextRenewalAt: expectedRenewalAt };
         saved = await first(`INSERT INTO mulch_customer_offer_cancellation_intents(id,store_id,owner_id,subscription_id,cycle_number,request_id,
           capability_hash,proof_ciphertext,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
         [intentId,row.store_id,row.owner_id,id,proof.cycleNumber,input.requestId,sha(token(intentId)),seal(proof,intentId),expiresAt], client);

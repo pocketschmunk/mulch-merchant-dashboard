@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Brand, Field, Loading, Notice, money } from '../components/UI';
+import { Badge, Brand, Field, Loading, Notice, money } from '../components/UI';
+import { CustomerAddressFields } from '../components/CustomerAddressFields';
 import { cleanShopperAddress, cleanShopperBilling } from '../lib/shopper-checkout';
 import type { ShopperAddress, ShopperBilling } from '../lib/shopper-checkout';
 import { createStoreOfferApi, parseStoreOfferRoute } from '../lib/customer-subscription-enrollment';
@@ -12,37 +13,26 @@ const safeError = (error: unknown) => error instanceof Error && error.name === '
   : 'This published subscription offer is unavailable or could not be prepared. No card was saved and no payment was submitted.';
 
 function AddressInputs({ address, onChange, purpose }: { address: ShopperAddress; onChange: (next: ShopperAddress) => void; purpose: 'billing' | 'shipping' }) {
-  const field = (key: keyof ShopperAddress, label: string, autocomplete: string, maxLength = 100, required = true) => (
-    <Field label={label}>
-      <input
-        value={address[key] || ''}
-        onChange={event => onChange({ ...address, [key]: event.target.value })}
-        autoComplete={`${purpose} ${autocomplete}`}
-        maxLength={maxLength}
-        required={required}
-      />
-    </Field>
-  );
   return (
-    <div className="shopper-fields">
-      <div className="shopper-wide">{field('line1', 'Street address', 'address-line1', 200)}</div>
-      <div className="shopper-wide">{field('line2', 'Apartment, suite, etc. (optional)', 'address-line2', 200, false)}</div>
-      {field('city', 'City', 'address-level2')}
-      {field('state', 'State / province (where used)', 'address-level1', 100, false)}
-      {field('postal_code', 'ZIP / postal code', 'postal-code')}
-      <Field label="Country code">
-        <input
-          value={address.country}
-          onChange={event => onChange({ ...address, country: event.target.value.toUpperCase() })}
-          autoComplete={`${purpose} country`}
-          maxLength={2}
-          pattern="[A-Za-z]{2}"
-          placeholder="US"
-          required
-        />
-        <small>Two-letter country code, such as US.</small>
-      </Field>
-    </div>
+    <CustomerAddressFields
+      purpose={purpose}
+      value={{
+        line1: address.line1,
+        line2: address.line2 || '',
+        city: address.city,
+        region: address.state,
+        postalCode: address.postal_code,
+        country: address.country,
+      }}
+      onChange={next => onChange({
+        country: next.country,
+        state: next.region,
+        postal_code: next.postalCode,
+        city: next.city,
+        line1: next.line1,
+        ...(next.line2 ? { line2: next.line2 } : { line2: '' }),
+      })}
+    />
   );
 }
 
@@ -137,6 +127,13 @@ export function CustomerSubscriptionOfferEntry() {
             {offer ? `${offer.storeName} · ${money(Number(offer.unitGoodsMinor))} USD each · ${offer.cadence} (every ${offer.billingPeriodDays} days)` : 'Verify your address to prepare exact recurring terms.'}
           </p>
         </div>
+        {offer && (
+          <ol className="shopper-steps" aria-label="Subscription setup progress">
+            <li className="shopper-step is-active"><span className="shopper-step-num">1</span>Address &amp; pricing</li>
+            <li className="shopper-step"><span className="shopper-step-num">2</span>Sign in &amp; save card</li>
+            <li className="shopper-step"><span className="shopper-step-num">3</span>Enroll &amp; confirm</li>
+          </ol>
+        )}
         {loading ? (
           <Loading text="Checking the published subscription offer…" />
         ) : (
@@ -196,7 +193,17 @@ export function CustomerSubscriptionOfferEntry() {
                 <aside className="panel shopper-summary" aria-label="Published offer summary">
                   <span className="eyebrow">PUBLISHED OFFER</span>
                   <h2>{offer.title}</h2>
-                  <p>{money(Number(offer.unitGoodsMinor))} USD · {offer.cadence} (every {offer.billingPeriodDays} days)</p>
+                  <div className="shopper-actions">
+                    <Badge tone="blue">{offer.cadence}</Badge>
+                    {offer.discountPercent > 0 && <Badge tone="good">{offer.discountPercent}% off goods</Badge>}
+                    {offer.trialDays > 0 && <Badge tone="good">{offer.trialDays}-day free trial</Badge>}
+                  </div>
+                  <dl className="shopper-totals">
+                    <div><dt>Unit price</dt><dd>{money(Number(offer.unitGoodsMinor))} USD</dd></div>
+                    <div><dt>Quantity</dt><dd>{quantity}</dd></div>
+                    <div><dt>Billing cycle</dt><dd>Every {offer.billingPeriodDays} days</dd></div>
+                    <div className="shopper-total"><dt>Estimated goods</dt><dd>{money(Number(offer.unitGoodsMinor) * quantity)} USD</dd></div>
+                  </dl>
                   {offer.discountPercent > 0 && <p>{offer.discountPercent}% subscription discount applied on the goods total.</p>}
                   {offer.trialDays > 0 && <Notice>{offer.trialDays}-day free trial. No charge during the trial.</Notice>}
                   <p className="fine-print">

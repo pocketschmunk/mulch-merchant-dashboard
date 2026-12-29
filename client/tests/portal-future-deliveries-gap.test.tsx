@@ -29,7 +29,9 @@ test('future delivery with unavailable fresh pricing keeps address controls read
     address: { name: 'Synthetic customer', line1: 'Synthetic address', city: 'Test', postalCode: '00000', country: 'US' } }} disabled={false} onSubmit={() => { throw Error('No SSR mutation'); }} />);
   assert.match(html, /fresh tax\/shipping pricing/); assert.match(html, /Only the future delivery date can change/);
   assert.match(html, /Billing cadence, accepted totals and existing billed orders will not change/);
-  assert.equal((html.match(/readOnly=""/g) || []).length, 7); assert.doesNotMatch(html, /fieldset disabled/);
+  assert.equal((html.match(/readOnly=""/g) || []).length, 5);
+  assert.equal((html.match(/<select[^>]*disabled=""/g) || []).length, 2);
+  assert.doesNotMatch(html, /fieldset disabled/);
   assert.match(html, /type="datetime-local"/);
 });
 

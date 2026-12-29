@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brand, Loading, Notice, money } from '../components/UI';
+import { Badge, Brand, Loading, Notice, money } from '../components/UI';
 import { continueShopperPayment, mountShopperCard } from '../lib/shopper-checkout';
 import type { ShopperCard } from '../lib/shopper-checkout';
 import { createCustomerOffersApi, customerAcceptanceCanSubmit, parseCustomerOfferRoute, parseCustomerOfferToken } from '../lib/customer-upsells';
@@ -115,36 +115,84 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
     } }
     finally { mounted?.destroy(); if (card.current === mounted) card.current = null; if (!signal.aborted) setBusy(false); }
   }
-  return <div className="shopper-checkout"><header className="shopper-header"><Brand /><span>Optional customer offers</span></header>
-    <main className="shopper-main"><section className="panel"><span className="eyebrow">YOUR CHOICE</span><h1>{acceptance?.acceptance.kind === 'retention' ? 'Review your retention offer' : 'An optional additional purchase'}</h1>
-      <p>{acceptance?.acceptance.kind === 'retention' ? 'No payment or plan change occurs on acceptance. Your agreed discount applies only to the next recurring cycle at this exact total; your existing recurring authorization remains unchanged.' : 'No additional purchase is charged without explicit acceptance. A completed original purchase is not permission to reuse your card.'}</p>
+  const isRetention = acceptance?.acceptance.kind === 'retention' || (!acceptance && offers.length > 0 && offers.every(item => !item.terms.unitPriceMinor));
+  const stateTone = acceptance?.acceptance.state === 'succeeded'
+    ? 'good'
+    : acceptance?.acceptance.state === 'failed' || acceptance?.acceptance.state === 'review'
+      ? 'warn'
+      : 'blue';
+  return <div className="shopper-checkout"><header className="shopper-header"><Brand /><span>{isRetention ? 'Retention offer' : 'Optional customer offers'}</span></header>
+    <main className="shopper-main shopper-main-narrow">
+      <div className="shopper-heading">
+        <span className="eyebrow">{isRetention ? 'ONE-CYCLE RETENTION OFFER' : 'YOUR CHOICE'}</span>
+        <h1>{isRetention ? 'Review your retention offer' : 'An optional additional purchase'}</h1>
+        <p className="muted">{isRetention ? 'No payment or plan change occurs on acceptance. Your agreed discount applies only to the next recurring cycle at this exact total; your existing recurring authorization remains unchanged.' : 'No additional purchase is charged without explicit acceptance. A completed original purchase is not permission to reuse your card.'}</p>
+      </div>
+      <section className="panel shopper-content">
       {loading ? <Loading text="Verifying customer offer access…" /> : <>
         {error && <Notice error>{error}</Notice>}
         {!acceptance && offers.length === 0 && <Notice>No currently verified published offers are available for this purchase or cancellation intent.</Notice>}
-        {!acceptance && offers.map(offer => <article key={offer.offerId}><h2>{offer.title}</h2><p>{offer.description}</p>
+        {!acceptance && offers.map(offer => <article className="shopper-offer-card" key={offer.offerId}>
+          <div className="shopper-section-head">
+            <h2>{offer.title}</h2>
+            {offer.terms.discountPercent > 0 && <Badge tone="good">{offer.terms.discountPercent}% off</Badge>}
+          </div>
+          {offer.description && <p className="muted">{offer.description}</p>}
           <p>{offer.terms.unitPriceMinor ? `Catalog price ${money(Number(offer.terms.unitPriceMinor))} per item · quantity ${offer.terms.quantity}${offer.terms.discountPercent ? ` · ${offer.terms.discountPercent}% goods discount` : ' · no discount'}. Exact discounted total, shipping and tax are verified next.` : `${offer.terms.discountPercent}% retention discount; review the server-owned next-renewal terms before accepting.`}</p>
-          <button className="button primary" disabled={busy || preparing.current} onClick={() => { void prepare(offer.offerId); }}>Review this offer</button>
-          {offer.savedCardMayBeRequested && <><button className="button" disabled={busy || preparing.current} onClick={() => { void prepare(offer.offerId, 'saved_card'); }}>Review with my previously authorized saved card</button>
-            <p className="fine-print">Requires a current genuine buyer sign-in and prior saved-card consent on this store. This option will not save a new card or fall back to another payment.</p></>}</article>)}
-        {acceptance && <><h2>Acceptance status: {acceptance.acceptance.state}</h2><p>{acceptance.message}</p>
-          {acceptance.checkout && <><ul>{acceptance.checkout.checkout.items.map(item => <li key={item.variantId}>{item.title} · quantity {item.quantity} · {money(item.lineTotalMinor)}</li>)}</ul>
-            <p>Goods discount {money(acceptance.checkout.checkout.discountMinor)} · shipping {money(acceptance.checkout.checkout.shippingMinor)} · tax {money(acceptance.checkout.checkout.taxMinor)}</p><strong>Additional total: {money(acceptance.checkout.checkout.grossMinor)} USD</strong>
-            <p>Payment status: {acceptance.checkout.status}. Shopify order status: {acceptance.order?.state ?? 'not recorded'}; fulfillment remains with Shopify.</p></>}
+          <div className="shopper-actions">
+            <button className="button primary" disabled={busy || preparing.current} onClick={() => { void prepare(offer.offerId); }}>Review this offer</button>
+            {offer.savedCardMayBeRequested && <button className="button" disabled={busy || preparing.current} onClick={() => { void prepare(offer.offerId, 'saved_card'); }}>Review with my previously authorized saved card</button>}
+          </div>
+          {offer.savedCardMayBeRequested && <p className="fine-print">Requires a current genuine buyer sign-in and prior saved-card consent on this store. This option will not save a new card or fall back to another payment.</p>}</article>)}
+        {acceptance && <>
+          <div className="shopper-section-head">
+            <h2>Acceptance status: {acceptance.acceptance.state}</h2>
+            <Badge tone={stateTone}>{acceptance.acceptance.state}</Badge>
+          </div>
+          <p className="muted">{acceptance.message}</p>
+          {acceptance.checkout && <div className="shopper-pricing-box">
+            <span className="eyebrow">ADDITIONAL PURCHASE BREAKDOWN</span>
+            <ul className="shopper-items">{acceptance.checkout.checkout.items.map(item => <li key={item.variantId}><div><strong>{item.title}</strong><small>Quantity {item.quantity}</small></div><span>{money(item.lineTotalMinor)}</span></li>)}</ul>
+            <dl className="shopper-totals">
+              <div className={acceptance.checkout.checkout.discountMinor > 0 ? 'shopper-discount-line' : undefined}><dt>Goods discount</dt><dd>−{money(acceptance.checkout.checkout.discountMinor)}</dd></div>
+              <div><dt>Shipping</dt><dd>{money(acceptance.checkout.checkout.shippingMinor)}</dd></div>
+              <div><dt>Tax</dt><dd>{money(acceptance.checkout.checkout.taxMinor)}</dd></div>
+              <div className="shopper-total"><dt>Additional total</dt><dd>{money(acceptance.checkout.checkout.grossMinor)} USD</dd></div>
+            </dl>
+            <div className="shopper-meta-grid">
+              <div className="shopper-meta-item"><span>Payment status</span><strong>{acceptance.checkout.status}</strong></div>
+              <div className="shopper-meta-item"><span>Shopify order status</span><strong>{acceptance.order?.state ?? 'not recorded'}</strong></div>
+            </div>
+            <p className="fine-print">Payment status: {acceptance.checkout.status}. Shopify order status: {acceptance.order?.state ?? 'not recorded'}; fulfillment remains with Shopify.</p>
+          </div>}
           {acceptance.terms && <Notice>{acceptance.terms}</Notice>}
-          {acceptance.retentionPricing && <><p>Next-cycle goods {money(Number(acceptance.retentionPricing.goodsMinor))} · goods discount {money(Number(acceptance.retentionPricing.discountMinor))} · shipping {money(Number(acceptance.retentionPricing.shippingMinor))} · tax {money(Number(acceptance.retentionPricing.taxMinor))}</p>
-            <strong>Accepted next-cycle total: {money(Number(acceptance.retentionPricing.grossMinor))} USD</strong>
-            <p>This replaces the goods discount for one next cycle only. It does not stack discounts, charge now, change your recurring authorization or alter later-cycle original pricing. If goods, shipping, tax or the total change, renewal is blocked until new consent.</p></>}
-          {showCard && <><p>Supply a new secure card confirmation for this additional purchase. This is not a saved-card one-click charge.</p><div ref={cardNode} aria-label="Secure card details" /><div ref={branding} /></>}
+          {acceptance.retentionPricing && <div className="shopper-pricing-box">
+            <div className="shopper-section-head">
+              <span className="eyebrow">NEXT-CYCLE PRICING SUMMARY</span>
+              <Badge tone="good">No charge today</Badge>
+            </div>
+            <dl className="shopper-totals">
+              <div><dt>Next-cycle goods</dt><dd>{money(Number(acceptance.retentionPricing.goodsMinor))}</dd></div>
+              <div className="shopper-discount-line"><dt>Retention goods discount</dt><dd>−{money(Number(acceptance.retentionPricing.discountMinor))}</dd></div>
+              <div><dt>Shipping</dt><dd>{money(Number(acceptance.retentionPricing.shippingMinor))}</dd></div>
+              <div><dt>Tax</dt><dd>{money(Number(acceptance.retentionPricing.taxMinor))}</dd></div>
+              <div className="shopper-total"><dt>Accepted next-cycle total</dt><dd>{money(Number(acceptance.retentionPricing.grossMinor))} USD</dd></div>
+            </dl>
+            <p className="fine-print">This replaces the goods discount for one next cycle only. It does not stack discounts, charge now, change your recurring authorization or alter later-cycle original pricing. If goods, shipping, tax or the total change, renewal is blocked until new consent.</p>
+          </div>}
+          {showCard && <div className="shopper-sdk-box"><p className="fine-print">Supply a new secure card confirmation for this additional purchase. This is not a saved-card one-click charge.</p><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={branding} /></div>}
           {savedCard && <Notice>Your previously authorized saved card is used only for this explicitly accepted total. Your bank may require an additional verification step. No card details are displayed or collected here.</Notice>}
-          {canSubmit && !attempted && <><label className="shopper-check"><input type="checkbox" checked={consented} onChange={event => setConsented(event.target.checked)} />
-            {acceptance.acceptance.kind === 'post_purchase' ? `I explicitly agree to this additional ${money(acceptance.checkout!.checkout.grossMinor)} USD purchase${savedCard ? ' using my previously authorized saved card' : ''}.` : 'I explicitly accept these next-renewal-only retention terms. No payment or plan change is performed now.'}</label>
-            <button className="button primary" disabled={busy || !consented || acceptance.acceptance.kind === 'post_purchase' && !savedCard && (!ready || !complete)} onClick={() => { void accept(); }}>
+          {canSubmit && !attempted && <><label className="shopper-consent-card"><input type="checkbox" checked={consented} onChange={event => setConsented(event.target.checked)} />
+            <span>{acceptance.acceptance.kind === 'post_purchase' ? `I explicitly agree to this additional ${money(acceptance.checkout!.checkout.grossMinor)} USD purchase${savedCard ? ' using my previously authorized saved card' : ''}.` : 'I explicitly accept these next-renewal-only retention terms. No payment or plan change is performed now.'}</span></label>
+            <button className="button primary shopper-pay" disabled={busy || !consented || acceptance.acceptance.kind === 'post_purchase' && !savedCard && (!ready || !complete)} onClick={() => { void accept(); }}>
               {acceptance.acceptance.kind === 'post_purchase' ? savedCard ? 'Accept and pay with my saved card' : 'Accept and pay this additional total' : 'Accept retention terms'}</button></>}
           {!canSubmit && acceptance.acceptance.state === 'prepared' && <Notice error>This offer expired. No new payment or discount may be submitted.</Notice>}
-          {attempted && <p>The request will not be automatically repeated. Check the same acceptance if the outcome is unknown.</p>}
-          <button className="button" disabled={busy} onClick={() => { void refresh(); }}>Check this acceptance</button>
+          {attempted && <p className="fine-print">The request will not be automatically repeated. Check the same acceptance if the outcome is unknown.</p>}
+          <div className="shopper-actions">
+            <button className="button" disabled={busy} onClick={() => { void refresh(); }}>Check this acceptance</button>
+          </div>
           <p className="fine-print">Keep this URL until verification is complete. A browser redirect is not proof of payment or a retention discount.</p></>}
       </>}
-    </section></main></div>;
+    </section></main><footer className="shopper-footer">Powered by Mulch · Every offer requires your explicit approval before any change or charge.</footer></div>;
 }
 export default CustomerUpsellsPage;

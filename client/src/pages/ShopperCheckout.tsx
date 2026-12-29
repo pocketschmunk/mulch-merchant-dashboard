@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Brand, Field, Loading, Notice, money } from '../components/UI';
+import { Badge, Brand, Field, Loading, Notice, money } from '../components/UI';
+import { CustomerAddressFields } from '../components/CustomerAddressFields';
 import { cleanShopperAddress, cleanShopperBilling, continueShopperPayment, createShopperApi, mountShopperCard, parseShopperCart, parseShopperRoute, parseShopperToken, shopperStatusCopy, shopperStoreEnabled, submitShopperPayment } from '../lib/shopper-checkout';
 import type { ShopperAddress, ShopperApi, ShopperBilling, ShopperCard, ShopperCart, ShopperCheckout, ShopperRead, ShopperStatus, ShopperStore } from '../lib/shopper-checkout';
 import { ShopperTrackingConsent } from '../components/ShopperTrackingConsent';
@@ -17,7 +18,13 @@ function snapshot() { return typeof window === 'undefined' ? '' : window.locatio
 export function ShopperSummary({ checkout }: { checkout: ShopperCheckout }) {
   return <aside className="shopper-summary panel" aria-label="Checkout summary"><span className="eyebrow">YOUR CHECKOUT</span><h2>{checkout.storeName}</h2>
     <ul className="shopper-items">{checkout.items.map(item => <li key={item.variantId}><div><strong>{item.title}</strong><small>Quantity {item.quantity} · {money(item.unitPriceMinor)} each</small></div><span>{money(item.lineTotalMinor)}</span></li>)}</ul>
-    <dl className="shopper-totals"><div><dt>Subtotal</dt><dd>{money(checkout.subtotalMinor)}</dd></div><div><dt>Discount</dt><dd>−{money(checkout.discountMinor)}</dd></div><div><dt>Shipping</dt><dd>{money(checkout.shippingMinor)}</dd></div><div><dt>Tax</dt><dd>{money(checkout.taxMinor)}</dd></div><div className="shopper-total"><dt>Total · USD</dt><dd>{money(checkout.grossMinor)}</dd></div></dl>
+    <dl className="shopper-totals">
+      <div><dt>Subtotal</dt><dd>{money(checkout.subtotalMinor)}</dd></div>
+      <div className={checkout.discountMinor > 0 ? 'shopper-discount-line' : undefined}><dt>Discount</dt><dd>−{money(checkout.discountMinor)}</dd></div>
+      <div><dt>Shipping</dt><dd>{money(checkout.shippingMinor)}</dd></div>
+      <div><dt>Tax</dt><dd>{money(checkout.taxMinor)}</dd></div>
+      <div className="shopper-total"><dt>Total · USD</dt><dd>{money(checkout.grossMinor)}</dd></div>
+    </dl>
     <p className="fine-print">The total comes from the merchant’s verified checkout. The Mulch fee is deducted from merchant proceeds, not added to your total.</p>
   </aside>;
 }
@@ -28,8 +35,27 @@ export function ShopperCartConnection({ cart }: { cart: ShopperCart }) {
   return <section className="panel shopper-empty" aria-label="Read-only storefront connection check"><span className="eyebrow">CONNECTION CHECK ONLY</span><h2>Storefront cart received</h2><p role="status">The cart handoff reached Mulch with {cart.items.reduce((sum, item) => sum + item.quantity, 0)} item(s) across {cart.items.length} cart line(s).</p><p>This confirms receipt of the cart format, not prices, tax, inventory, store review or payment readiness. Customer checkout is not active yet.</p><p className="fine-print">No checkout was created, no card fields were loaded and no payment was attempted. Keep the replacement theme unpublished until Mulch completes review and controlled payment acceptance.</p></section>;
 }
 function AddressFields({ address, onChange, purpose }: { address: ShopperAddress; onChange: (next: ShopperAddress) => void; purpose: 'billing' | 'shipping' }) {
-  const field = (key: keyof ShopperAddress, label: string, autocomplete: string, maxLength = 100, required = true) => <Field label={label}><input value={address[key] || ''} onChange={event => onChange({ ...address, [key]: event.target.value })} autoComplete={`${purpose} ${autocomplete}`} maxLength={maxLength} required={required} /></Field>;
-  return <div className="shopper-fields"><div className="shopper-wide">{field('line1', 'Street address', 'address-line1', 200)}</div><div className="shopper-wide">{field('line2', 'Apartment, suite, etc. (optional)', 'address-line2', 200, false)}</div>{field('city', 'City', 'address-level2')}{field('state', 'State / province (where used)', 'address-level1', 100, false)}{field('postal_code', 'ZIP / postal code', 'postal-code')}<Field label="Country code"><input value={address.country} onChange={event => onChange({ ...address, country: event.target.value.toUpperCase() })} autoComplete={`${purpose} country`} maxLength={2} pattern="[A-Za-z]{2}" placeholder="US" required /><small>Two-letter country code, such as US.</small></Field></div>;
+  return (
+    <CustomerAddressFields
+      purpose={purpose}
+      value={{
+        line1: address.line1,
+        line2: address.line2 || '',
+        city: address.city,
+        region: address.state,
+        postalCode: address.postal_code,
+        country: address.country,
+      }}
+      onChange={next => onChange({
+        country: next.country,
+        state: next.region,
+        postal_code: next.postalCode,
+        city: next.city,
+        line1: next.line1,
+        ...(next.line2 ? { line2: next.line2 } : { line2: '' }),
+      })}
+    />
+  );
 }
 type PublishedDesign = { heading?: string; accent?: string; background?: string; blocks?: { id: string; type: string; title: string; body: string; visible: boolean }[] };
 /** Preserve the existing published content/offers without mounting its legacy second CMP. */
@@ -56,11 +82,14 @@ function ShopperPublishedExtras({ checkoutId, token, status }: { checkoutId: str
     return () => controller.abort();
   }, [checkoutId, token, status]);
   const color = (value: unknown) => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : undefined;
-  return <>{design && <section aria-label="Published checkout content" style={{ background: color(design.background), borderColor: color(design.accent) }}>
-    {typeof design.heading === 'string' && <h2>{design.heading}</h2>}{Array.isArray(design.blocks) && design.blocks.filter(block => block && block.visible === true && ['text', 'announcement'].includes(block.type) && typeof block.title === 'string' && typeof block.body === 'string').map(block => <div key={block.id}><strong>{block.title}</strong><p>{block.body}</p></div>)}</section>}
-    {status === 'prepared' && offers.length > 0 && <section aria-label="Optional recurring subscriptions"><h2>Subscribe instead</h2><p>Review the recurring terms and authorize saved-card use before any subscription payment.</p>{offers.map(offer => <a className="button" key={offer.offerId} referrerPolicy="no-referrer" href={`${offer.path}#token=${encodeURIComponent(token)}`}>{offer.title} · {offer.requiresOfferCheckout ? 'Review discounted total' : `${money(Number(offer.grossMinor))} USD`} · {offer.cadence}</a>)}</section>}
-    {status === 'succeeded' && <a className="button" href={`/customer-offers/checkouts/${checkoutId}#token=${encodeURIComponent(token)}`}>View optional post-purchase offers</a>}
-  </>;
+  const hasExtras = Boolean(design) || (status === 'prepared' && offers.length > 0) || status === 'succeeded';
+  if (!hasExtras) return null;
+  return <div className="shopper-extras">
+    {design && <section className="shopper-extras-card" aria-label="Published checkout content" style={{ background: color(design.background), borderColor: color(design.accent) }}>
+      {typeof design.heading === 'string' && <h2>{design.heading}</h2>}{Array.isArray(design.blocks) && design.blocks.filter(block => block && block.visible === true && ['text', 'announcement'].includes(block.type) && typeof block.title === 'string' && typeof block.body === 'string').map(block => <div key={block.id}><strong>{block.title}</strong><p>{block.body}</p></div>)}</section>}
+    {status === 'prepared' && offers.length > 0 && <section className="shopper-extras-card" aria-label="Optional recurring subscriptions"><span className="eyebrow">OPTIONAL SUBSCRIPTION</span><h2>Subscribe instead</h2><p className="muted">Review the recurring terms and authorize saved-card use before any subscription payment.</p><div className="shopper-actions">{offers.map(offer => <a className="button" key={offer.offerId} referrerPolicy="no-referrer" href={`${offer.path}#token=${encodeURIComponent(token)}`}>{offer.title} · {offer.requiresOfferCheckout ? 'Review discounted total' : `${money(Number(offer.grossMinor))} USD`} · {offer.cadence}</a>)}</div></section>}
+    {status === 'succeeded' && <div className="shopper-extras-card"><span className="eyebrow">NEXT STEP</span><h2>Optional post-purchase offers</h2><p className="muted">View optional merchant offers tailored to this verified order. Nothing is charged without your explicit approval.</p><a className="button primary" href={`/customer-offers/checkouts/${checkoutId}#token=${encodeURIComponent(token)}`}>View optional post-purchase offers</a></div>}
+  </div>;
 }
 export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } = {}) {
   const [location, setLocation] = useState(snapshot);
@@ -236,14 +265,21 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
     finally { if (!controller.signal.aborted) { setBusy(false); mounted.destroy(); if (card.current === mounted) card.current = null; setElementsReady(false); } }
   }
   const showCard = !!session?.billing && ledgerStatus === 'prepared' && !expired && !cardError;
+  const activeStep = !session ? 1 : ledgerStatus === 'succeeded' ? 3 : 2;
+  const statusTone = ledgerStatus === 'succeeded' ? 'good' : ledgerStatus === 'failed' || ledgerStatus === 'review' ? 'warn' : 'blue';
   return <div className="shopper-checkout"><header className="shopper-header"><Brand /><span>Secure shopper checkout</span></header><main className="shopper-main"><div className="shopper-heading"><span className="eyebrow">SHOPPER CHECKOUT</span><h1>{session?.checkout.storeName || store?.storeName || 'A simpler way to checkout.'}</h1><p className="muted">Your cart. Your verified total. One card payment.</p></div>
+    {(session || (shopperStoreEnabled(store) && cart)) && <ol className="shopper-steps" aria-label="Checkout progress">
+      <li className={`shopper-step ${activeStep > 1 ? 'is-done' : 'is-active'}`}><span className="shopper-step-num">1</span>Address &amp; total</li>
+      <li className={`shopper-step ${activeStep > 2 ? 'is-done' : activeStep === 2 ? 'is-active' : ''}`}><span className="shopper-step-num">2</span>Card payment</li>
+      <li className={`shopper-step ${activeStep === 3 ? 'is-done' : ''}`}><span className="shopper-step-num">3</span>Verified</li>
+    </ol>}
     {loading ? <Loading text="Checking merchant checkout availability…" /> : <>{error && <Notice error>{error}</Notice>}
       {!session && !shopperStoreEnabled(store) ? <>{cart && !error && <ShopperCartConnection cart={cart} />}<ShopperBlocked store={store} message={error || undefined} /></> : !session && !cart ? <ShopperBlocked store={store} message={message || 'No verified cart is available.'} /> : <div className="shopper-columns"><section className="panel shopper-content">
         {!session && cart && <form onSubmit={prepare} className="shopper-form"><fieldset disabled={busy || creationAttempted}><legend>Contact & billing</legend><div className="shopper-fields"><Field label="Email"><input type="email" autoComplete="email" value={billing.email} onChange={event => setBilling({ ...billing, email: event.target.value })} maxLength={254} required /></Field><Field label="Full cardholder name"><input autoComplete="billing name" value={billing.name} onChange={event => setBilling({ ...billing, name: event.target.value })} maxLength={120} required /></Field></div><AddressFields address={billing.address} onChange={address => setBilling({ ...billing, address })} purpose="billing" /><label className="shopper-check"><input type="checkbox" checked={sameAddress} onChange={event => setSameAddress(event.target.checked)} />Shipping address is the same as billing</label>{!sameAddress && <><h2>Shipping address</h2><AddressFields address={shipping} onChange={setShipping} purpose="shipping" /></>}<Field label="Discount code (optional)"><input value={discount} onChange={event => setDiscount(event.target.value)} maxLength={100} autoComplete="off" /></Field><button className="button primary shopper-pay" type="submit">{busy ? 'Preparing verified total…' : 'Continue to card payment'}</button></fieldset><p className="fine-print">Prices, shipping, discounts and tax are verified by the merchant’s server before card fields load. {cart.items.reduce((sum, item) => sum + item.quantity, 0)} item(s) in your cart.</p></form>}
-        {session && <><span className="eyebrow">PAYMENT STATUS</span><h2>{ledgerStatus === 'succeeded' ? 'Payment verified' : ledgerStatus === 'prepared' ? 'Card payment' : 'Verification in progress'}</h2><Notice>{shopperStatusCopy(ledgerStatus || 'unknown')}</Notice>{message && <p className="fine-print" role="status">{message}</p>}
+        {session && <><div className="shopper-section-head"><div><span className="eyebrow">PAYMENT STATUS</span><h2>{ledgerStatus === 'succeeded' ? 'Payment verified' : ledgerStatus === 'prepared' ? 'Card payment' : 'Verification in progress'}</h2></div><Badge tone={statusTone}>{ledgerStatus || 'unknown'}</Badge></div><Notice>{shopperStatusCopy(ledgerStatus || 'unknown')}</Notice>{message && <p className="fine-print" role="status">{message}</p>}
           {ledgerStatus === 'prepared' && !session.billing && <Notice error>Original billing details are no longer in memory. For your safety this prepared checkout cannot be charged after refresh. Contact the merchant to restart with the original cart and address; do not enter changed billing details here.</Notice>}
           {expired && ledgerStatus === 'prepared' && <Notice error>This checkout has expired. No new payment can be started here. Contact the merchant.</Notice>}
-          {showCard && <><div className="shopper-frozen"><strong>{session.billing!.name}</strong><span>{session.billing!.email}</span><small>Billing location and shipping are fixed to the verified checkout. To change them, contact the merchant before paying.</small></div><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={brandingNode} /><button className="button primary shopper-pay" onClick={() => void pay()} disabled={busy || attempted || !cardComplete || !elementsReady || cardError}>{busy ? 'Checking payment…' : attempted ? 'Payment submitted — checking ledger' : `Pay ${money(session.checkout.grossMinor)} USD`}</button></>}
+          {showCard && <><div className="shopper-frozen"><strong>{session.billing!.name}</strong><span>{session.billing!.email}</span><small>Billing location and shipping are fixed to the verified checkout. To change them, contact the merchant before paying.</small></div><div className="shopper-sdk-box"><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={brandingNode} /></div><button className="button primary shopper-pay" onClick={() => void pay()} disabled={busy || attempted || !cardComplete || !elementsReady || cardError}>{busy ? 'Checking payment…' : attempted ? 'Payment submitted — checking ledger' : `Pay ${money(session.checkout.grossMinor)} USD`}</button></>}
           {attempted && ledgerStatus === 'prepared' && <p className="fine-print">A payment request was attempted. It will not be repeated. The same checkout ledger is being checked.</p>}
           {ledgerStatus !== 'succeeded' && <button className="button shopper-status-button" disabled={busy} onClick={() => { const signal = scope.current?.signal; if (signal) void readLedger(signal); }}>Check this checkout’s status</button>}
           <p className="fine-print">Keep this checkout URL to check status. A bank redirect or card verification is not proof of payment. Order synchronization and fulfillment are separate merchant operations.</p>

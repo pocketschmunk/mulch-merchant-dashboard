@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brand, Loading, Notice, money } from '../components/UI';
+import { Badge, Brand, Loading, Notice, money } from '../components/UI';
 import { continueShopperPayment, createShopperApi } from '../lib/shopper-checkout';
 import type { ShopperCard, ShopperCheckout } from '../lib/shopper-checkout';
 import { createEnrollmentApi, enrollmentCapability, enrollmentOfferCheckoutRequired, enrollmentRequestId, mountSubscriptionSetup, parseEnrollmentRoute, setupFailureMessage } from '../lib/customer-subscription-enrollment';
@@ -106,30 +106,94 @@ export function CustomerSubscriptionEnrollment(){
     }catch{if(!signal.aborted)setError(problem);}finally{if(!signal.aborted)setBusy(false);}
   }
   const portalStore=terms?.storeId||subscription?.storeId;
-  return <div className="shopper-checkout"><header className="shopper-header"><Brand/><span>Customer subscription</span></header><main className="shopper-main"><section className="panel shopper-content"><h1>{terms?.title||'Set up your subscription'}</h1>{loading?<Loading text="Checking the current subscription and customer access…"/>:<>
-    {logoutAvailable&&<p><button className="button" disabled={busy} onClick={()=>void signOut()}>Sign out</button> <span className="fine-print">Signing out does not cancel a subscription.</span></p>}
-    {offerRequired&&!setupStarted&&!enrollmentStarted&&!paymentStarted&&!subscription&&<><p>A subscription offer needs its own server-priced, subscription-bound checkout with a fresh tax and shipping quote, even without a discount. Preparing it does not charge, save a card or enroll you; the original cart remains unchanged.</p><button className="button" disabled={busy||!api.current} onClick={()=>void prepareOffer()}>Prepare published offer checkout — no charge</button></>}
-    {error&&<Notice error>{error}</Notice>}{!session?.signedIn?<>
-      {logoutAvailable&&<p>The existing customer session could not be verified for this checkout. Sign out before continuing.</p>}
-      <p>Sign in with Whop to bind your subscription to your verified customer account.</p><button className="button primary" disabled={busy||!session} onClick={()=>void signIn()}>Sign in with Whop</button>
-    </>:<>
-      {terms&&<>{terms.trialDays>0&&<Notice>{terms.trialDays}-day free trial. No payment or paid order is created during the trial. Your first real saved-card charge is scheduled after the trial, with fresh verified pricing.</Notice>}{terms.discountPercent>0&&<p>{terms.discountPercent}% discount, rounded once on the merchandise total (quantity {terms.quantity}).</p>}<p>{money(Number(terms.grossMinor))} USD · {terms.cadence}. Includes tax {money(Number(terms.taxMinor))} and shipping {money(Number(terms.shippingMinor))}.</p><p className="fine-print">Each charge uses the agreed saved card and the merchant’s verified total. Changed tax or shipping totals require new consent; they are not silently collected. No catch-up charges or failed-payment retries. Cancel future renewals through the customer portal.</p>
-        {terms.deliveryPolicy&&<p>Requested dispatch is {terms.deliveryPolicy.leadDays} days after each scheduled renewal. This is not a promised arrival date. Future unsubmitted dispatch dates and shipping addresses can be managed through the portal; changed totals must be explicitly accepted before a charge.</p>}
-        {!subscription&&<><label className="shopper-check"><input type="checkbox" checked={accepted} disabled={busy||setupStarted} onChange={e=>setAccepted(e.target.checked)}/>I accept these recurring subscription terms.</label><label className="shopper-check"><input type="checkbox" checked={future} disabled={busy||setupStarted} onChange={e=>setFuture(e.target.checked)}/>Save my payment method and authorize the agreed future off-session renewal charges.</label></>}
-        {showSetupCard&&<><h2>Save your card</h2><p>This step saves a freshly entered card only. It does not charge the first payment.</p><div ref={emailNode}/><div ref={setupNode}/>{storedMethodSelected&&<Notice>Select the Card option and enter your card details directly. Previously saved Whop cards cannot be submitted in this setup form.</Notice>}<div ref={setupBrand}/><button className="button primary" disabled={busy||checkoutExpired||!ready||!complete||storedMethodSelected} onClick={()=>void saveMethod()}>Save card — no charge</button></>}
-        {setup&&setup.termsHash!==terms.termsHash&&<Notice error>The recurring terms changed after this card setup. Contact the merchant; these new terms have not been accepted.</Notice>}
-        {setup&&<Notice>Saved-card setup: {setup.status}. Only provider-verified success permits enrollment.</Notice>}
-        {setup&&setupFailureMessage(setup)&&<Notice error>{setupFailureMessage(setup)}</Notice>}
-        {!subscription&&setup?.status==='succeeded'&&<button className="button primary" disabled={busy||!accepted||!future||enrollmentStarted||checkoutExpired||setup.termsHash!==terms.termsHash} onClick={()=>void enroll()}>Enroll with these terms</button>}
-        {subscription&&<>{subscription.state==='trialing'&&<Notice>Trial active — no charge now{subscription.trialEndsAt?` · Ends ${new Date(subscription.trialEndsAt).toLocaleDateString()}`:''}. Saving a card is consent for the first real post-trial charge, not a purchase today.</Notice>}<Notice>Subscription status: {subscription.state}{subscription.nextRenewalAt?` · Next renewal ${new Date(subscription.nextRenewalAt).toLocaleDateString()}`:''}</Notice>
-          {showFirstPayment&&<><h2>Confirm the first payment</h2><p>This charges the same verified card saved above, using the agreed checkout total and billing details. Saving the card and enrolling do not charge this first payment.</p><button className="button primary" disabled={busy} onClick={()=>void firstPayment()}>Confirm {money(Number(terms.grossMinor))} USD first payment</button></>}
-          {subscription.state==='enrolled'&&checkout?.status==='succeeded'&&<p>No new card payment is permitted for an already-paid checkout. Contact the merchant to reconcile this enrollment.</p>}
+  const currentStep = !session?.signedIn ? 1 : !subscription && setup?.status !== 'succeeded' ? 2 : !subscription ? 3 : subscription.state === 'active' || subscription.state === 'trialing' ? 5 : 4;
+  return <div className="shopper-checkout"><header className="shopper-header"><Brand/><span>Customer subscription</span></header><main className="shopper-main">
+    <div className="shopper-heading">
+      <span className="eyebrow">RECURRING SUBSCRIPTION</span>
+      <h1>{terms?.title||'Set up your subscription'}</h1>
+      <p className="muted">{terms ? `${money(Number(terms.grossMinor))} USD · ${terms.cadence}` : 'Sign in, verify your recurring terms, save a card with no charge, and confirm enrollment.'}</p>
+    </div>
+    {!loading && <ol className="shopper-steps" aria-label="Enrollment steps">
+      <li className={`shopper-step ${currentStep > 1 ? 'is-done' : 'is-active'}`}><span className="shopper-step-num">1</span>Sign in</li>
+      <li className={`shopper-step ${currentStep > 2 ? 'is-done' : currentStep === 2 ? 'is-active' : ''}`}><span className="shopper-step-num">2</span>Save card</li>
+      <li className={`shopper-step ${currentStep > 3 ? 'is-done' : currentStep === 3 ? 'is-active' : ''}`}><span className="shopper-step-num">3</span>Enroll</li>
+      <li className={`shopper-step ${currentStep > 4 ? 'is-done' : currentStep === 4 ? 'is-active' : ''}`}><span className="shopper-step-num">4</span>First payment</li>
+    </ol>}
+    {loading?<section className="panel shopper-content"><Loading text="Checking the current subscription and customer access…"/></section>:<div className={terms ? 'shopper-columns' : ''}>
+    <section className="panel shopper-content">
+      {logoutAvailable&&<div className="shopper-actions"><button className="button small" disabled={busy} onClick={()=>void signOut()}>Sign out</button> <span className="fine-print">Signing out does not cancel a subscription.</span></div>}
+      {offerRequired&&!setupStarted&&!enrollmentStarted&&!paymentStarted&&!subscription&&<div className="shopper-section-card"><p>A subscription offer needs its own server-priced, subscription-bound checkout with a fresh tax and shipping quote, even without a discount. Preparing it does not charge, save a card or enroll you; the original cart remains unchanged.</p><button className="button primary" disabled={busy||!api.current} onClick={()=>void prepareOffer()}>Prepare published offer checkout — no charge</button></div>}
+      {error&&<Notice error>{error}</Notice>}{!session?.signedIn?<div className="shopper-section-card">
+        <span className="eyebrow">STEP 1 · CUSTOMER ACCOUNT</span>
+        <h2>Sign in to bind your subscription</h2>
+        {logoutAvailable&&<p>The existing customer session could not be verified for this checkout. Sign out before continuing.</p>}
+        <p className="muted">Sign in with Whop to bind your subscription to your verified customer account.</p>
+        <button className="button primary" disabled={busy||!session} onClick={()=>void signIn()}>Sign in with Whop</button>
+      </div>:<>
+        {terms&&<>
+          {terms.trialDays>0&&<Notice>{terms.trialDays}-day free trial. No payment or paid order is created during the trial. Your first real saved-card charge is scheduled after the trial, with fresh verified pricing.</Notice>}
+          {!subscription&&<div className="shopper-section-card">
+            <span className="eyebrow">STEP 2 · TERMS &amp; AUTHORIZATION</span>
+            <h2>Review and accept recurring terms</h2>
+            <label className="shopper-consent-card"><input type="checkbox" checked={accepted} disabled={busy||setupStarted} onChange={e=>setAccepted(e.target.checked)}/><span>I accept these recurring subscription terms.</span></label>
+            <label className="shopper-consent-card"><input type="checkbox" checked={future} disabled={busy||setupStarted} onChange={e=>setFuture(e.target.checked)}/><span>Save my payment method and authorize the agreed future off-session renewal charges.</span></label>
+          </div>}
+          {showSetupCard&&<div className="shopper-section-card">
+            <span className="eyebrow">STEP 2 · PAYMENT METHOD</span>
+            <h2>Save your card</h2>
+            <p className="muted">This step saves a freshly entered card only. It does not charge the first payment.</p>
+            <div className="shopper-sdk-box"><div ref={emailNode}/><div ref={setupNode}/>{storedMethodSelected&&<Notice>Select the Card option and enter your card details directly. Previously saved Whop cards cannot be submitted in this setup form.</Notice>}<div ref={setupBrand}/></div>
+            <button className="button primary shopper-pay" disabled={busy||checkoutExpired||!ready||!complete||storedMethodSelected} onClick={()=>void saveMethod()}>Save card — no charge</button>
+          </div>}
+          {setup&&setup.termsHash!==terms.termsHash&&<Notice error>The recurring terms changed after this card setup. Contact the merchant; these new terms have not been accepted.</Notice>}
+          {setup&&<Notice>Saved-card setup: {setup.status}. Only provider-verified success permits enrollment.</Notice>}
+          {setup&&setupFailureMessage(setup)&&<Notice error>{setupFailureMessage(setup)}</Notice>}
+          {!subscription&&setup?.status==='succeeded'&&<div className="shopper-section-card">
+            <span className="eyebrow">STEP 3 · ENROLLMENT</span>
+            <h2>Complete your enrollment</h2>
+            <p className="muted">Enrolling records your verified card and recurring terms. No payment is charged until the next step.</p>
+            <button className="button primary shopper-pay" disabled={busy||!accepted||!future||enrollmentStarted||checkoutExpired||setup.termsHash!==terms.termsHash} onClick={()=>void enroll()}>Enroll with these terms</button>
+          </div>}
+          {subscription&&<>
+            {subscription.state==='trialing'&&<Notice>Trial active — no charge now{subscription.trialEndsAt?` · Ends ${new Date(subscription.trialEndsAt).toLocaleDateString()}`:''}. Saving a card is consent for the first real post-trial charge, not a purchase today.</Notice>}
+            <Notice>Subscription status: {subscription.state}{subscription.nextRenewalAt?` · Next renewal ${new Date(subscription.nextRenewalAt).toLocaleDateString()}`:''}</Notice>
+            {showFirstPayment&&<div className="shopper-section-card">
+              <span className="eyebrow">STEP 4 · FIRST PAYMENT</span>
+              <h2>Confirm the first payment</h2>
+              <p className="muted">This charges the same verified card saved above, using the agreed checkout total and billing details. Saving the card and enrolling do not charge this first payment.</p>
+              <button className="button primary shopper-pay" disabled={busy} onClick={()=>void firstPayment()}>Confirm {money(Number(terms.grossMinor))} USD first payment</button>
+            </div>}
+            {subscription.state==='enrolled'&&checkout?.status==='succeeded'&&<p>No new card payment is permitted for an already-paid checkout. Contact the merchant to reconcile this enrollment.</p>}
+          </>}
         </>}
+        {subscription&&!terms&&<><Notice>Subscription status: {subscription.state}{subscription.nextRenewalAt?` · Next renewal ${new Date(subscription.nextRenewalAt).toLocaleDateString()}`:''}</Notice><p>Existing subscription status remains available without preparing another checkout or accepting new terms.</p></>}
+        {checkoutExpired&&<Notice>The initial checkout window ended. No new first payment is permitted. Existing subscription status can still be checked.</Notice>}
+        {(setupStarted||enrollmentStarted||paymentStarted||subscription)&&<div className="shopper-actions">
+          <button className="button" disabled={busy||(!subscription&&setup?.canCheckStatus===false)} onClick={()=>void check()}>Check this enrollment’s status</button>
+          {subscription&&session?.signedIn&&!busy&&portalStore&&<a className="button primary" href={`/customer-portal/${portalStore}`} referrerPolicy="no-referrer">Manage my subscription</a>}
+        </div>}
+        {(setupStarted||enrollmentStarted||paymentStarted||subscription)&&<p className="fine-print">An uncertain submission is checked read-only, never automatically charged again.</p>}
       </>}
-      {subscription&&!terms&&<><Notice>Subscription status: {subscription.state}{subscription.nextRenewalAt?` · Next renewal ${new Date(subscription.nextRenewalAt).toLocaleDateString()}`:''}</Notice><p>Existing subscription status remains available without preparing another checkout or accepting new terms.</p></>}
-      {checkoutExpired&&<Notice>The initial checkout window ended. No new first payment is permitted. Existing subscription status can still be checked.</Notice>}
-      {(setupStarted||enrollmentStarted||paymentStarted||subscription)&&<><p className="fine-print">An uncertain submission is checked read-only, never automatically charged again.</p><button className="button" disabled={busy||(!subscription&&setup?.canCheckStatus===false)} onClick={()=>void check()}>Check this enrollment’s status</button></>}
-      {subscription&&session?.signedIn&&!busy&&portalStore&&<p><a className="button" href={`/customer-portal/${portalStore}`} referrerPolicy="no-referrer">Manage my subscription</a></p>}
-    </>}
-  </>}</section></main></div>;
+    </section>
+    {terms && <aside className="panel shopper-summary" aria-label="Recurring subscription summary">
+      <span className="eyebrow">VERIFIED RECURRING TERMS</span>
+      <h2>{terms.title}</h2>
+      <div className="shopper-actions">
+        <Badge tone="blue">{terms.cadence}</Badge>
+        {terms.discountPercent > 0 && <Badge tone="good">{terms.discountPercent}% discount</Badge>}
+        {terms.trialDays > 0 && <Badge tone="good">{terms.trialDays}-day free trial</Badge>}
+      </div>
+      <dl className="shopper-totals">
+        <div><dt>Quantity</dt><dd>{terms.quantity}</dd></div>
+        <div><dt>Shipping</dt><dd>{money(Number(terms.shippingMinor))}</dd></div>
+        <div><dt>Tax</dt><dd>{money(Number(terms.taxMinor))}</dd></div>
+        <div className="shopper-total"><dt>Total · USD</dt><dd>{money(Number(terms.grossMinor))}</dd></div>
+      </dl>
+      {terms.discountPercent>0&&<p className="fine-print">{terms.discountPercent}% discount, rounded once on the merchandise total (quantity {terms.quantity}).</p>}
+      <p className="fine-print">{money(Number(terms.grossMinor))} USD · {terms.cadence}. Includes tax {money(Number(terms.taxMinor))} and shipping {money(Number(terms.shippingMinor))}.</p>
+      {terms.deliveryPolicy&&<p className="fine-print">Requested dispatch is {terms.deliveryPolicy.leadDays} days after each scheduled renewal. This is not a promised arrival date. Future unsubmitted dispatch dates and shipping addresses can be managed through the portal; changed totals must be explicitly accepted before a charge.</p>}
+      <hr />
+      <p className="fine-print">Each charge uses the agreed saved card and the merchant’s verified total. Changed tax or shipping totals require new consent; they are not silently collected. No catch-up charges or failed-payment retries. Cancel future renewals through the customer portal.</p>
+    </aside>}
+    </div>}</main><footer className="shopper-footer">Powered by Mulch · Card saving, enrollment, and first payment are verified separately.</footer></div>;
 }

@@ -54,18 +54,43 @@ export function createProductRuntimes(options) {
   const customerIdentities = new WeakMap();
   const customerPortalAuth = supplied.customerAuth ?? Object.freeze({
     async portalSession(req,scope) {
-      for (const auth of [customerWhopAuth,portalWhopAuth]) {
+      for (const auth of [portalWhopAuth,customerWhopAuth]) {
         if (typeof auth.portalSession !== 'function') continue;
         try { const session=await auth.portalSession(req,scope); if(session?.authenticated===true)return session; } catch {}
       }
       return {authenticated:false};
     },
-    paymentMethodStatus(req,scope) { return portalWhopAuth.paymentMethodStatus(req,scope); },
-    beginPaymentMethodConsent(req,res,scope) { return portalWhopAuth.beginPaymentMethodConsent(req,res,scope); },
+    async paymentMethodStatus(req,scope) {
+      const status = await portalWhopAuth.paymentMethodStatus(req,scope);
+      if (status?.state === 'buyer_sign_in_required' && typeof customerWhopAuth?.verify === 'function') {
+        try {
+          const identity = await customerWhopAuth.verify(req,{storeId:scope.storeId});
+          if (identity?.verified === true && identity.storeId === scope.storeId && identity.customerId === scope.customerId) {
+            return await portalWhopAuth.paymentMethodStatus(req,scope,identity);
+          }
+        } catch {}
+      }
+      return status;
+    },
+    async beginPaymentMethodConsent(req,res,scope) {
+      try { return await portalWhopAuth.beginPaymentMethodConsent(req,res,scope); }
+      catch (error) {
+        if (error?.code === 'customer_portal_auth_required' && typeof customerWhopAuth?.verify === 'function' && typeof customerWhopAuth?.verifyCsrf === 'function') {
+          let identity;
+          try { identity = await customerWhopAuth.verify(req,{storeId:scope.storeId}); } catch { throw error; }
+          if (identity?.verified !== true || identity.storeId !== scope.storeId || identity.customerId !== scope.customerId) throw error;
+          if (await customerWhopAuth.verifyCsrf(req,identity) !== true) {
+            fail('csrf_invalid','Current genuine Whop buyer sign-in and its CSRF token are required.',403);
+          }
+          return portalWhopAuth.beginPaymentMethodConsent(req,res,scope,{...identity,csrfVerified:true});
+        }
+        throw error;
+      }
+    },
     createPaymentMethodSetup(req,scope) { return portalWhopAuth.createPaymentMethodSetup(req,scope); },
     completePaymentMethodSetup(req,scope) { return portalWhopAuth.completePaymentMethodSetup(req,scope); },
     async verify(req,scope) {
-      for (const auth of [customerWhopAuth,portalWhopAuth]) {
+      for (const auth of [portalWhopAuth,customerWhopAuth]) {
         if (typeof auth.verify !== 'function') continue;
         try {
           const identity=await auth.verify(req,scope);

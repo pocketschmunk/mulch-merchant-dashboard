@@ -39,12 +39,37 @@ test('standalone genuine portal sign-in works without checkout identity and CSRF
 });
 test('existing enrollment identity is preserved and explicit customer auth adapters are not replaced',async()=>{
  const storeId=randomUUID(),req={},identity={verified:true,storeId,customerId:'user_ExistingBuyer'},session={authenticated:true,csrfToken:'s'.repeat(43),expiresAt:'2099-01-01T00:00:00.000Z'};
- const standalone={async verify(){assert.fail('Existing sign-in must not be replaced');},async portalSession(){assert.fail('Existing sign-in must not be replaced');},async verifyCsrf(){assert.fail('Wrong issuer');}};
+ const standalone={async verify(){throw Error('No portal session');},async portalSession(){return{authenticated:false};},async verifyCsrf(){assert.fail('Wrong issuer');}};
  const existing={async verify(){return identity;},async portalSession(){return session;},async verifyCsrf(){return true;}};
  const runtime=portalAuthRuntime(existing,standalone);
  assert.equal(await runtime.customerPortalAuth.portalSession(req,{storeId}),session);assert.equal(await runtime.customerPortalAuth.verify(req,{storeId}),identity);
  assert.equal(await runtime.customerPortalAuth.verifyCsrf(req,identity),true);
  const override={verify(){},verifyCsrf(){},portalSession(){}};assert.equal(portalAuthRuntime(existing,standalone,override).customerPortalAuth,override);
+});
+test('standalone portal session takes precedence over an older enrollment session and enrollment sessions can start card-replacement OAuth consent',async()=>{
+ const storeId=randomUUID(),subscriptionId=randomUUID(),req={headers:{origin:'https://merchant.example.test'}},res={};
+ const enrollmentId=Object.freeze({verified:true,storeId,customerId:'user_Buyer1',expiresAt:'2099-01-01T00:00:00.000Z'});
+ const portalId=Object.freeze({verified:true,storeId,customerId:'user_Buyer1',expiresAt:'2099-01-01T00:00:00.000Z'});
+ const enrollmentSession={authenticated:true,csrfToken:'e'.repeat(43),expiresAt:enrollmentId.expiresAt};
+ const portalSession={authenticated:true,csrfToken:'p'.repeat(43),expiresAt:portalId.expiresAt};
+ const runtimeBoth=portalAuthRuntime(
+   {async portalSession(){return enrollmentSession;},async verify(){return enrollmentId;},async verifyCsrf(){assert.fail('Portal session should win');}},
+   {async portalSession(){return portalSession;},async verify(){return portalId;},async verifyCsrf(_r,id){return id===portalId;}});
+ assert.equal(await runtimeBoth.customerPortalAuth.portalSession(req,{storeId}),portalSession);
+ const verified=await runtimeBoth.customerPortalAuth.verify(req,{storeId});
+ assert.equal(verified,portalId);
+ assert.equal(await runtimeBoth.customerPortalAuth.verifyCsrf(req,verified),true);
+ const scope={storeId,subscriptionId,customerId:'user_Buyer1',accountId:'biz_Child1'};
+ const calls=[];
+ const runtimeBridge=portalAuthRuntime(
+   {async verify(){return enrollmentId;},async verifyCsrf(_r,id){return id===enrollmentId;}},
+   {async paymentMethodStatus(_r,_s,vb){calls.push(['status',Boolean(vb)]);return vb?{state:'buyer_oauth_consent_required',consentAvailable:true,replacementImplemented:true}:{state:'buyer_sign_in_required',consentAvailable:false,replacementImplemented:false};},
+    async beginPaymentMethodConsent(_r,_res,_s,vb){calls.push(['consent',Boolean(vb?.csrfVerified)]);if(!vb){const e=Error('auth');e.code='customer_portal_auth_required';throw e;}return{authorizeUrl:'https://api.whop.com/oauth/authorize?test=1'};}});
+ const status=await runtimeBridge.customerPortalAuth.paymentMethodStatus(req,scope);
+ assert.equal(status.state,'buyer_oauth_consent_required');assert.equal(status.consentAvailable,true);assert.equal(status.replacementImplemented,true);
+ const consent=await runtimeBridge.customerPortalAuth.beginPaymentMethodConsent(req,res,scope);
+ assert.equal(consent.authorizeUrl,'https://api.whop.com/oauth/authorize?test=1');
+ assert.deepEqual(calls,[['status',false],['status',true],['consent',false],['consent',true]]);
 });
 test('unauthenticated or wrong-store provider identities cannot become a customer portal identity',async()=>{
  const storeId=randomUUID(),runtime=portalAuthRuntime({async portalSession(){return{authenticated:false};},async verify(){return{verified:true,storeId:randomUUID(),customerId:'user_WrongStore'};}},

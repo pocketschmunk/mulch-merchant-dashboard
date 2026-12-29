@@ -176,15 +176,22 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       || !['enrolled', 'active', 'paused', 'trialing'].includes(saved.state) || saved.canceled_at != null) denied();
     return saved;
   }
-  async function beginPaymentMethodConsent(req, res, scope) {
+  async function beginPaymentMethodConsent(req, res, scope, verifiedBuyer) {
     await requireReady(); exactOrigin(req); await rateLimit(req, 'method-consent', 20);
     if (scope.accepted !== true || scope.allowOffSession !== true || scope.policyVersion !== CUSTOMER_PORTAL_POLICY)
       fail('portal_consent_required', 'Explicit current buyer saved-method permission is required.', 400);
-    const identity = await verify(req, { storeId: scope.storeId });
-    if (identity.customerId !== scope.customerId || await verifyCsrf(req, identity) !== true)
-      fail('csrf_invalid', 'Current genuine Whop buyer sign-in and its CSRF token are required.', 403);
+    let customerId;
+    if (verifiedBuyer?.verified === true && verifiedBuyer.csrfVerified === true
+      && verifiedBuyer.storeId === scope.storeId && verifiedBuyer.customerId === scope.customerId) {
+      customerId = verifiedBuyer.customerId;
+    } else {
+      const identity = await verify(req, { storeId: scope.storeId });
+      if (identity.customerId !== scope.customerId || await verifyCsrf(req, identity) !== true)
+        fail('csrf_invalid', 'Current genuine Whop buyer sign-in and its CSRF token are required.', 403);
+      customerId = identity.customerId;
+    }
     const binding = await fresh(scope.storeId);
-    const subscription = await subscriptionBinding({ ...scope, expectedSubject: identity.customerId }, binding);
+    const subscription = await subscriptionBinding({ ...scope, expectedSubject: customerId }, binding);
     const methodBinding = await paymentMethods.ready() ? await paymentMethods.snapshot(subscription) : null;
     // The portal has already checked accepted+allowOffSession+current policy.
     // Store exact intended subject/subscription encrypted BEFORE leaving browser.
@@ -192,7 +199,7 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
       accountId: binding.account_id, ownerId: binding.owner_id, allowOffSession: true, policyVersion: CUSTOMER_PORTAL_POLICY,
       ...(methodBinding ? { methodBinding } : {}) });
   }
-  async function paymentMethodStatus(req, scope) {
+  async function paymentMethodStatus(req, scope, verifiedBuyer) {
     const result = { state: 'buyer_sign_in_required', consentAvailable: false, setupCreationAvailable: false,
       replacementImplemented: false, nativeVerified: false };
     if (!configured) return result;
@@ -213,7 +220,20 @@ export function createCustomerPortalWhopAuth({ pool, models, env = {}, fetcher =
           ...(currentGrant ? { paymentAccountId: row.account_id, returnUrl: `${origin}/customer-portal/${row.store_id}` } : {}) };
       }
       return { ...result, state: authorized ? 'buyer_oauth_authorized_setup_unavailable' : 'buyer_oauth_consent_required', consentAvailable: true };
-    } catch { return result; }
+    } catch {
+      if (verifiedBuyer?.verified !== true || verifiedBuyer.storeId !== scope.storeId || verifiedBuyer.customerId !== scope.customerId) return result;
+      try {
+        const binding = await fresh(scope.storeId);
+        if (binding.account_id !== scope.accountId) return result;
+        const subscription = await subscriptionBinding({ ...scope, expectedSubject: verifiedBuyer.customerId }, binding);
+        if (await paymentMethods.ready()) {
+          const method = await paymentMethods.status(subscription);
+          return { ...result, ...method, state: 'buyer_oauth_consent_required',
+            consentAvailable: true, setupCreationAvailable: false, replacementImplemented: true, setup: undefined };
+        }
+        return { ...result, state: 'buyer_oauth_consent_required', consentAvailable: true };
+      } catch { return result; }
+    }
   }
   async function paymentMethodAuthority(req, scope) {
     const { row, data } = await proof(req, { storeId: scope.storeId });

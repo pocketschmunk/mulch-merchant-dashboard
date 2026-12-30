@@ -483,6 +483,10 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
         const issue = safeOrderIssue(error);
         if (issue) throw issue;
         if (error instanceof AppError) throw error;
+        console.warn(JSON.stringify({ event: 'mulch_shopify_paid_order_unexpected_error',
+          name: typeof error?.name === 'string' ? error.name : null,
+          code: typeof error?.code === 'string' ? error.code : null,
+          frame: typeof error?.stack === 'string' ? error.stack.split('\n')[1]?.trim()?.slice(0, 140) : null }));
         throw safeProviderError(error);
       } finally { active = false; }
     });

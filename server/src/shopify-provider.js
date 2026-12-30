@@ -113,7 +113,13 @@ export function createProvider(config, transport) {
         },
       });
       return await client.request(query, { variables, retries: 0 });
-    } catch (error) { throw safeProviderError(error); }
+    } catch (error) {
+      console.warn(JSON.stringify({ event: 'mulch_shopify_graphql_transport_error',
+        name: typeof error?.name === 'string' ? error.name : null,
+        code: typeof error?.code === 'string' ? error.code : null,
+        causeCode: typeof error?.cause?.code === 'string' ? error.cause.code : null }));
+      throw safeProviderError(error);
+    }
   }
   async function read(shop, token, query, variables, deadline) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -133,14 +139,18 @@ export function createProvider(config, transport) {
         }
         const throttled = status === 429 || (Array.isArray(gql) && gql.length > 0 && gql.every(error => error?.extensions?.code === 'THROTTLED'));
         if (throttled && attempt < 2) { await sleep(Math.min(500 * (attempt + 1), remaining(deadline))); continue; }
-        console.error(JSON.stringify({ event: 'mulch_shopify_graphql_read_error', status: status ?? null,
-          gqlCodes: Array.isArray(gql) ? gql.map(e => e?.extensions?.code ?? null).slice(0, 5) : null }));
+        console.warn(JSON.stringify({ event: 'mulch_shopify_graphql_read_error', status: status ?? null,
+          gqlCodes: Array.isArray(gql) ? gql.map(e => e?.extensions?.code ?? null).slice(0, 5) : null,
+          paths: Array.isArray(gql) ? gql.map(e => Array.isArray(e?.path) ? e.path.join('.') : null).slice(0, 5) : null }));
         providerFail();
       }
-      if (!result?.data || typeof result.data !== 'object') providerFail();
+      if (!result?.data || typeof result.data !== 'object') {
+        console.warn(JSON.stringify({ event: 'mulch_shopify_graphql_empty_data' }));
+        providerFail();
+      }
       const cost = result.extensions?.cost;
       if (cost && (Number(cost.requestedQueryCost) > 1000 || Number(cost.actualQueryCost) > 1000)) {
-        console.error(JSON.stringify({ event: 'mulch_shopify_graphql_cost_exceeded',
+        console.warn(JSON.stringify({ event: 'mulch_shopify_graphql_cost_exceeded',
           requestedQueryCost: Number(cost.requestedQueryCost), actualQueryCost: Number(cost.actualQueryCost) }));
         providerFail();
       }

@@ -95,7 +95,7 @@ export function AuthPage({ path, api, configured, onLogin, onResetSuccess, check
     try { const response = await api<{ message: string }>('/api/auth/resend-verification', { method: 'POST', body: { email } }); setMessage(response.message); }
     catch (err) { setError(describeError(err)); } finally { setBusy(false); }
   }
-  return <div className="auth-layout"><aside className="auth-story"><Brand /><div><span className="eyebrow">THE MULCH MERCHANT WORKSPACE</span><h1>Your money,<br />when you need it</h1><p>A clearer checkout. A connected store.<br />One paid membership per store.</p></div><small>Original Mulch checkout · Standard / Premium</small></aside><main className="auth-main"><div className="auth-card"><Brand /><h2>{headings[path] ?? headings['/login']}</h2>
+  return <div className="auth-layout"><aside className="auth-story"><Brand /><div><h1>Your money,<br />when you need it</h1><p>A clearer checkout. A connected store.<br />One paid membership per store.</p></div><small>Original Mulch checkout · Standard / Premium</small></aside><main className="auth-main"><div className="auth-card"><Brand /><h2>{headings[path] ?? headings['/login']}</h2>
     {(signup || login) && selectedPlan && <div className="auth-plan-bar" role="status">
       <div><span className="eyebrow">STEP 1 OF 2 · ACCOUNT</span><strong>{PLAN_META[selectedPlan].name} · {PLAN_META[selectedPlan].price}</strong></div>
       <button type="button" className="link" onClick={() => switchPlan(selectedPlan === 'standard' ? 'premium' : 'standard')}>Switch to {selectedPlan === 'standard' ? 'Premium ($250/mo)' : 'Standard ($150/mo)'}</button>

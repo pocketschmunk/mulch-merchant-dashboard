@@ -137,6 +137,32 @@ test('unknown confirmation response performs exactly one token mint, one pay POS
   const result = await submitShopperPayment(mounted, billing, api, checkoutId, token, signal);
   assert.equal(result.status, 'unknown'); assert.equal(sdk.minted, 1); assert.deepEqual(calls, ['POST', 'GET']);
 });
+test('invalid card details rejected by SDK surface a clear pre-submission error without calling pay or read', async () => {
+  const signal = new AbortController().signal;
+  const calls: string[] = [];
+  const api = createShopperApi(async (_path, init) => { calls.push(String(init!.method)); return json(ledger('prepared')); }, origin);
+  const badCard = { createConfirmationToken: async () => { throw new Error('Your card security code is invalid.'); }, destroy() {} };
+  await assert.rejects(
+    () => submitShopperPayment(badCard, billing, api, checkoutId, token, signal),
+    (err: unknown) => err instanceof Error && err.name === 'ShopperError' && (err as { submitted?: boolean }).submitted === false && /security code is invalid/i.test(err.message),
+  );
+  assert.deepEqual(calls, []);
+});
+test('server 409 rejection with prepared ledger surfaces paymentRejected and safe inline error message', async () => {
+  const sdk = fakeSdk(), signal = new AbortController().signal;
+  const mounted = await mountShopperCard(checkout, origin, { card: {} as HTMLElement, branding: {} as HTMLElement }, { onComplete() {}, onReady() {}, onError() {} }, signal, sdk.loader);
+  const calls: string[] = [];
+  const api = createShopperApi(async (_path, init) => {
+    calls.push(String(init!.method));
+    if (init!.method === 'POST') return json({ error: 'store_busy', message: 'Another payment is unresolved.' }, 409);
+    return json(ledger('prepared'));
+  }, origin);
+  const result = await submitShopperPayment(mounted, billing, api, checkoutId, token, signal);
+  assert.equal(result.status, 'prepared');
+  assert.equal(result.paymentRejected, true);
+  assert.match(result.message || '', /being reconciled|contact the merchant/i);
+  assert.deepEqual(calls, ['POST', 'GET']);
+});
 test('global handleNextAction uses backend clientSecret and its succeeded callback is not ledger success', async () => {
   const sdk = fakeSdk();
   const result = await continueShopperPayment('test_in_memory_backend_client_secret', new AbortController().signal, sdk.loader);

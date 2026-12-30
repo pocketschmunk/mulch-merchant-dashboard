@@ -72,5 +72,36 @@ export function createMerchantPaymentActivation({ pool, models, authority, revie
     const value = await policy.revoke({...input,approvedBy:user.id});
     return {activation:value,financialOperationPerformed:false};
   }
-  return Object.freeze({status,approve,revoke});
+  async function releaseUnknownAttempt(user, input) {
+    await administrator(user);
+    object(input,['storeId','attemptId','reason','confirmed'],['storeId','attemptId','reason','confirmed']);
+    uuid(input.storeId); uuid(input.attemptId); text(input.reason,'Owner verification reason',300);
+    if (input.confirmed !== true) fail('invalid_input','Explicit owner confirmation is required.');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const store = (await client.query('SELECT id,pending_attempt_id FROM mulch_fee_stores WHERE id=$1 FOR UPDATE',[input.storeId])).rows[0];
+      if (!store || store.pending_attempt_id !== input.attemptId) {
+        fail('attempt_not_pending','That attempt does not hold the store serialization slot.',409);
+      }
+      const attempt = (await client.query('SELECT id,store_id,status,payment_id,counted_at,first_submit_at,created_at FROM mulch_fee_attempts WHERE id=$1 FOR UPDATE',[input.attemptId])).rows[0];
+      if (!attempt || attempt.store_id !== input.storeId || attempt.status !== 'unknown' || attempt.payment_id || attempt.counted_at) {
+        fail('unsafe_release','Only an unknown attempt with no provider payment ID and no counted capture can be released.',409);
+      }
+      const anchor = Date.parse(attempt.first_submit_at || attempt.created_at);
+      if (!Number.isFinite(anchor) || Date.now() - anchor <= 5 * 60_000) {
+        fail('unsafe_release','Wait until the replay window expires and verify no provider charge exists before releasing.',409);
+      }
+      await client.query("UPDATE mulch_fee_attempts SET status='failed',issue='owner_verified_no_provider_charge',payload_ciphertext=NULL,updated_at=now() WHERE id=$1",[input.attemptId]);
+      await client.query('UPDATE mulch_fee_stores SET pending_attempt_id=NULL,updated_at=now() WHERE id=$1 AND pending_attempt_id=$2',[input.storeId,input.attemptId]);
+      await client.query('COMMIT');
+      return { released: true, storeId: input.storeId, attemptId: input.attemptId, financialOperationPerformed: false };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  return Object.freeze({status,approve,revoke,releaseUnknownAttempt});
 }

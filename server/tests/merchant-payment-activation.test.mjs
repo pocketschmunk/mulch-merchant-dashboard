@@ -69,3 +69,38 @@ test('only verified administrator can revoke, and revocation never requests prov
   assert.equal((await f.controller.revoke(admin,input)).financialOperationPerformed,false);assert.equal(f.state.revocations.length,1);
   assert.deepEqual(f.state.revocations[0],{...input,approvedBy:admin.id});
 });
+test('only verified administrator can release a stale uncharged unknown attempt lock',async()=>{
+  const attemptId = randomUUID(), storeId = randomUUID();
+  const store = { id: storeId, pending_attempt_id: attemptId };
+  const attempt = { id: attemptId, store_id: storeId, status: 'unknown', payment_id: null, counted_at: null, first_submit_at: new Date(Date.now() - 10 * 60_000).toISOString(), created_at: new Date(Date.now() - 10 * 60_000).toISOString() };
+  const pool = {
+    async query(sql, params) {
+      if (sql.includes('FROM mulch_users')) return { rows: params[0] === admin.id && params[1] === admin.email ? [{ id: admin.id }] : [] };
+      return { rows: [] };
+    },
+    async connect() {
+      return {
+        async query(sql, params) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+          if (sql.includes('FROM mulch_fee_stores')) return { rows: params[0] === store.id ? [{ ...store }] : [] };
+          if (sql.includes('FROM mulch_fee_attempts')) return { rows: params[0] === attempt.id ? [{ ...attempt }] : [] };
+          if (sql.startsWith("UPDATE mulch_fee_attempts SET status='failed'")) { attempt.status = 'failed'; return { rows: [] }; }
+          if (sql.startsWith('UPDATE mulch_fee_stores SET pending_attempt_id=NULL')) { store.pending_attempt_id = null; return { rows: [] }; }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+  const controller = createMerchantPaymentActivation({ pool, models: { fees: { paymentAuthorization: {} } }, authority: {}, review: {}, env: {}, checkout: { configured: false } });
+  const input = { storeId, attemptId, reason: 'Verified zero charge in Whop', confirmed: true };
+  await assert.rejects(() => controller.releaseUnknownAttempt({ id: randomUUID(), email: admin.email }, input), e => e.code === 'owner_admin_required');
+  attempt.payment_id = 'pay_Existing';
+  await assert.rejects(() => controller.releaseUnknownAttempt(admin, input), e => e.code === 'unsafe_release');
+  attempt.payment_id = null;
+  const released = await controller.releaseUnknownAttempt(admin, input);
+  assert.equal(released.released, true);
+  assert.equal(released.financialOperationPerformed, false);
+  assert.equal(attempt.status, 'failed');
+  assert.equal(store.pending_attempt_id, null);
+});

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Badge, Brand, Field, Loading, Notice, money } from '../components/UI';
 import { CustomerAddressFields } from '../components/CustomerAddressFields';
-import { cleanShopperAddress, cleanShopperBilling, continueShopperPayment, createShopperApi, mountShopperCard, parseShopperCart, parseShopperRoute, parseShopperToken, shopperStatusCopy, shopperStoreEnabled, submitShopperPayment } from '../lib/shopper-checkout';
+import { cleanShopperAddress, cleanShopperBilling, continueShopperPayment, createShopperApi, mountShopperCard, parseShopperCart, parseShopperRoute, parseShopperToken, preloadShopperSdk, shopperStatusCopy, shopperStoreEnabled, submitShopperPayment, ShopperError } from '../lib/shopper-checkout';
 import type { ShopperAddress, ShopperApi, ShopperBilling, ShopperCard, ShopperCart, ShopperCheckout, ShopperRead, ShopperStatus, ShopperStore } from '../lib/shopper-checkout';
 import { ShopperTrackingConsent } from '../components/ShopperTrackingConsent';
 import { createShopperTrackingConsent, shopperTrackingStore } from '../lib/shopper-tracking-consent';
@@ -209,10 +209,11 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
   useEffect(() => {
     if (!session || !ledgerStatus || !scope.current || !(['pending', 'unknown'].includes(ledgerStatus) || attempted && ledgerStatus === 'prepared')) return;
     const signal = scope.current.signal; let stopped = false; let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => { await readLedger(signal); if (!stopped && !signal.aborted) timer = setTimeout(poll, 3000); };
-    timer = setTimeout(poll, 3000);
+    const poll = async () => { await readLedger(signal); if (!stopped && !signal.aborted) timer = setTimeout(poll, 1500); };
+    timer = setTimeout(poll, 1500);
     return () => { stopped = true; clearTimeout(timer); };
   }, [session?.checkout.id, ledgerStatus, attempted, location]);
+  useEffect(() => { preloadShopperSdk(); }, []);
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
   const expired = !!session && Date.parse(session.checkout.expiresAt) <= now;
   // Use scalar scope dependencies: ledger refreshes must not remount card fields or mint a new attempt.
@@ -253,6 +254,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
     const current = sessionRef.current, api = apiRef.current, controller = scope.current, mounted = card.current;
     if (!current?.billing || !api || !controller || !mounted || payStarted.current || ledgerStatus !== 'prepared' || expired || !cardComplete || !elementsReady || cardError) return;
     payStarted.current = true; setAttempted(true); setBusy(true); setError('');
+    let keepCardMounted = false;
     try {
       const attemptApi: ShopperApi = { ...api, pay: (id, token, confirmationToken, signal) => {
         // Report an actual API payment attempt, not card mounting, a ledger poll or an SDK callback.
@@ -264,9 +266,36 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
       if (paidCheckout.current === current.checkout.id) return;
       if (result.status === 'succeeded') paidCheckout.current = result.checkout.id;
       setSession(previous => previous ? { ...previous, checkout: result.checkout } : previous); setLedgerStatus(result.status); setMessage(result.message || '');
+      if (result.status === 'failed') {
+        setError(result.message || 'Your card was declined or could not be charged. No order was created.');
+      } else if (result.status === 'prepared' && result.paymentRejected) {
+        setError(result.message || 'Payment could not be processed. Check your card details or contact the merchant.');
+      }
       if (result.status === 'pending' && result.clientSecret) void nextAction(result, controller.signal);
-    } catch { if (!controller.signal.aborted && paidCheckout.current !== current.checkout.id) { setLedgerStatus('unknown'); setMessage('The payment response could not be verified. Do not pay again. Keep this URL to read the same checkout status.'); } }
-    finally { if (!controller.signal.aborted) { setBusy(false); mounted.destroy(); if (card.current === mounted) card.current = null; setElementsReady(false); } }
+    } catch (err) {
+      if (controller.signal.aborted || paidCheckout.current === current.checkout.id) return;
+      if (err instanceof ShopperError && err.submitted === false) {
+        // Card details were rejected client-side before any /pay request was sent.
+        keepCardMounted = true;
+        payStarted.current = false;
+        setAttempted(false);
+        setError(err.message);
+        return;
+      }
+      setLedgerStatus('unknown');
+      setError('The payment response could not be verified. Do not pay again. Keep this URL to read the same checkout status.');
+      setMessage('The payment response could not be verified. Do not pay again. Keep this URL to read the same checkout status.');
+    }
+    finally {
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        if (!keepCardMounted) {
+          mounted.destroy();
+          if (card.current === mounted) card.current = null;
+          setElementsReady(false);
+        }
+      }
+    }
   }
   const showCard = !!session?.billing && ledgerStatus === 'prepared' && !expired && !cardError;
   const activeStep = !session ? 1 : ledgerStatus === 'succeeded' ? 3 : 2;
@@ -280,7 +309,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
     {loading ? <Loading text="Checking merchant checkout availability…" /> : <>{error && <Notice error>{error}</Notice>}
       {!session && !shopperStoreEnabled(store) ? <>{cart && !error && <ShopperCartConnection cart={cart} />}<ShopperBlocked store={store} message={error || undefined} /></> : !session && !cart ? <ShopperBlocked store={store} message={message || 'No verified cart is available.'} /> : <div className="shopper-columns"><section className="panel shopper-content">
         {!session && cart && <form onSubmit={prepare} className="shopper-form"><fieldset disabled={busy || creationAttempted}><legend>Contact & billing</legend><div className="shopper-fields"><Field label="Email"><input type="email" autoComplete="email" value={billing.email} onChange={event => setBilling({ ...billing, email: event.target.value })} maxLength={254} required /></Field><Field label="Full cardholder name"><input autoComplete="billing name" value={billing.name} onChange={event => setBilling({ ...billing, name: event.target.value })} maxLength={120} required /></Field></div><AddressFields address={billing.address} onChange={address => setBilling({ ...billing, address })} purpose="billing" /><label className="shopper-check"><input type="checkbox" checked={sameAddress} onChange={event => setSameAddress(event.target.checked)} />Shipping address is the same as billing</label>{!sameAddress && <><h2>Shipping address</h2><AddressFields address={shipping} onChange={setShipping} purpose="shipping" /></>}<Field label="Discount code (optional)"><input value={discount} onChange={event => setDiscount(event.target.value)} maxLength={100} autoComplete="off" /></Field><button className="button primary shopper-pay" type="submit">{busy ? 'Preparing verified total…' : 'Continue to card payment'}</button></fieldset><p className="fine-print">Prices, shipping, discounts and tax are verified by the merchant’s server before card fields load. {cart.items.reduce((sum, item) => sum + item.quantity, 0)} item(s) in your cart.</p></form>}
-        {session && <>{ledgerStatus === 'succeeded' && <div className="shopper-success-banner" role="status"><span className="shopper-success-icon" aria-hidden="true">✓</span><div><strong>Payment verified</strong><p>Your {money(session.checkout.grossMinor)} USD payment is confirmed in the verified ledger.</p></div></div>}<div className="shopper-section-head"><div><span className="eyebrow">PAYMENT STATUS</span><h2>{ledgerStatus === 'succeeded' ? 'Payment verified' : ledgerStatus === 'prepared' ? 'Card payment' : 'Verification in progress'}</h2></div><Badge tone={statusTone}>{ledgerStatus || 'unknown'}</Badge></div><Notice>{shopperStatusCopy(ledgerStatus || 'unknown')}</Notice>{message && <p className="fine-print" role="status">{message}</p>}
+        {session && <>{ledgerStatus === 'succeeded' && <div className="shopper-success-banner" role="status"><span className="shopper-success-icon" aria-hidden="true">✓</span><div><strong>Payment verified</strong><p>Your {money(session.checkout.grossMinor)} USD payment is confirmed in the verified ledger.</p></div></div>}<div className="shopper-section-head"><div><span className="eyebrow">PAYMENT STATUS</span><h2>{ledgerStatus === 'succeeded' ? 'Payment verified' : ledgerStatus === 'failed' ? 'Payment declined' : ledgerStatus === 'prepared' ? 'Card payment' : 'Verification in progress'}</h2></div><Badge tone={statusTone}>{ledgerStatus || 'unknown'}</Badge></div><Notice error={ledgerStatus === 'failed'}>{shopperStatusCopy(ledgerStatus || 'unknown')}</Notice>{message && <p className="fine-print" role="status">{message}</p>}
           {ledgerStatus === 'prepared' && !session.billing && <Notice error>Original billing details are no longer in memory. For your safety this prepared checkout cannot be charged after refresh. Contact the merchant to restart with the original cart and address; do not enter changed billing details here.</Notice>}
           {expired && ledgerStatus === 'prepared' && <Notice error>This checkout has expired. No new payment can be started here. Contact the merchant.</Notice>}
           {showCard && <><div className="shopper-frozen"><strong>{session.billing!.name}</strong><span>{session.billing!.email}</span><small>Billing location and shipping are fixed to the verified checkout. To change them, contact the merchant before paying.</small></div><div className="shopper-sdk-box"><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={brandingNode} /></div><button className="button primary shopper-pay" onClick={() => void pay()} disabled={busy || attempted || !cardComplete || !elementsReady || cardError}>{busy ? 'Checking payment…' : attempted ? 'Payment submitted — checking ledger' : `Pay ${money(session.checkout.grossMinor)} USD`}</button></>}

@@ -282,29 +282,45 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     // immutable retention receipt rather than a second subscription payment.
     await repository.paymentAuthorization.assertAllowed(input);
   }
-  async function current(context, snapshot, checkoutRow, { readCatalog = true, operation, attemptId } = {}) {
-    const fresh = await context.assertCurrent();
+  async function current(context, snapshot, checkoutRow, { readCatalog = true, skipInitialAssert = false, operation, attemptId } = {}) {
+    const fresh = readCatalog && !skipInitialAssert ? await context.assertCurrent() : null;
     const active = fresh?.row ? { ...context, ...fresh, assertCurrent: context.assertCurrent } : context;
     validContext(active);
     if (!sameHash(mac('binding', permanent(active.binding)), checkoutRow.binding_hash)) conflict();
-    const approved = reviewSnapshot(await review.current(active.row), active);
-    if (!sameHash(mac('review', approved), checkoutRow.review_hash)) conflict();
+    let consentId, proofExpiry;
     if (readCatalog) {
+      const approved = reviewSnapshot(await review.current(active.row), active);
+      if (!sameHash(mac('review', approved), checkoutRow.review_hash)) conflict();
       const selectedOffer = snapshot.config.offerPricing;
-      const latest = await catalog(active, approved, snapshot.input, selectedOffer ? { offerId: selectedOffer.offerId, offerVersion: selectedOffer.offerVersion,
-        ...(selectedOffer.retentionAgreementId ? { retentionAgreementId: selectedOffer.retentionAgreementId } : {}) } : null);
+      const [latest, , verifiedProof, verifiedConsent] = await Promise.all([
+        catalog(active, approved, snapshot.input, selectedOffer ? { offerId: selectedOffer.offerId, offerVersion: selectedOffer.offerVersion,
+          ...(selectedOffer.retentionAgreementId ? { retentionAgreementId: selectedOffer.retentionAgreementId } : {}) } : null),
+        product(active, approved),
+        review.verify(active.row, snapshot.cart, active.binding),
+        consent(active.row),
+      ]);
       if (snapshot.config.delivery) latest.config.delivery = deliveryMetadata(snapshot.config.delivery);
       if (snapshot.config.paymentOperation) latest.config.paymentOperation = snapshot.config.paymentOperation;
       if (!sameHash(mac('catalog', latest.catalog), checkoutRow.cart_hash) || !sameHash(mac('config', latest.config), checkoutRow.config_hash)
         || latest.priceMinor !== snapshot.cart.priceMinor) conflict();
-      await product(active, approved);
+      proofExpiry = reviewProof(verifiedProof, active, snapshot.cart);
+      consentId = verifiedConsent;
+    } else {
+      const [currentReview, verifiedProof, verifiedConsent] = await Promise.all([
+        review.current(active.row),
+        review.verify(active.row, snapshot.cart, active.binding),
+        consent(active.row),
+      ]);
+      const approved = reviewSnapshot(currentReview, active);
+      if (!sameHash(mac('review', approved), checkoutRow.review_hash)) conflict();
+      proofExpiry = reviewProof(verifiedProof, active, snapshot.cart);
+      consentId = verifiedConsent;
     }
-    const proofExpiry = reviewProof(await review.verify(active.row, snapshot.cart, active.binding), active, snapshot.cart);
-    const consentId = await consent(active.row);
     if (Math.min(active.native.deadline, timestamp(active.binding.expiresAt), proofExpiry, timestamp(checkoutRow.expires_at)) <= Date.now()) expired();
     // Final owner/account assertion comes after all catalog/product/review/consent awaits.
     const final = await context.assertCurrent();
-    if (final?.binding && !sameHash(mac('binding', permanent(final.binding)), checkoutRow.binding_hash)) conflict();
+    const finalBinding = final?.binding ?? active.binding;
+    if (!sameHash(mac('binding', permanent(finalBinding)), checkoutRow.binding_hash)) conflict();
     if (Math.min(active.native.deadline, timestamp(active.binding.expiresAt), proofExpiry, timestamp(checkoutRow.expires_at)) <= Date.now()) expired();
     await paymentScope(checkoutRow,snapshot,operation,attemptId);
     return consentId;
@@ -332,7 +348,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       return authority.withStore(storeId, async context => {
         validContext(context);
         const approved = reviewSnapshot(await review.current(context.row), context);
-        const priced = await catalog(context, approved, clean, offerIdentity); await product(context, approved);
+        const [priced] = await Promise.all([catalog(context, approved, clean, offerIdentity), product(context, approved)]);
         if (delivery) priced.config.delivery = delivery;
         if (repository.paymentAuthorization) priced.config.paymentOperation = paymentOperation(priced.config,requestedOperation);
         const id = randomUUID(), now = Date.now(), expiresAt = new Date(now + 15 * 60000).toISOString();
@@ -340,8 +356,8 @@ export function createShopperCheckout({ pool, models, authority, review, provide
           accountId: context.binding.accountId, parentAccountId: MERCHANT_WHOP_PARENT, currency: 'usd', priceMinor: priced.priceMinor,
           overrideTaxType: approved.tax_mode, productId: approved.product_id, productVerified: true, taxVerified: true,
           locationVerified: true, billingAddress: clean.billing.address, shippingAddress: clean.shippingAddress, expiresAt, reviewId: approved.id };
-        await consent(context.row); await context.assertCurrent();
-        if (!sameHash(mac('review', reviewSnapshot(await review.current(context.row), context)), mac('review', approved))) conflict();
+        const [, currentReview] = await Promise.all([consent(context.row), review.current(context.row)]);
+        if (!sameHash(mac('review', reviewSnapshot(currentReview, context)), mac('review', approved))) conflict();
         await context.assertCurrent(); pin();
         if (Math.min(context.native.deadline, timestamp(context.binding.expiresAt), timestamp(approved.expires_at), timestamp(expiresAt)) <= Date.now()) expired();
         await paymentScope({store_id:storeId,owner_id:cart.ownerId,shop_id:cart.shopId,account_id:cart.accountId,
@@ -366,7 +382,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
             items: clean.items.map(item => ({ ...item, title: priced.catalog.variants.find(v => v.id === item.variantId).title,
               unitPriceMinor: priced.catalog.variants.find(v => v.id === item.variantId).priceMinor })), inventoryReserved: false },
           snapshot_ciphertext: vault.seal(snapshot, `mulch-shopper-snapshot:${id}`), expires_at: expiresAt, created_at: new Date(now).toISOString() };
-        await current(context, snapshot, row);
+        await current(context, snapshot, row, { skipInitialAssert: true });
         const keys = Object.keys(row);
         await client.query(`INSERT INTO mulch_shopper_checkouts(${keys.join(',')}) VALUES(${keys.map((_, index) => `$${index + 1}`).join(',')})`,
           keys.map(key => key === 'summary' ? JSON.stringify(row[key]) : row[key]));
@@ -388,8 +404,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
     return authority.withStore(storeId, async context => {
       validContext(context);
       const approved = reviewSnapshot(await review.current(context.row), context);
-      const priced = await catalog(context, approved, clean, selector);
-      await product(context, approved);
+      const [priced] = await Promise.all([catalog(context, approved, clean, selector), product(context, approved)]);
       if (repository.paymentAuthorization) priced.config.paymentOperation = paymentOperation(priced.config,'subscription');
       const id = randomUUID(), expiresAt = new Date(Date.now() + 15 * 60000).toISOString();
       const cart = { id, storeId, ownerId: context.row.owner_id, shopDomain: context.binding.shopDomain,
@@ -417,7 +432,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
         account_id: cart.accountId, product_id: cart.productId, shop_id: cart.shopId,
         review_id: approved.id, binding_hash: mac('binding', snapshot.binding), review_hash: mac('review', approved),
         cart_hash: mac('catalog', priced.catalog), config_hash: mac('config', priced.config), expires_at: expiresAt };
-      await current(context, snapshot, row);
+      await current(context, snapshot, row, { skipInitialAssert: true });
       const totals = { priceMinor: cart.priceMinor, grossMinor: cart.grossMinor, taxMinor: cart.taxMinor,
         goodsMinor: priced.goodsMinor, shippingMinor: priced.shippingMinor, discountMinor: priced.discountMinor,
         taxMode: cart.overrideTaxType, currency: 'usd' };
@@ -620,7 +635,7 @@ export function createShopperCheckout({ pool, models, authority, review, provide
       validContext(context);
       const scopedAuthorization = typeof credential === 'object' ? { ...serverAuthorization,
         verifyBuyer: () => serverAuthorization.verifyBuyer(context) } : serverAuthorization;
-      const consentId = await current(context, snapshot, row, {operation,...(saved ? {attemptId:saved.id} : {})});
+      const consentId = await current(context, snapshot, row, {operation,skipInitialAssert:true,...(saved ? {attemptId:saved.id} : {})});
       // A refused fresh token must not occupy the permanent command. Existing
       // attempts retain their exact command/key and never re-read a consumed token.
       let tokenProof;

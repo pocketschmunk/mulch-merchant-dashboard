@@ -82,18 +82,20 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
   function enabled() { if (!configured) fail('merchant_whop_unconfigured', messages.unconfigured, 503); }
   async function schemaReady(client = pool) {
     try {
-      const tables = await client.query(`SELECT to_regclass('mulch_merchant_whop_accounts') AS accounts,
-        to_regclass('mulch_merchant_whop_links') AS links,to_regclass('mulch_schema_migrations') AS migrations`);
+      const [tables, marker, , , triggers] = await Promise.all([
+        client.query(`SELECT to_regclass('mulch_merchant_whop_accounts') AS accounts,
+          to_regclass('mulch_merchant_whop_links') AS links,to_regclass('mulch_schema_migrations') AS migrations`),
+        client.query('SELECT 1 FROM mulch_schema_migrations WHERE version=5'),
+        client.query(`SELECT store_id,owner_id,parent_account_id,external_id,email,country,store_country,shop_domain,shop_id,app_origin,
+          account_id,state,create_request,idempotency_key,create_started_at,issue_code,evidence,last_checked_at,created_at,updated_at
+          FROM mulch_merchant_whop_accounts LIMIT 0`),
+        client.query('SELECT nonce_hash,store_id,owner_id,session_hash,use_case,created_at,expires_at,returned_at FROM mulch_merchant_whop_links LIMIT 0'),
+        client.query(`SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O' AND
+          ((tgrelid='mulch_merchant_whop_accounts'::regclass AND tgname='mulch_merchant_whop_binding_immutable') OR
+          (tgrelid='mulch_merchant_whop_links'::regclass AND tgname='mulch_merchant_whop_link_immutable'))`),
+      ]);
       if (!tables.rows[0]?.accounts || !tables.rows[0]?.links || !tables.rows[0]?.migrations) return false;
-      const marker = await client.query('SELECT 1 FROM mulch_schema_migrations WHERE version=5');
       if (marker.rows.length !== 1) return false;
-      await client.query(`SELECT store_id,owner_id,parent_account_id,external_id,email,country,store_country,shop_domain,shop_id,app_origin,
-        account_id,state,create_request,idempotency_key,create_started_at,issue_code,evidence,last_checked_at,created_at,updated_at
-        FROM mulch_merchant_whop_accounts LIMIT 0`);
-      await client.query('SELECT nonce_hash,store_id,owner_id,session_hash,use_case,created_at,expires_at,returned_at FROM mulch_merchant_whop_links LIMIT 0');
-      const triggers = await client.query(`SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O' AND
-        ((tgrelid='mulch_merchant_whop_accounts'::regclass AND tgname='mulch_merchant_whop_binding_immutable') OR
-        (tgrelid='mulch_merchant_whop_links'::regclass AND tgname='mulch_merchant_whop_link_immutable'))`);
       return triggers.rows.length === 2;
     } catch { return false; }
   }
@@ -235,13 +237,12 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
         'shop_domain', 'shop_id', 'app_origin', 'account_id', 'idempotency_key', 'create_request'];
       const checkCheckout = async () => {
         remaining(deadline);
-        const trusted = await authorize();
+        const [trusted, current, latest] = await Promise.all([authorize(), paid(row), get(row)]);
         if (trusted?.user?.id !== row.owner_id || trusted.row?.id !== row.id || trusted.row?.owner_id !== row.owner_id
           || trusted.row?.shop_domain !== row.shop_domain || typeof trusted.user.email !== 'string') {
           fail('merchant_whop_binding_changed', messages.blocked, 409);
         }
         deadline = Math.min(deadline, trusted.deadline); remaining(deadline);
-        const current = await paid(row);
         if (current.consent !== true) fail('merchant_whop_not_verified', errors.merchant_whop_not_verified[1], 409);
         if (native?.shop !== current.shop_domain || !/^gid:\/\/shopify\/Shop\/[1-9][0-9]*$/.test(native?.shopId || '')
           || !Number.isFinite(native.deadline) || native.deadline <= Date.now()) {
@@ -251,7 +252,6 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
           && trusted.user.email === OWNER_ADMIN_EMAIL;
         if (!administrator && !isComplimentaryStore(current, trusted.user)) deadline = Math.min(deadline, new Date(current.verification_expires_at).getTime(), new Date(current.paid_until).getTime());
         remaining(deadline);
-        const latest = await get(current);
         if (!latest?.account_id) fail('merchant_whop_not_connected', errors.merchant_whop_not_connected[1], 409);
         assertBinding(latest, current, native);
         if (latest.state === 'blocked') fail('merchant_whop_binding_blocked', messages.blocked, 409);
@@ -275,9 +275,7 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
         provider.root(deadline), provider.account(saved, deadline), provider.verifications(saved, deadline),
       ]);
       validateMerchantRoot(root);
-      await checkCheckout();
       validateMerchantAccount(account, saved);
-      await checkCheckout();
       const evidence = merchantEvidence(account, profiles, saved);
       const current = await checkCheckout();
       const checkedAt = Date.now();

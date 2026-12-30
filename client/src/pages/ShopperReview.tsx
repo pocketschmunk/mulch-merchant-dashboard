@@ -42,6 +42,13 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
   const [grantBusy, setGrantBusy] = React.useState(false);
   const [grantError, setGrantError] = React.useState('');
   const [grantMessage, setGrantMessage] = React.useState('');
+  const [releaseStoreId, setReleaseStoreId] = React.useState(storeId);
+  const [releaseAttemptId, setReleaseAttemptId] = React.useState('');
+  const [releaseReason, setReleaseReason] = React.useState('Owner verified zero Whop charge for stale unknown attempt');
+  const [releaseConfirmed, setReleaseConfirmed] = React.useState(false);
+  const [releaseBusy, setReleaseBusy] = React.useState(false);
+  const [releaseError, setReleaseError] = React.useState('');
+  const [releaseMessage, setReleaseMessage] = React.useState('');
   const generation = React.useRef(0);
   const scope = React.useRef({ storeId, csrf, api });
   if (scope.current.storeId !== storeId || scope.current.csrf !== csrf || scope.current.api !== api) {
@@ -52,11 +59,12 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
     setStatus(value); const review = value.review;
     setProductId(review?.productId ?? ''); setVariants(review?.allowedVariants.join('\n') ?? ''); setTaxMode(review?.taxMode ?? 'exclusive');
     setShippingId(review?.shippingResourceId ?? ''); setShippingVersion(String(review?.shippingVersion ?? 1));
-    setGrantStoreId(storeId); setGrantReviewId(review?.id ?? '');
+    setGrantStoreId(storeId); setGrantReviewId(review?.id ?? ''); setReleaseStoreId(storeId);
   }
   React.useEffect(() => {
     const version = ++generation.current; setStatus(null); setError(''); setMessage(''); setBusy(false); setConfirmed(false);
     setGrantConfirmed(false); setGrantBusy(false); setGrantError(''); setGrantMessage('');
+    setReleaseConfirmed(false); setReleaseBusy(false); setReleaseError(''); setReleaseMessage('');
     api<Status>(storePath(storeId, 'shopper-checkout')).then(value => {
       if (version === generation.current) applyStatus(value);
     }).catch(err => { if (version === generation.current) setError(describeError(err)); });
@@ -127,6 +135,25 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
     } catch (err) { if (version === generation.current) setGrantError(describeError(err)); }
     finally { if (version === generation.current) setGrantBusy(false); }
   }
+  async function releaseStaleAttempt() {
+    if (releaseBusy || !releaseConfirmed || !status?.canApprove || !status.schemaReady) return;
+    if (!releaseStoreId.trim() || !releaseAttemptId.trim() || !releaseReason.trim()) {
+      setReleaseError('Target Store UUID, Attempt UUID, and verification reason are required.');
+      return;
+    }
+    const version = generation.current; setReleaseBusy(true); setReleaseError(''); setReleaseMessage('');
+    try {
+      await api('/api/admin/fee-attempts/release-unknown', {
+        method: 'POST', csrf,
+        body: { storeId: releaseStoreId.trim(), attemptId: releaseAttemptId.trim(), reason: releaseReason.trim(), confirmed: true },
+      });
+      if (version !== generation.current) return;
+      setReleaseConfirmed(false);
+      setReleaseMessage(`Stale uncharged attempt ${releaseAttemptId.trim()} released for store ${releaseStoreId.trim()}.`);
+      setReleaseAttemptId('');
+    } catch (err) { if (version === generation.current) setReleaseError(describeError(err)); }
+    finally { if (version === generation.current) setReleaseBusy(false); }
+  }
   const reviewApproved = status?.review !== null && status?.review !== undefined && status.reviewCurrent === true;
   const activation = status?.activation;
   const activationEnabled = activation?.enabled === true && status?.paymentsEnabled === true;
@@ -194,6 +221,18 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
           <div className="row wrap">
             <button className="button primary" disabled={grantBusy || !grantConfirmed || !status.schemaReady} onClick={() => { void manageGrant(false); }}>Issue payment grant</button>
             <button className="button" disabled={grantBusy || !grantConfirmed || !status.schemaReady} onClick={() => { void manageGrant(true); }}>Revoke payment grant</button>
+          </div>
+        </section>
+        <section aria-label="Owner stale attempt recovery" className="stack">
+          <h3>Owner stale attempt recovery</h3>
+          <p>Release a stale unknown fee attempt with no provider payment ID only after confirming in Whop that zero charge occurred.</p>
+          {releaseError && <Notice error>{releaseError}</Notice>}{releaseMessage && <Notice>{releaseMessage}</Notice>}
+          <Field label="Recovery target Store UUID"><input value={releaseStoreId} onChange={event => setReleaseStoreId(event.target.value)} autoComplete="off" /></Field>
+          <Field label="Stale Attempt UUID"><input value={releaseAttemptId} onChange={event => setReleaseAttemptId(event.target.value)} placeholder="Unknown attempt UUID" autoComplete="off" /></Field>
+          <Field label="Verification reason"><input value={releaseReason} onChange={event => setReleaseReason(event.target.value)} autoComplete="off" /></Field>
+          <label><input type="checkbox" checked={releaseConfirmed} onChange={event => setReleaseConfirmed(event.target.checked)} /> I verified in Whop that this stale attempt has no charge and authorize releasing the store slot.</label>
+          <div className="row wrap">
+            <button className="button" disabled={releaseBusy || !releaseConfirmed || !status.schemaReady} onClick={() => { void releaseStaleAttempt(); }}>Release stale attempt lock</button>
           </div>
         </section>
       </> : <p>Mulch must review this store’s catalog, shipping and payment setup before activation. <a href={`mailto:main@mulchcheckout.com?subject=${encodeURIComponent(`Checkout review for ${shopDomain || storeId}`)}`}>Contact Mulch for store review</a>.</p>}

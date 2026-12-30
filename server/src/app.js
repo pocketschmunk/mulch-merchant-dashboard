@@ -202,6 +202,10 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         if (url.search) fail('invalid_input','Payment authorization accepts no query parameters.');
         return send(res,200,await paymentActivation.revoke(session.user,await readBody(req)));
       }
+      if (pathname === '/api/admin/fee-attempts/release-unknown' && req.method === 'POST') {
+        if (url.search) fail('invalid_input','Fee attempt release accepts no query parameters.');
+        return send(res,200,await paymentActivation.releaseUnknownAttempt(session.user,await readBody(req)));
+      }
       if (pathname === '/api/stores') {
         if (req.method === 'GET') return send(res, 200, { stores: await models.stores(session.user) });
         if (req.method === 'POST') return send(res, 201, { store: await models.createStore(session.user, await readBody(req)) });

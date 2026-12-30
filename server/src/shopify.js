@@ -354,27 +354,40 @@ export function createShopify({ pool, env = {}, models, transport } = {}) {
       };
       const check = async (reader = client, lock = false) => {
         remaining(deadline);
-        const trusted = await authorize();
+        let trusted, owned, latest;
+        if (lock) {
+          trusted = await authorize();
+          owned = await models.storeRow(row.owner_id, row.id, reader, true);
+          latest = await connection(reader, row.id);
+        } else {
+          [trusted, owned, latest] = await Promise.all([
+            authorize(),
+            models.storeRow(row.owner_id, row.id, reader, false),
+            connection(reader, row.id),
+          ]);
+        }
         const fresh = trusted?.row;
         if (!fresh || trusted.user?.id !== row.owner_id || fresh.id !== row.id || fresh.owner_id !== row.owner_id
           || fresh.shop_domain !== shop || fresh.consent !== true || !Number.isFinite(trusted.deadline)) {
           fail('shopify_binding_invalid', 'Shopify authorization no longer matches the paid-owned store.', 409);
         }
         deadline = Math.min(deadline, trusted.deadline); remaining(deadline);
-        const owned = await models.storeRow(row.owner_id, row.id, reader, lock);
         if (owned.id !== row.id || owned.owner_id !== row.owner_id || owned.shop_domain !== shop || owned.consent !== true) {
           fail('shopify_binding_invalid', 'Shopify authorization no longer matches the paid-owned store.', 409);
         }
-        const latest = await connection(reader, row.id); assertConnection(latest); remaining(deadline);
+        assertConnection(latest); remaining(deadline);
         return latest;
       };
       current = await check();
       const verification = {};
       const refreshAuthorize = async (reader, lock) => { await check(reader, lock); return deadline; };
       const token = await accessToken(client, null, current, deadline, verification, refreshAuthorize);
-      await check();
       const appProvider = activeProvider(current);
-      const identity = verification.identity || shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop, scopes);
+      let identity = verification.identity;
+      if (!identity) {
+        await check();
+        identity = shopIdentity(await appProvider.read(shop, token, SHOP_QUERY, {}, deadline), shop, scopes);
+      }
       await check();
       if (identity.id !== current.shop_id) providerFail('shopify_identity_invalid');
       let active = true, reads = 0;

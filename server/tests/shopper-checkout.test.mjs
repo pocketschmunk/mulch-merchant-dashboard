@@ -255,7 +255,9 @@ test('create -> capability -> actual shared engine -> verified gross and native 
   const initialReads = f.state.nativeReads + f.state.asserts;
   const result = await f.checkout.pay(created.id, created.token, { confirmationToken: 'ctok_Fixture' });
   // Real authority assertCurrent adds one scoped native identity read per assertion.
-  assert.equal(f.state.nativeReads + f.state.asserts - initialReads, 16);
+  const reads = f.state.nativeReads + f.state.asserts - initialReads;
+  assert.equal(reads, 10);
+  assert.ok(reads <= 16);
   assert.equal(result.status, 'succeeded'); const a = [...f.ledger.attempts.values()][0];
   assert.equal(a.gross_minor, '11340'); assert.equal(a.tax_minor, '840'); assert.equal(a.fee_minor, '170'); assert.equal(a.actual_fee_minor, '170');
   assert.equal(a.basis_points, 150); assert.equal(f.ledger.store.lifetime_minor, '5006340'); assert.equal(f.ledger.store.earned_basis_points, 150);

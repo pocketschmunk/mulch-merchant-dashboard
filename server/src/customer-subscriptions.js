@@ -777,8 +777,9 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       if (typeof shopperCheckout.payWithSavedMethod !== 'function' || typeof customers.authenticateForCheckout !== 'function') unavailable();
       await guardInitialCheckout(found.row, found.snapshot);
       await storeAuthority.withStore(row.store_id, async context => {
-        assertBinding(context, row); await context.assertCurrent();
+        assertBinding(context, row);
         await currentInitial(req, row, first, context, found.row);
+        await context.assertCurrent();
         // This committed marker survives every thrown/ambiguous outcome. It is
         // intentionally stricter than the one-time shopper core's replay behavior.
         const marked = await pool.query("UPDATE mulch_customer_subscription_cycles SET submission_started_at=clock_timestamp(),state='submitting',updated_at=clock_timestamp() WHERE id=$1 AND submission_started_at IS NULL RETURNING id", [first.id]);

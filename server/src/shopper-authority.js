@@ -65,8 +65,8 @@ export function createShopperAuthority({ pool, models, entitlements, shopify, me
     sameStore(row, original);
     // Re-read after all refresh/model awaits. A verified owner/domain at entry
     // cannot authorize a store reassigned or email revoked while awaiting I/O.
-    const latest = await durable(storeId); sameStore({ ...latest, consent: row.consent }, original);
-    const currentUser = await verified(user.id);
+    const [latest, currentUser] = await Promise.all([durable(storeId), verified(user.id)]);
+    sameStore({ ...latest, consent: row.consent }, original);
     if (currentUser.email !== user.email) changed();
     const deadline = storeDeadline(row, user, Date.now() + NATIVE_CHECKOUT_AUTHORITY_MS);
     return Object.freeze({ row: Object.freeze({ ...row }), user, deadline });

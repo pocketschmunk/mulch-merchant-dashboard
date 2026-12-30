@@ -18,10 +18,35 @@ export type ShopperCheckout = {
   items: (CartItem & { title: string; unitPriceMinor: number; lineTotalMinor: number })[];
   expiresAt: string; status?: ShopperStatus;
 };
-export type ShopperRead = { checkout: ShopperCheckout; status: ShopperStatus; clientSecret?: string; message?: string };
+export type ShopperRead = { checkout: ShopperCheckout; status: ShopperStatus; clientSecret?: string; message?: string; paymentRejected?: boolean };
 export type ShopperCreated = { checkout: ShopperCheckout; token: string; checkoutUrl: string };
 export class ShopperError extends Error {
-  constructor(message: string) { super(message); this.name = 'ShopperError'; }
+  code?: string;
+  status?: number;
+  submitted: boolean;
+  constructor(message: string, options?: { code?: string; status?: number; submitted?: boolean }) {
+    super(message);
+    this.name = 'ShopperError';
+    this.code = options?.code;
+    this.status = options?.status;
+    this.submitted = options?.submitted ?? true;
+  }
+}
+function safeCardErrorMessage(error: unknown): string {
+  const raw = error && typeof error === 'object' && 'message' in error && typeof (error as { message?: unknown }).message === 'string'
+    ? (error as { message: string }).message.trim() : '';
+  if (raw && raw.length <= 240 && !/sk_|ctok_|biz_|Bearer|stack|http/i.test(raw)) return raw;
+  return 'Your card details could not be verified. Check your card number, expiration date, and security code and try again.';
+}
+function safeServerErrorMessage(code: string | undefined, message: string | undefined): string {
+  if (code === 'store_busy') return 'Another payment is still being reconciled for this store. Please try again in a moment or contact the merchant.';
+  if (code === 'shopper_token_invalid' || code === 'invalid_input') return 'Your card details could not be verified. Check your card number, expiration date, and security code.';
+  if (code === 'payment_failed' || code === 'card_declined') return 'Your card was declined. No payment was completed.';
+  if (typeof message === 'string') {
+    const clean = message.trim();
+    if (clean && clean.length <= 240 && !/sk_|ctok_|biz_|Bearer|SELECT |INSERT |UPDATE /i.test(clean)) return clean;
+  }
+  return 'Checkout is unavailable or requires merchant review. Please contact the merchant; do not start another payment.';
 }
 const invalid = () => new ShopperError('This checkout cannot be verified. Please contact the merchant.');
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -104,7 +129,19 @@ export function createShopperApi(fetcher: typeof fetch = fetch, origin = window.
     const response = await fetcher(path, { method, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', signal,
       headers: { Accept: 'application/json', ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}), ...(token ? { 'X-Mulch-Checkout-Token': token } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-    if (!response.ok) throw new ShopperError('Checkout is unavailable or requires merchant review. Please contact the merchant; do not start another payment.');
+    if (!response.ok) {
+      let code: string | undefined, serverMessage: string | undefined;
+      if (response.headers.get('content-type')?.includes('application/json')) {
+        try {
+          const parsed = await response.json();
+          if (record(parsed)) {
+            if (typeof parsed.error === 'string') code = parsed.error;
+            if (typeof parsed.message === 'string') serverMessage = parsed.message;
+          }
+        } catch { /* Fall back to safe message. */ }
+      }
+      throw new ShopperError(safeServerErrorMessage(code, serverMessage), { code, status: response.status, submitted: true });
+    }
     if (!response.headers.get('content-type')?.includes('application/json')) throw invalid();
     return response.json();
   }
@@ -170,16 +207,42 @@ export async function continueShopperPayment(clientSecret: string, signal: Abort
   await whop.payments.handleNextAction({ clientSecret });
 }
 export async function submitShopperPayment(card: ShopperCard, billing: ShopperBilling, api: ShopperApi, id: string, token: string, signal: AbortSignal): Promise<ShopperRead> {
+  let confirmationToken: string;
   try {
     const result = await card.createConfirmationToken({ billingDetails: cleanShopperBilling(billing) });
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (result.type !== 'card') throw invalid();
-    return await api.pay(id, token, result.confirmationToken, signal);
+    if (result.type !== 'card' || typeof result.confirmationToken !== 'string' || !/^ctok_[A-Za-z0-9_-]{1,300}$/.test(result.confirmationToken)) {
+      throw new ShopperError('Your card details could not be verified. Check your card number, expiration date, and security code and try again.', { code: 'card_validation_failed', submitted: false });
+    }
+    confirmationToken = result.confirmationToken;
+  } catch (error) {
+    if (signal.aborted) throw error;
+    if (error instanceof ShopperError && !error.submitted) throw error;
+    throw new ShopperError(safeCardErrorMessage(error), { code: 'card_validation_failed', submitted: false });
+  }
+  try {
+    const result = await api.pay(id, token, confirmationToken, signal);
+    if (result.status === 'failed' && !result.message) {
+      return { ...result, message: 'Your card was declined or could not be charged. No order was created.' };
+    }
+    return result;
   } catch (error) {
     if (signal.aborted) throw error;
     // Ambiguous token creation or confirmation is read-only recovery. Never mint or submit another token automatically.
-    return api.read(id, token, signal);
+    const recovered = await api.read(id, token, signal);
+    if (recovered.status === 'prepared') {
+      const message = error instanceof ShopperError ? error.message : 'Payment could not be processed. Check your card details or contact the merchant.';
+      return { ...recovered, message, paymentRejected: true };
+    }
+    if (recovered.status === 'failed' && !recovered.message) {
+      const message = error instanceof ShopperError ? error.message : 'Your card was declined or could not be charged. No order was created.';
+      return { ...recovered, message };
+    }
+    return recovered;
   }
+}
+export function preloadShopperSdk(loader: WhopLoader = loadWhop): void {
+  void Promise.resolve().then(() => loader()).catch(() => { /* Best-effort preload only. */ });
 }
 export function shopperStatusCopy(value: ShopperStatus): string {
   switch (value) {

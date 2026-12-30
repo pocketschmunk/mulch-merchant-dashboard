@@ -246,10 +246,16 @@ export function CustomerPortal({ storeId, transport = fetch, customerSignInCsrf 
               {subscription.cancelAtPeriodEnd && <Badge tone="warn">Cancels at period end</Badge>}
             </div>
             {subscription.pauseReason && <Notice>{subscription.pauseReason}</Notice>}
+            {signInCsrf && subscription.capabilities.cancelAtPeriodEnd && !subscription.cancelAtPeriodEnd && !subscription.paused && <div className="shopper-retention-callout">
+              <div>
+                <strong>Considering canceling? Review an exclusive retention offer</strong>
+                <p>Check whether a one-cycle discount is available for your next renewal — zero charge today and no change to later cycles.</p>
+              </div>
+              <button type="button" className="button shopper-retention-btn" disabled={busy || !!pending} onClick={() => { void reviewRetentionOffer(); }}>Review retention offer</button>
+            </div>}
             <label className="shopper-consent-card"><input type="checkbox" disabled={busy || !!pending} checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /><span>I confirm the selected subscription action and understand it affects future billing.</span></label>
             <div className="shopper-actions">{(['cancel', 'pause', 'resume'] as const).map(type => <button key={type} type="button" className={`button ${type === 'cancel' ? 'danger' : ''}`} disabled={busy || !!pending || !confirmed || !(type === 'cancel' ? subscription.capabilities.cancelAtPeriodEnd && !subscription.cancelAtPeriodEnd : type === 'pause' ? subscription.capabilities.pause && !subscription.paused : subscription.capabilities.resume && subscription.paused)}
-              onClick={() => { setAction(null); void submit({ subscriptionId: subscription.id, type, requestId: crypto.randomUUID(), confirmed: true }); }}>{type === 'cancel' ? 'Cancel at period end' : type === 'pause' ? 'Pause billing' : 'Resume billing'}</button>)}
-              {signInCsrf && subscription.capabilities.cancelAtPeriodEnd && !subscription.cancelAtPeriodEnd && !subscription.paused && <button type="button" className="button shopper-retention-btn" disabled={busy || !!pending} onClick={() => { void reviewRetentionOffer(); }}>Review retention offer</button>}</div>
+              onClick={() => { setAction(null); void submit({ subscriptionId: subscription.id, type, requestId: crypto.randomUUID(), confirmed: true }); }}>{type === 'cancel' ? 'Cancel at period end' : type === 'pause' ? 'Pause billing' : 'Resume billing'}</button>)}</div>
           </section>
           {subscription.capabilities.delivery && <section className="shopper-section-card">
             <div className="shopper-section-head">
@@ -321,7 +327,7 @@ export function CustomerPortalDelivery({ delivery, disabled, onSubmit, onQuote }
       if(version===revision.current)setProposal(result);
     }catch(err){if(version===revision.current)setError(errorText(err));}finally{setWorking(false);}
   }
-  return <form className="shopper-offer-card form-stack" onSubmit={event => {
+  return <form className={`shopper-offer-card form-stack ${delivery.editable ? '' : 'is-immutable'}`} onSubmit={event => {
     event.preventDefault(); const parsed = new Date(`${date}:00Z`);
     if (!confirm || !delivery.editable || disabled || working) return;
     if(quoted){if(proposal&&Date.parse(proposal.expiresAt)>Date.now())onSubmit({proposalId:proposal.proposalId,
@@ -338,7 +344,7 @@ export function CustomerPortalDelivery({ delivery, disabled, onSubmit, onQuote }
     {error&&<Notice error>{error}</Notice>}
     {delivery.addressEditable === false && <Notice>{delivery.addressReason || 'Address changes require fresh tax/shipping pricing and consent to changed totals. Only the future delivery date can change here.'}</Notice>}
     <fieldset disabled={disabled || working || !delivery.editable} style={{ border: 0, padding: 0 }}>
-      {onQuote&&<label className="check-field"><input type="checkbox" disabled={delivery.addressEditable===false} checked={changeAddress}
+      {onQuote&&<label className="shopper-check"><input type="checkbox" disabled={delivery.addressEditable===false} checked={changeAddress}
         onChange={event=>{changed();setChangeAddress(event.target.checked);}}/>Change shipping address and review fresh shipping/tax totals</label>}
       <div className="shopper-fields">
         <div className="shopper-wide"><Field label="Delivery date and time (UTC)"><input required type="datetime-local" value={date} onChange={event => {changed();setDate(event.target.value);}} /></Field></div>
@@ -479,7 +485,7 @@ export function CustomerPortalPaymentMethodControls({ status, disabled, onConsen
       <label className="shopper-consent-card"><input type="checkbox" disabled={disabled || working || unresolved} checked={consent} onChange={event => setConsent(event.target.checked)} />
         <span>I explicitly authorize this new card for this subscription’s future recurring off-session charges under the existing accepted terms. Setup charges nothing and does not enroll a new subscription.</span></label>
       <button type="button" className="button primary" disabled={disabled || working || !ready || !complete || storedMethodSelected || !consent || unresolved || active?.state === 'succeeded'} onClick={() => { void save(); }}>Save replacement card</button></>}
-    {active?.state === 'succeeded' && <Notice>Native card setup and replacement were verified. Future unsubmitted renewals use method version {active.version}. Submitted payments are unchanged.</Notice>}
+    {active?.state === 'succeeded' && <><div className="shopper-success-banner" role="status"><span className="shopper-success-icon" aria-hidden="true">✓</span><div><strong>Replacement card verified</strong><p>Future unsubmitted renewals will use saved method version {active.version}. No charge was made today.</p></div></div><Notice>Native card setup and replacement were verified. Future unsubmitted renewals use method version {active.version}. Submitted payments are unchanged.</Notice></>}
     {(active?.state === 'canceled' || active?.state === 'conflict') && <Notice>The card was not replaced. Reload and reauthorize before starting another setup.</Notice>}
     {unresolved && <Notice>Card setup outcome is {active?.state || 'response not received'}. Do not start another setup. A redirect or buyer permission is not proof of replacement.
       <button type="button" className="button" disabled={disabled || working || !onComplete} onClick={() => { void save(true); }}>Check same card setup</button></Notice>}

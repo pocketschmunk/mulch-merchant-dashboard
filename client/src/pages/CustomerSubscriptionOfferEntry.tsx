@@ -159,16 +159,18 @@ export function CustomerSubscriptionOfferEntry() {
                         <Field label="Full cardholder name">
                           <input autoComplete="billing name" value={billing.name} onChange={event => setBilling({ ...billing, name: event.target.value })} maxLength={120} required />
                         </Field>
-                        <Field label="Quantity">
-                          <input
-                            type="number"
-                            min={offer.supportedQuantity.min}
-                            max={offer.supportedQuantity.max}
-                            value={quantity}
-                            onChange={event => setQuantity(Math.min(offer.supportedQuantity.max, Math.max(offer.supportedQuantity.min, Number(event.target.value) || 1)))}
-                            required
-                          />
-                        </Field>
+                        <div className="shopper-wide">
+                          <Field label="Quantity" hint={`Allowed: ${offer.supportedQuantity.min}–${offer.supportedQuantity.max} per renewal cycle.`}>
+                            <input
+                              type="number"
+                              min={offer.supportedQuantity.min}
+                              max={offer.supportedQuantity.max}
+                              value={quantity}
+                              onChange={event => setQuantity(Math.min(offer.supportedQuantity.max, Math.max(offer.supportedQuantity.min, Number(event.target.value) || 1)))}
+                              required
+                            />
+                          </Field>
+                        </div>
                       </div>
                       <AddressInputs address={billing.address} onChange={address => setBilling({ ...billing, address })} purpose="billing" />
                       <label className="shopper-check">
@@ -214,7 +216,10 @@ export function CustomerSubscriptionOfferEntry() {
                   {offer.deliveryLeadDays !== undefined && (
                     <p className="fine-print">Requested dispatch: {offer.deliveryLeadDays} days after each scheduled renewal (not a promised arrival date).</p>
                   )}
-                  <hr />
+                  <div className="shopper-trust-row">
+                    <span className="shopper-trust-chip">No charge on this step</span>
+                    <span className="shopper-trust-chip">Cancel anytime in portal</span>
+                  </div>
                   <p className="fine-print">Next step: sign in with Whop in your browser, review exact recurring terms, save a card with no charge, enroll, and confirm the first payment. Card only; no Shop Pay.</p>
                 </aside>
               </div>

@@ -114,10 +114,10 @@ export function CustomerSubscriptionEnrollment(){
       <p className="muted">{terms ? `${money(Number(terms.grossMinor))} USD · ${terms.cadence}` : 'Sign in, verify your recurring terms, save a card with no charge, and confirm enrollment.'}</p>
     </div>
     {!loading && <ol className="shopper-steps" aria-label="Enrollment steps">
-      <li className={`shopper-step ${currentStep > 1 ? 'is-done' : 'is-active'}`}><span className="shopper-step-num">1</span>Sign in</li>
-      <li className={`shopper-step ${currentStep > 2 ? 'is-done' : currentStep === 2 ? 'is-active' : ''}`}><span className="shopper-step-num">2</span>Save card</li>
-      <li className={`shopper-step ${currentStep > 3 ? 'is-done' : currentStep === 3 ? 'is-active' : ''}`}><span className="shopper-step-num">3</span>Enroll</li>
-      <li className={`shopper-step ${currentStep > 4 ? 'is-done' : currentStep === 4 ? 'is-active' : ''}`}><span className="shopper-step-num">4</span>First payment</li>
+      <li className={`shopper-step ${currentStep > 1 ? 'is-done' : 'is-active'}`}><span className="shopper-step-num">{currentStep > 1 ? '✓' : '1'}</span>Sign in</li>
+      <li className={`shopper-step ${currentStep > 2 ? 'is-done' : currentStep === 2 ? 'is-active' : ''}`}><span className="shopper-step-num">{currentStep > 2 ? '✓' : '2'}</span>Save card</li>
+      <li className={`shopper-step ${currentStep > 3 ? 'is-done' : currentStep === 3 ? 'is-active' : ''}`}><span className="shopper-step-num">{currentStep > 3 ? '✓' : '3'}</span>Enroll</li>
+      <li className={`shopper-step ${currentStep > 4 ? 'is-done' : currentStep === 4 ? 'is-active' : ''}`}><span className="shopper-step-num">{currentStep > 4 ? '✓' : '4'}</span>First payment</li>
     </ol>}
     {loading?<section className="panel shopper-content"><Loading text="Checking the current subscription and customer access…"/></section>:<div className={terms ? 'shopper-columns' : ''}>
     <section className="panel shopper-content">
@@ -155,6 +155,7 @@ export function CustomerSubscriptionEnrollment(){
             <button className="button primary shopper-pay" disabled={busy||!accepted||!future||enrollmentStarted||checkoutExpired||setup.termsHash!==terms.termsHash} onClick={()=>void enroll()}>Enroll with these terms</button>
           </div>}
           {subscription&&<>
+            {(subscription.state==='active'||subscription.state==='trialing')&&<div className="shopper-success-banner" role="status"><span className="shopper-success-icon" aria-hidden="true">✓</span><div><strong>{subscription.state==='trialing'?'Subscription trial active':'Subscription active'}</strong><p>{subscription.nextRenewalAt?`Your subscription is verified. Next renewal is scheduled for ${new Date(subscription.nextRenewalAt).toLocaleDateString()}.`:'Your subscription is verified and ready to manage in the customer portal.'}</p></div></div>}
             {subscription.state==='trialing'&&<Notice>Trial active — no charge now{subscription.trialEndsAt?` · Ends ${new Date(subscription.trialEndsAt).toLocaleDateString()}`:''}. Saving a card is consent for the first real post-trial charge, not a purchase today.</Notice>}
             <Notice>Subscription status: {subscription.state}{subscription.nextRenewalAt?` · Next renewal ${new Date(subscription.nextRenewalAt).toLocaleDateString()}`:''}</Notice>
             {showFirstPayment&&<div className="shopper-section-card">
@@ -192,7 +193,11 @@ export function CustomerSubscriptionEnrollment(){
       {terms.discountPercent>0&&<p className="fine-print">{terms.discountPercent}% discount, rounded once on the merchandise total (quantity {terms.quantity}).</p>}
       <p className="fine-print">{money(Number(terms.grossMinor))} USD · {terms.cadence}. Includes tax {money(Number(terms.taxMinor))} and shipping {money(Number(terms.shippingMinor))}.</p>
       {terms.deliveryPolicy&&<p className="fine-print">Requested dispatch is {terms.deliveryPolicy.leadDays} days after each scheduled renewal. This is not a promised arrival date. Future unsubmitted dispatch dates and shipping addresses can be managed through the portal; changed totals must be explicitly accepted before a charge.</p>}
-      <hr />
+      <div className="shopper-trust-row">
+        <span className="shopper-trust-chip">Verified recurring total</span>
+        <span className="shopper-trust-chip">No silent price hikes</span>
+        <span className="shopper-trust-chip">Portal self-service</span>
+      </div>
       <p className="fine-print">Each charge uses the agreed saved card and the merchant’s verified total. Changed tax or shipping totals require new consent; they are not silently collected. No catch-up charges or failed-payment retries. Cancel future renewals through the customer portal.</p>
     </aside>}
     </div>}</main><footer className="shopper-footer">Powered by Mulch · Card saving, enrollment, and first payment are verified separately.</footer></div>;

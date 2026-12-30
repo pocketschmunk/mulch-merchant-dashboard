@@ -19,7 +19,7 @@ if (parseShopperRoute(path)) {
 } else if (parseEngagementRoute(path)) {
   void import('./pages/CustomerEngagement').then(({ CustomerEngagementPublic }) => appRoot.render(<CustomerEngagementPublic />));
 } else if (portal) {
-  void import('./pages/CustomerPortal').then(({ CustomerPortal }) => appRoot.render(<CustomerPortal storeId={portal[1].toLowerCase()} />));
+  void Promise.all([import('./pages/CustomerPortal'), import('./shopper-checkout.css')]).then(([{ CustomerPortal }]) => appRoot.render(<CustomerPortal storeId={portal[1].toLowerCase()} />));
 } else if (new RegExp(`^/customer-offers/(checkouts|cancellation-intents|acceptances)/${uuid}$`, 'i').test(path)) {
   void Promise.all([import('./pages/CustomerUpsells'), import('./shopper-checkout.css')]).then(([{ CustomerUpsellsPage }]) => appRoot.render(<CustomerUpsellsPage />));
 } else {

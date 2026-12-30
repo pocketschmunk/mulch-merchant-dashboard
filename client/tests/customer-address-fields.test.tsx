@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CustomerAddressFields } from '../src/components/CustomerAddressFields';
 import { addressFieldLabels, countryRegions, customerCountries, normalizeRegionForCountry } from '../src/lib/address-options';
 import { CustomerPortalDelivery } from '../src/pages/CustomerPortal';
+import { StoreCreator } from '../src/pages/Purchase';
 
 test('customerCountries includes all Shopify countries with US pinned first and US regions match Shopify codes', () => {
   assert.equal(customerCountries[0].code, 'US');
@@ -78,4 +81,31 @@ test('CustomerPortalDelivery uses Country dropdown and US State dropdown instead
   assert.match(html, /<option value="TX" selected="">Texas<\/option>/);
   assert.match(html, /<span>ZIP code<\/span>/);
   assert.doesNotMatch(html, /Country \(two-letter code\)|<span>region<\/span>/);
+});
+
+test('StoreCreator renders Declared country as a dropdown select instead of a raw two-letter text input', () => {
+  const html = renderToStaticMarkup(
+    <StoreCreator
+      access={{
+        hasAccess: true,
+        verification: { configured: true, message: 'Verified' },
+        entitlements: [{ id: 'ent-1', status: 'active', plan: 'standard', storeId: null, membershipId: 'mem_1' }],
+      } as never}
+      csrf="csrf-token"
+      api={async () => ({}) as never}
+      onCreated={async () => {}}
+    />
+  );
+  assert.match(html, /<span>Declared country<\/span><select/);
+  assert.match(html, /<option value="US" selected="">United States<\/option>/);
+  assert.doesNotMatch(html, /2-letter ISO code|maxlength="2"/i);
+});
+
+test('main.tsx imports shopper-checkout.css for the customer portal route', () => {
+  const mainSource = fs.readFileSync(path.resolve('src/main.tsx'), 'utf8');
+  assert.match(
+    mainSource,
+    /import\('\.\/pages\/CustomerPortal'\),\s*import\('\.\/shopper-checkout\.css'\)/,
+    'CustomerPortal route must import shopper-checkout.css so the customer portal stays styled'
+  );
 });

@@ -145,6 +145,13 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
           </div>
           {offer.savedCardMayBeRequested && <p className="fine-print">Requires a current genuine buyer sign-in and prior saved-card consent on this store. This option will not save a new card or fall back to another payment.</p>}</article>)}
         {acceptance && <>
+          {acceptance.acceptance.state === 'succeeded' && <div className="shopper-success-banner" role="status">
+            <span className="shopper-success-icon" aria-hidden="true">✓</span>
+            <div>
+              <strong>{acceptance.acceptance.kind === 'retention' ? 'Retention discount locked in for your next cycle' : 'Additional purchase confirmed'}</strong>
+              <p>{acceptance.acceptance.kind === 'retention' ? 'No charge was made today. Your accepted discount applies automatically to the next eligible renewal only.' : 'Your explicit additional purchase has been verified in the ledger.'}</p>
+            </div>
+          </div>}
           <div className="shopper-section-head">
             <h2>Acceptance status: {acceptance.acceptance.state}</h2>
             <Badge tone={stateTone}>{acceptance.acceptance.state}</Badge>
@@ -166,7 +173,7 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
             <p className="fine-print">Payment status: {acceptance.checkout.status}. Shopify order status: {acceptance.order?.state ?? 'not recorded'}; fulfillment remains with Shopify.</p>
           </div>}
           {acceptance.terms && <Notice>{acceptance.terms}</Notice>}
-          {acceptance.retentionPricing && <div className="shopper-pricing-box">
+          {acceptance.retentionPricing && <div className="shopper-pricing-box is-retention">
             <div className="shopper-section-head">
               <span className="eyebrow">NEXT-CYCLE PRICING SUMMARY</span>
               <Badge tone="good">No charge today</Badge>
@@ -178,6 +185,11 @@ export function CustomerUpsellsPage({ api: suppliedApi }: { api?: CustomerOffers
               <div><dt>Tax</dt><dd>{money(Number(acceptance.retentionPricing.taxMinor))}</dd></div>
               <div className="shopper-total"><dt>Accepted next-cycle total</dt><dd>{money(Number(acceptance.retentionPricing.grossMinor))} USD</dd></div>
             </dl>
+            <div className="shopper-trust-row">
+              <span className="shopper-trust-chip">Next cycle only</span>
+              <span className="shopper-trust-chip">Returns to regular price after</span>
+              <span className="shopper-trust-chip">$0.00 charged now</span>
+            </div>
             <p className="fine-print">This replaces the goods discount for one next cycle only. It does not stack discounts, charge now, change your recurring authorization or alter later-cycle original pricing. If goods, shipping, tax or the total change, renewal is blocked until new consent.</p>
           </div>}
           {showCard && <div className="shopper-sdk-box"><p className="fine-print">Supply a new secure card confirmation for this additional purchase. This is not a saved-card one-click charge.</p><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={branding} /></div>}

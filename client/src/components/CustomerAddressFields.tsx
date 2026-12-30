@@ -100,57 +100,59 @@ export function CustomerAddressFields({
           />
         </Field>
       </div>
-      <Field label="City">
-        <input
-          value={value.city || ''}
-          onChange={event => onChange({ ...value, city: event.target.value })}
-          autoComplete={`${purpose} address-level2`}
-          maxLength={100}
-          disabled={disabled}
-          readOnly={readOnly}
-          required
-        />
-      </Field>
-      <Field label={labels.region}>
-        {regions.length > 0 ? (
-          <select
-            value={matchedRegion}
-            onChange={event => onChange({ ...value, region: event.target.value })}
-            autoComplete={`${purpose} address-level1`}
-            disabled={disabled || readOnly}
-            required={labels.regionRequired}
-          >
-            <option value="">{labels.regionPlaceholder}</option>
-            {regions.map(item => (
-              <option key={item.code} value={item.code}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        ) : (
+      <div className="shopper-wide shopper-fields-triple">
+        <Field label="City">
           <input
-            value={value.region || ''}
-            onChange={event => onChange({ ...value, region: event.target.value })}
-            autoComplete={`${purpose} address-level1`}
+            value={value.city || ''}
+            onChange={event => onChange({ ...value, city: event.target.value })}
+            autoComplete={`${purpose} address-level2`}
             maxLength={100}
             disabled={disabled}
             readOnly={readOnly}
-            required={labels.regionRequired}
+            required
           />
-        )}
-      </Field>
-      <Field label={labels.postal}>
-        <input
-          value={value.postalCode || ''}
-          onChange={event => onChange({ ...value, postalCode: event.target.value })}
-          autoComplete={`${purpose} postal-code`}
-          maxLength={32}
-          placeholder={labels.postalPlaceholder}
-          disabled={disabled}
-          readOnly={readOnly}
-          required
-        />
-      </Field>
+        </Field>
+        <Field label={labels.region}>
+          {regions.length > 0 ? (
+            <select
+              value={matchedRegion}
+              onChange={event => onChange({ ...value, region: event.target.value })}
+              autoComplete={`${purpose} address-level1`}
+              disabled={disabled || readOnly}
+              required={labels.regionRequired}
+            >
+              <option value="">{labels.regionPlaceholder}</option>
+              {regions.map(item => (
+                <option key={item.code} value={item.code}>
+                  {item.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              value={value.region || ''}
+              onChange={event => onChange({ ...value, region: event.target.value })}
+              autoComplete={`${purpose} address-level1`}
+              maxLength={100}
+              disabled={disabled}
+              readOnly={readOnly}
+              required={labels.regionRequired}
+            />
+          )}
+        </Field>
+        <Field label={labels.postal}>
+          <input
+            value={value.postalCode || ''}
+            onChange={event => onChange({ ...value, postalCode: event.target.value })}
+            autoComplete={`${purpose} postal-code`}
+            maxLength={32}
+            placeholder={labels.postalPlaceholder}
+            disabled={disabled}
+            readOnly={readOnly}
+            required
+          />
+        </Field>
+      </div>
     </div>
   );
 }

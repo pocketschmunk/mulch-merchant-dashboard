@@ -1551,3 +1551,67 @@ test('public published subscription offer entry exposes only safe offer metadata
     assert.equal(unpublishedCreate.status, 404);
   });
 });
+
+test('scoped Cycle 0 start passes its reserved attemptId into guardInitialCheckout so the verification grant budget is not double-counted', async () => {
+  // Reproduce a $5.00 verification grant with $2.17 already reserved and a
+  // $2.16 Cycle 0 subscription ($4.33 <= $5.00). Without attemptId on the
+  // post-reservation guardInitialCheckout call inside currentInitial(), the
+  // budget check double-counts the reserved $2.16 ($6.49 > $5.00) and turns
+  // Cycle 0 into provider_outcome_unknown before POST /payments is called.
+  const f = fixture({ priceMinor: '200', discountPercent: 0, shippingMinor: '0', taxRate: 800, paymentOperation: 'subscription' });
+  const maxGrossMinor = 500n;
+  const reservations = new Map([['prior-attempt-m1c', { grossMinor: '217', operation: 'one_time' }]]);
+  const reservedGross = () => [...reservations.values()].reduce((sum, item) => sum + BigInt(item.grossMinor), 0n);
+  const scope = scopedInitial(f, {
+    async assertAllowed(input) {
+      scope.assertions.push(clone(input));
+      assert.equal(input.operation, 'subscription');
+      const prior = input.attemptId ? reservations.get(input.attemptId) : null;
+      const add = prior ? 0n : BigInt(input.grossMinor ?? '0');
+      if (reservedGross() + add > maxGrossMinor) {
+        throw new FeeError('payment_authorization_blocked', 'Verification payment budget exhausted.', 403);
+      }
+    },
+    async withPayment(input, work) {
+      assert.equal(input.operation, 'subscription');
+      assert.ok(input.attemptId);
+      const prior = reservations.get(input.attemptId);
+      const add = prior ? 0n : BigInt(input.grossMinor);
+      if (reservedGross() + add > maxGrossMinor) {
+        throw new FeeError('payment_authorization_blocked', 'Verification payment budget exhausted.', 403);
+      }
+      reservations.set(input.attemptId, clone(input));
+      return work();
+    },
+    async assertReserved(input) {
+      scope.historical.push(clone(input));
+      assert.ok(reservations.has(input.attemptId));
+    },
+  });
+
+  await http(f, async request => {
+    const { id } = await enroll(f, request);
+    const startedRes = await request(`/api/customer-subscriptions/${id}/start`, {
+      method: 'POST',
+      body: { confirmed: true, termsHash: f.subscriptions.get(id).terms_hash }
+    });
+    assert.equal(startedRes.status, 200, JSON.stringify(startedRes));
+    assert.equal(startedRes.data.state, 'active', JSON.stringify(startedRes.data));
+    assert.equal(startedRes.data.currentCycle, 0);
+    assert.equal(f.provider.fixture.chargeCount, 1);
+    assert.equal(f.orders.length, 1);
+    const attemptRow = [...f.ledger.attempts.values()].find(a => a.command_key === `mulch-checkout-${f.initial.id}`);
+    assert.ok(attemptRow, 'Cycle 0 fee attempt must exist');
+    assert.equal(attemptRow.status, 'succeeded');
+    assert.equal(attemptRow.gross_minor, '216');
+    assert.equal(attemptRow.tax_minor, '16');
+    assert.equal(attemptRow.fee_minor, '6');
+    assert.equal(attemptRow.actual_fee_minor, '6');
+    assert.equal(reservations.has(attemptRow.id), true);
+    assert.equal(reservedGross(), 433n);
+    assert.ok(
+      scope.assertions.some(call => call.attemptId === attemptRow.id),
+      'Post-reservation currentInitial() guard must pass the reserved attemptId'
+    );
+  });
+});

@@ -258,7 +258,7 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       fail('customer_subscription_offer_checkout_required', 'Prepare a separate trusted subscription-offer checkout before accepting terms, saving a card or submitting the initial payment. The original cart remains unchanged.', 409);
     }
   }
-  async function guardInitialCheckout(row, snapshot) {
+  async function guardInitialCheckout(row, snapshot, attemptId) {
     initialCheckoutScope(snapshot);
     if (!paymentReadiness.scoped) return;
     if (repository.paymentAuthorization !== models.fees.paymentAuthorization) unavailable();
@@ -266,7 +266,8 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       shopId: row.shop_id, shopDomain: snapshot.binding.shopDomain, parentAccountId: row.parent_account_id,
       accountId: row.account_id, productId: row.product_id, reviewId: row.review_id,
       shippingResourceId: snapshot.review.shipping_resource_id ?? null, shippingVersion: snapshot.review.shipping_version ?? null,
-      grossMinor: snapshot.cart.grossMinor, operation: 'subscription' });
+      grossMinor: snapshot.cart.grossMinor, operation: 'subscription',
+      ...(attemptId ? { attemptId } : {}) });
   }
   async function offerTerms(id, offerId, token) {
     uuid(id); uuid(offerId); await requireReady();
@@ -742,7 +743,8 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
     if (savedCycle.id !== first.id) conflict();
     initialBinding(row, savedCycle, found, original, originalCheckout); assertBinding(context, row);
     if (!samePermanent(context.binding, found.snapshot.binding)) conflict();
-    await guardInitialCheckout(found.row, found.snapshot);
+    const savedAttempt = await attempt(found.row);
+    await guardInitialCheckout(found.row, found.snapshot, savedAttempt?.id);
     await savedMethod(row, Math.min(context.binding.expiresAt, time(found.row.expires_at)));
     const principal = await customers.authenticateForCheckout(req, { storeId: row.store_id, accountId: row.account_id,
       checkoutId: row.initial_checkout_id, offerId: row.offer_id, subject: row.customer_subject }, context);
@@ -790,7 +792,10 @@ export function createCustomerSubscriptions({ pool, env = {}, models, shopify, m
       try { await shopperCheckout.payWithSavedMethod(first.checkout_id, req.headers['x-mulch-checkout-token'], {
         credential: { memberId: row.member_id, paymentMethodId: row.payment_method_id, offSession: false },
         verifyBuyer: context => currentInitial(req, row, first, context, found.row) }); }
-      catch { await pool.query("UPDATE mulch_customer_subscription_cycles SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting'", [first.id]); }
+      catch (error) {
+        console.error({ event: 'mulch_subscription_cycle0_error', subscriptionId: row.id, cycleId: first.id, code: error?.code || 'unknown', status: error?.status || null });
+        await pool.query("UPDATE mulch_customer_subscription_cycles SET state='unknown',updated_at=clock_timestamp() WHERE id=$1 AND state='submitting'", [first.id]);
+      }
       return reconcileCycle(row, await cycle(row, 0), lockClient);
     });
   }

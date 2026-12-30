@@ -180,4 +180,45 @@ test('disabled or stale policies and invalid or absent limits never invent enabl
     } finally { await f.close(); }
   }
 });
+test('owner admin can revoke and issue bounded payment activation grants from ShopperReview without touching read-only activation display', async () => {
+  const calls: { path: string; options?: Parameters<Requester>[1] }[] = [];
+  const api: Requester = async <T,>(path: string, options?: Parameters<Requester>[1]) => {
+    calls.push({ path, options: options && structuredClone(options) });
+    if (!options) return { ...base, canApprove: true, review, reviewCurrent: true } as T;
+    if (path === '/api/admin/payment-activations/revoke') return { activation: { revoked: true } } as T;
+    if (path === '/api/admin/payment-activations') return { activation: { grantId: 'grant-new-1', mode: 'verification' } } as T;
+    return {} as T;
+  };
+  const root = createRoot(win.document.getElementById('root')!);
+  await act(async () => root.render(<ShopperReview storeId="store-a" shopDomain="fixture.myshopify.com" csrf="fixture-csrf" api={api} showConnector={false} />));
+  await settle();
+  try {
+    activationBlock();
+    const section = win.document.querySelector('[aria-label="Owner payment activation grants"]')!;
+    assert.ok(section);
+    const inputs = [...section.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"])')];
+    const revokeInput = inputs.find(input => input.placeholder === 'Existing grant UUID')!;
+    const confirmBox = [...section.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].at(-1)!;
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => { setter.call(revokeInput, 'grant-old-1'); revokeInput.dispatchEvent(new win.Event('input', { bubbles: true })); });
+    await click(confirmBox);
+    await click(button('Revoke payment grant'));
+    const revokeCall = calls.find(call => call.path === '/api/admin/payment-activations/revoke');
+    assert.ok(revokeCall);
+    assert.deepEqual(revokeCall.options?.body, { storeId: 'store-a', grantId: 'grant-old-1' });
+    await click(confirmBox);
+    await click(button('Issue payment grant'));
+    const issueCall = calls.find(call => call.path === '/api/admin/payment-activations');
+    assert.ok(issueCall);
+    const body = issueCall.options?.body as Record<string, unknown>;
+    assert.equal(body.storeId, 'store-a');
+    assert.equal(body.reviewId, 'review-a');
+    assert.equal(body.mode, 'verification');
+    assert.deepEqual(body.operations, ['one_time', 'subscription']);
+    assert.equal(body.maxGrossMinor, '500');
+    assert.equal(body.maxPayments, 5);
+    assert.equal(body.confirmed, true);
+    assert.match(section.textContent!, /grant-new-1/);
+  } finally { await act(async () => root.unmount()); }
+});
 after(() => { globalThis.fetch = originalFetch; dom.window.close(); });

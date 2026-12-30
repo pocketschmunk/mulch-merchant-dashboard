@@ -29,6 +29,19 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
   const [productId, setProductId] = React.useState(''); const [variants, setVariants] = React.useState('');
   const [taxMode, setTaxMode] = React.useState('exclusive'); const [shippingId, setShippingId] = React.useState(''); const [shippingVersion, setShippingVersion] = React.useState('1');
   const [confirmed, setConfirmed] = React.useState(false); const [revision, setRevision] = React.useState(0);
+  const [grantStoreId, setGrantStoreId] = React.useState(storeId);
+  const [grantReviewId, setGrantReviewId] = React.useState('');
+  const [grantMode, setGrantMode] = React.useState<'verification' | 'live'>('verification');
+  const [grantOps, setGrantOps] = React.useState<string[]>(['one_time', 'subscription']);
+  const [grantMaxGross, setGrantMaxGross] = React.useState('500');
+  const [grantMaxPayments, setGrantMaxPayments] = React.useState('5');
+  const [grantHours, setGrantHours] = React.useState('2');
+  const [grantRef, setGrantRef] = React.useState('M1-verification-grant');
+  const [grantIdToRevoke, setGrantIdToRevoke] = React.useState('');
+  const [grantConfirmed, setGrantConfirmed] = React.useState(false);
+  const [grantBusy, setGrantBusy] = React.useState(false);
+  const [grantError, setGrantError] = React.useState('');
+  const [grantMessage, setGrantMessage] = React.useState('');
   const generation = React.useRef(0);
   const scope = React.useRef({ storeId, csrf, api });
   if (scope.current.storeId !== storeId || scope.current.csrf !== csrf || scope.current.api !== api) {
@@ -39,9 +52,11 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
     setStatus(value); const review = value.review;
     setProductId(review?.productId ?? ''); setVariants(review?.allowedVariants.join('\n') ?? ''); setTaxMode(review?.taxMode ?? 'exclusive');
     setShippingId(review?.shippingResourceId ?? ''); setShippingVersion(String(review?.shippingVersion ?? 1));
+    setGrantStoreId(storeId); setGrantReviewId(review?.id ?? '');
   }
   React.useEffect(() => {
     const version = ++generation.current; setStatus(null); setError(''); setMessage(''); setBusy(false); setConfirmed(false);
+    setGrantConfirmed(false); setGrantBusy(false); setGrantError(''); setGrantMessage('');
     api<Status>(storePath(storeId, 'shopper-checkout')).then(value => {
       if (version === generation.current) applyStatus(value);
     }).catch(err => { if (version === generation.current) setError(describeError(err)); });
@@ -63,6 +78,54 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
       if (version === generation.current) applyStatus(next);
     } catch (err) { if (version === generation.current) setError(describeError(err)); }
     finally { if (version === generation.current) setBusy(false); }
+  }
+  function toggleGrantOp(op: string) {
+    setGrantOps(current => current.includes(op) ? current.filter(item => item !== op) : [...current, op]);
+  }
+  async function manageGrant(revoke: boolean) {
+    if (grantBusy || !grantConfirmed || !status?.canApprove || !status.schemaReady) return;
+    const targetStoreId = grantStoreId.trim();
+    if (!targetStoreId) { setGrantError('Target Store UUID is required.'); return; }
+    if (revoke && !grantIdToRevoke.trim()) { setGrantError('Grant UUID to revoke is required.'); return; }
+    const hours = Number(grantHours);
+    if (!revoke && (!grantReviewId.trim() || !grantOps.length || !Number.isFinite(hours) || hours <= 0 || hours > 720)) {
+      setGrantError('Review UUID, at least one scope, and duration between 1 and 720 hours are required.');
+      return;
+    }
+    const version = generation.current; setGrantBusy(true); setGrantError(''); setGrantMessage('');
+    try {
+      const response = await api<{ activation?: { grantId?: string; id?: string; mode?: string; expiresAt?: string } }>(
+        revoke ? '/api/admin/payment-activations/revoke' : '/api/admin/payment-activations',
+        {
+          method: 'POST', csrf,
+          body: revoke
+            ? { storeId: targetStoreId, grantId: grantIdToRevoke.trim() }
+            : {
+              storeId: targetStoreId, reviewId: grantReviewId.trim(), mode: grantMode, operations: grantOps,
+              maxGrossMinor: grantMaxGross.trim(), maxPayments: Number(grantMaxPayments),
+              expiresAt: new Date(Date.now() + Math.round(hours * 3600000)).toISOString(),
+              approvalReference: grantRef.trim(), confirmed: true,
+            },
+        },
+      );
+      if (version !== generation.current) return;
+      setGrantConfirmed(false);
+      const createdId = response?.activation?.grantId ?? response?.activation?.id ?? '';
+      if (revoke) {
+        setGrantMessage(`Payment activation grant ${grantIdToRevoke.trim()} revoked.`);
+        setGrantIdToRevoke('');
+      } else {
+        if (createdId) setGrantIdToRevoke(createdId);
+        setGrantMessage(createdId
+          ? `Payment activation grant ${createdId} issued (${grantMode}).`
+          : `Payment activation grant issued (${grantMode}).`);
+      }
+      if (targetStoreId === storeId) {
+        const next = await api<Status>(storePath(storeId, 'shopper-checkout'));
+        if (version === generation.current) applyStatus(next);
+      }
+    } catch (err) { if (version === generation.current) setGrantError(describeError(err)); }
+    finally { if (version === generation.current) setGrantBusy(false); }
   }
   const reviewApproved = status?.review !== null && status?.review !== undefined && status.reviewCurrent === true;
   const activation = status?.activation;
@@ -112,6 +175,27 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
         <Field label="Reviewed shipping version"><input inputMode="numeric" value={shippingVersion} onChange={event => setShippingVersion(event.target.value)} /></Field>
         <label><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /> I reviewed the native catalog, product tax classification and shipping configuration.</label>
         <div className="row wrap"><button className="button primary" disabled={busy || !confirmed || !status.schemaReady} onClick={() => { void save(); }}>Approve exact review</button><button className="button" disabled={busy || !confirmed || !status.schemaReady} onClick={() => { void save(true); }}>Revoke review</button></div>
+        <section aria-label="Owner payment activation grants" className="stack">
+          <h3>Owner payment activation grants</h3>
+          <p>Issue or revoke bounded payment activation grants for any exact reviewed store. Never activates global payments or creates a charge.</p>
+          {grantError && <Notice error>{grantError}</Notice>}{grantMessage && <Notice>{grantMessage}</Notice>}
+          <Field label="Grant target Store UUID"><input value={grantStoreId} onChange={event => setGrantStoreId(event.target.value)} autoComplete="off" /></Field>
+          <Field label="Grant Review UUID"><input value={grantReviewId} onChange={event => setGrantReviewId(event.target.value)} autoComplete="off" /></Field>
+          <Field label="Grant mode"><select value={grantMode} onChange={event => setGrantMode(event.target.value === 'live' ? 'live' : 'verification')}><option value="verification">Controlled verification</option><option value="live">Approved live scope</option></select></Field>
+          <div className="row wrap" role="group" aria-label="Grant scopes">
+            {activationFeatures.map(feature => <label key={feature.scope}><input type="checkbox" checked={grantOps.includes(feature.scope)} onChange={() => toggleGrantOp(feature.scope)} /> {feature.scope}</label>)}
+          </div>
+          <Field label="Max gross (cents)"><input inputMode="numeric" value={grantMaxGross} onChange={event => setGrantMaxGross(event.target.value)} /></Field>
+          <Field label="Max payment submissions"><input inputMode="numeric" value={grantMaxPayments} onChange={event => setGrantMaxPayments(event.target.value)} /></Field>
+          <Field label="Duration (hours)"><input inputMode="numeric" value={grantHours} onChange={event => setGrantHours(event.target.value)} /></Field>
+          <Field label="Approval reference"><input value={grantRef} onChange={event => setGrantRef(event.target.value)} autoComplete="off" /></Field>
+          <Field label="Grant UUID to revoke"><input value={grantIdToRevoke} onChange={event => setGrantIdToRevoke(event.target.value)} placeholder="Existing grant UUID" autoComplete="off" /></Field>
+          <label><input type="checkbox" checked={grantConfirmed} onChange={event => setGrantConfirmed(event.target.checked)} /> I authorize issuing or revoking this bounded payment activation grant.</label>
+          <div className="row wrap">
+            <button className="button primary" disabled={grantBusy || !grantConfirmed || !status.schemaReady} onClick={() => { void manageGrant(false); }}>Issue payment grant</button>
+            <button className="button" disabled={grantBusy || !grantConfirmed || !status.schemaReady} onClick={() => { void manageGrant(true); }}>Revoke payment grant</button>
+          </div>
+        </section>
       </> : <p>Mulch must review this store’s catalog, shipping and payment setup before activation. <a href={`mailto:main@mulchcheckout.com?subject=${encodeURIComponent(`Checkout review for ${shopDomain || storeId}`)}`}>Contact Mulch for store review</a>.</p>}
     </>}
   </Panel>;

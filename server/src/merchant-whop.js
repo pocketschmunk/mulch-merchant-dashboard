@@ -169,12 +169,17 @@ export function merchantEvidence(account, profiles, binding) {
     && controls.restricted_payment_methods.every(method => typeof method === 'string' && method.length <= 100);
   const morPresent = Object.hasOwn(account, 'merchant_of_record') && [null, 'whop', 'account', 'pending'].includes(account.merchant_of_record);
   const tax = account.tax && typeof account.tax === 'object' && !Array.isArray(account.tax) ? account.tax : null;
-  const taxRemitterPresent = Boolean(tax && Object.hasOwn(tax, 'remitted_by') && (tax.remitted_by === null || TAX_REMITTERS.has(tax.remitted_by)));
-  const taxRemittedBy = taxRemitterPresent && TAX_REMITTERS.has(tax.remitted_by) ? tax.remitted_by : null;
-  const taxPriceBehavior = tax && TAX_TYPES.has(tax.price_behavior) ? tax.price_behavior : null;
-  const taxStatesCount = tax && bounded(tax.collection_enabled_states, 60)
-    && tax.collection_enabled_states.every(code => typeof code === 'string' && US_STATES.has(code))
-    ? tax.collection_enabled_states.length : 0;
+  const rawRemitter = Object.hasOwn(account, 'tax_remitted_by') ? account.tax_remitted_by
+    : tax && Object.hasOwn(tax, 'remitted_by') ? tax.remitted_by : undefined;
+  const taxRemitterPresent = rawRemitter === null || TAX_REMITTERS.has(rawRemitter);
+  const taxRemittedBy = TAX_REMITTERS.has(rawRemitter) ? rawRemitter : null;
+  const rawTaxType = Object.hasOwn(account, 'tax_type') ? account.tax_type : tax?.price_behavior;
+  const taxPriceBehavior = TAX_TYPES.has(rawTaxType) ? rawTaxType : null;
+  const rawTaxStates = Object.hasOwn(account, 'tax_collection_enabled_states')
+    ? account.tax_collection_enabled_states : tax?.collection_enabled_states;
+  const taxStatesCount = bounded(rawTaxStates, 60)
+    && rawTaxStates.every(code => typeof code === 'string' && US_STATES.has(code))
+    ? rawTaxStates.length : 0;
   return { version: 1, verifications_complete: true, identity_approved: identityApproved, registered_country_verified: countryVerified,
     account_active: account.status === 'active', account_country_matches: country(account.country) === binding.country,
     verification_approved: account.status === 'active' && identityApproved && countryVerified,

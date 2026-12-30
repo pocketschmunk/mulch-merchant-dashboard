@@ -259,4 +259,12 @@ test('merchantTaxUpdateBody allowlists only safe tax fields and updateTax pins P
   assert.equal(ev.tax_price_behavior, 'exclusive');
   assert.equal(ev.tax_collection_states_count, 0);
   assert.doesNotMatch(JSON.stringify(ev), /PRIVATE_EIN/);
+
+  const evTop = merchantEvidence({ ...account(b), tax_remitted_by: 'none', tax_type: 'exclusive',
+    tax_collection_enabled_states: ['CA', 'TX'], tax_identifiers: [{ id: 'PRIVATE_EIN_99999' }] }, [profile(b)], b);
+  assert.equal(evTop.tax_remitted_by_present, true);
+  assert.equal(evTop.tax_remitted_by, 'none');
+  assert.equal(evTop.tax_price_behavior, 'exclusive');
+  assert.equal(evTop.tax_collection_states_count, 2);
+  assert.doesNotMatch(JSON.stringify(evTop), /PRIVATE_EIN/);
 });

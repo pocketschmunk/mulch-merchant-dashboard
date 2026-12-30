@@ -4,6 +4,7 @@ const ACCOUNT = /^biz_[A-Za-z0-9]+$/;
 const QUOTE = /^pq_[A-Za-z0-9]+$/;
 const PAYMENT = /^pay_[A-Za-z0-9]+$/;
 const STATES = new Set(['draft','open','authorized','paid','pending','uncollectible','unresolved','void']);
+const TERMINAL_FAILED_SUBSTATUSES = new Set(['failed','blocked','canceled','price_too_low','uncollectible']);
 
 /** Whop-only adapter over the existing native transport (including bridge guards).
  * No SDK calls, provider registry, alternative route or fallback live here.
@@ -91,10 +92,15 @@ export class WhopPaymentAdapter {
     }
     // Native paid + paid_at proves collection, not an authorization hold.
     const captured = payment.status === 'paid' && paid;
-    const state = ['paid','void','uncollectible'].includes(payment.status) ? payment.status : 'pending';
+    const terminalSubstatus = !paid && typeof payment.substatus === 'string' && TERMINAL_FAILED_SUBSTATUSES.has(payment.substatus)
+      ? payment.substatus : null;
+    const state = ['paid','void','uncollectible'].includes(payment.status)
+      ? payment.status
+      : terminalSubstatus ? 'failed' : 'pending';
     return {id:payment.id,accountId:payment.account_id,quoteId:payment.quote_id,
       attemptId:payment.metadata?.mulch_attempt_id,storeId:payment.metadata?.mulch_store_id,
       state,paid,captured,
+      ...(terminalSubstatus ? {failureCode:`provider_${terminalSubstatus}`} : {}),
       grossMinor:captured ? moneyMinor(payment.amount_charged).toString() : null,
       taxMinor:captured ? (payment.tax_amount === null ? '0' : moneyMinor(payment.tax_amount).toString()) : null,
       refundedMinor:captured && payment.presentment_refunded_amount !== null && payment.presentment_refunded_amount !== undefined

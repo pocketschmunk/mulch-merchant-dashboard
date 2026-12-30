@@ -102,7 +102,7 @@ export class FeeEngine {
   }
 
   validatePaymentState(payment) {
-    if (!['pending','paid','void','uncollectible'].includes(payment.state)
+    if (!['pending','paid','void','uncollectible','failed'].includes(payment.state)
       || typeof payment.paid !== 'boolean' || typeof payment.captured !== 'boolean'
       || (payment.captured && (!payment.paid || payment.state !== 'paid'))) {
       throw new FeeError('invalid_payment_response', 'Provider payment collection state is invalid.', 502);
@@ -124,8 +124,10 @@ export class FeeEngine {
     const payment = await this.adapter.payment(attempt.payment_id);
     if (!this.matchesPayment(payment,attempt,store)) return this.incident(attempt,'provider_identity_mismatch');
     this.validatePaymentState(payment);
-    if (['void','uncollectible'].includes(payment.state) && !payment.paid && !payment.captured) {
-      return publicAttempt(await this.repository.fail(attemptId,`provider_${payment.state}`,true));
+    if (['void','uncollectible','failed'].includes(payment.state) && !payment.paid && !payment.captured) {
+      const issue = typeof payment.failureCode === 'string' && /^[a-z0-9_]{1,64}$/.test(payment.failureCode)
+        ? payment.failureCode : `provider_${payment.state}`;
+      return publicAttempt(await this.repository.fail(attemptId,issue,true));
     }
     if (payment.state !== 'paid' || !payment.paid || !payment.captured) return publicAttempt(attempt);
     minor(payment.grossMinor,'captured gross'); minor(payment.taxMinor,'captured tax');

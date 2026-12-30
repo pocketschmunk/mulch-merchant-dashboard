@@ -104,7 +104,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState('');
   const [billing, setBilling] = useState<ShopperBilling>(() => ({ email: '', name: '', address: blankAddress() }));
   const [shipping, setShipping] = useState<ShopperAddress>(blankAddress), [sameAddress, setSameAddress] = useState(true), [discount, setDiscount] = useState('');
-  const [cardComplete, setCardComplete] = useState(false), [elementsReady, setElementsReady] = useState(false), [cardError, setCardError] = useState(false);
+  const [cardComplete, setCardComplete] = useState(false), [cardDirty, setCardDirty] = useState(false), [elementsReady, setElementsReady] = useState(false), [cardError, setCardError] = useState(false);
   const [attempted, setAttempted] = useState(false), [creationAttempted, setCreationAttempted] = useState(false), [now, setNow] = useState(Date.now);
   const scope = useRef<AbortController | null>(null), card = useRef<ShopperCard | null>(null), payStarted = useRef(false), createStarted = useRef(false);
   const cardNode = useRef<HTMLDivElement>(null), brandingNode = useRef<HTMLDivElement>(null);
@@ -128,7 +128,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
     setBilling({ email: '', name: '', address: blankAddress() }); setShipping(blankAddress()); setSameAddress(true); setDiscount('');
     payStarted.current = false; createStarted.current = false; setAttempted(false); setCreationAttempted(false);
     handledSecrets.current = new Set(); actionScope.current = null; readScope.current = null; paidCheckout.current = null; sessionRef.current = null;
-    setCardComplete(false); setElementsReady(false); setCardError(false);
+    setCardComplete(false); setCardDirty(false); setElementsReady(false); setCardError(false);
     const hashIndex = location.indexOf('#'), path = hashIndex < 0 ? location : location.slice(0, hashIndex), fragment = hashIndex < 0 ? '' : location.slice(hashIndex);
     const route = parseShopperRoute(path), api = apiRef.current;
     async function initialize() {
@@ -201,7 +201,9 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
       if (paidCheckout.current === current.checkout.id) return;
       if (result.status === 'succeeded') paidCheckout.current = result.checkout.id;
       setSession(previous => previous && previous.checkout.id === current.checkout.id ? { ...previous, checkout: result.checkout } : previous);
-      setLedgerStatus(result.status); setMessage(result.message || ''); setError('');
+      setLedgerStatus(result.status); setMessage(result.message || '');
+      if (result.status === 'failed') setError(result.message || 'Your card was declined or could not be charged. No order was created.');
+      else setError('');
       if (result.status === 'pending' && result.clientSecret) void nextAction(result, signal);
     } catch { if (!signal.aborted) setMessage('The ledger is temporarily unavailable. Keep this URL and check the same payment later; do not pay again.'); }
     finally { if (readScope.current === signal) readScope.current = null; }
@@ -221,10 +223,16 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
     if (!session?.billing || ledgerStatus !== 'prepared' || expired || cardError || !cardNode.current || !brandingNode.current || !scope.current) return;
     const controller = new AbortController(), parentSignal = scope.current.signal;
     const abort = () => controller.abort(); parentSignal.addEventListener('abort', abort, { once: true });
-    setCardComplete(false); setElementsReady(false);
+    setCardComplete(false); setCardDirty(false); setElementsReady(false);
     let mounted: ShopperCard | null = null;
     void mountShopperCard(session.checkout, session.checkoutUrl, { card: cardNode.current, branding: brandingNode.current }, {
-      onComplete: setCardComplete, onReady: () => setElementsReady(true), onError: () => { setCardError(true); setElementsReady(false); setError('Secure card fields are unavailable. No native checkout fallback is enabled. Please contact the merchant.'); }
+      onComplete: complete => {
+        setCardDirty(true);
+        setCardComplete(complete);
+        if (complete) setError(previous => previous === 'Please enter a valid card number, future expiration date, and security code before paying.' ? '' : previous);
+      },
+      onReady: () => setElementsReady(true),
+      onError: () => { setCardError(true); setElementsReady(false); setError('Secure card fields are unavailable. No native checkout fallback is enabled. Please contact the merchant.'); }
     }, controller.signal).then(next => { if (controller.signal.aborted) next.destroy(); else { mounted = next; card.current = next; } }).catch(() => {
       if (!controller.signal.aborted) { setCardError(true); setElementsReady(false); setError('Secure card fields could not load. Please contact the merchant.'); }
     });
@@ -252,7 +260,12 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
   }
   async function pay() {
     const current = sessionRef.current, api = apiRef.current, controller = scope.current, mounted = card.current;
-    if (!current?.billing || !api || !controller || !mounted || payStarted.current || ledgerStatus !== 'prepared' || expired || !cardComplete || !elementsReady || cardError) return;
+    if (!current?.billing || !api || !controller || !mounted || payStarted.current || ledgerStatus !== 'prepared' || expired || !elementsReady || cardError) return;
+    if (!cardComplete) {
+      setCardDirty(true);
+      setError('Please enter a valid card number, future expiration date, and security code before paying.');
+      return;
+    }
     payStarted.current = true; setAttempted(true); setBusy(true); setError('');
     let keepCardMounted = false;
     try {
@@ -312,7 +325,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
         {session && <>{ledgerStatus === 'succeeded' && <div className="shopper-success-banner" role="status"><span className="shopper-success-icon" aria-hidden="true">✓</span><div><strong>Payment verified</strong><p>Your {money(session.checkout.grossMinor)} USD payment is confirmed in the verified ledger.</p></div></div>}<div className="shopper-section-head"><div><span className="eyebrow">PAYMENT STATUS</span><h2>{ledgerStatus === 'succeeded' ? 'Payment verified' : ledgerStatus === 'failed' ? 'Payment declined' : ledgerStatus === 'prepared' ? 'Card payment' : 'Verification in progress'}</h2></div><Badge tone={statusTone}>{ledgerStatus || 'unknown'}</Badge></div><Notice error={ledgerStatus === 'failed'}>{shopperStatusCopy(ledgerStatus || 'unknown')}</Notice>{message && <p className="fine-print" role="status">{message}</p>}
           {ledgerStatus === 'prepared' && !session.billing && <Notice error>Original billing details are no longer in memory. For your safety this prepared checkout cannot be charged after refresh. Contact the merchant to restart with the original cart and address; do not enter changed billing details here.</Notice>}
           {expired && ledgerStatus === 'prepared' && <Notice error>This checkout has expired. No new payment can be started here. Contact the merchant.</Notice>}
-          {showCard && <><div className="shopper-frozen"><strong>{session.billing!.name}</strong><span>{session.billing!.email}</span><small>Billing location and shipping are fixed to the verified checkout. To change them, contact the merchant before paying.</small></div><div className="shopper-sdk-box"><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={brandingNode} /></div><button className="button primary shopper-pay" onClick={() => void pay()} disabled={busy || attempted || !cardComplete || !elementsReady || cardError}>{busy ? 'Checking payment…' : attempted ? 'Payment submitted — checking ledger' : `Pay ${money(session.checkout.grossMinor)} USD`}</button></>}
+          {showCard && <><div className="shopper-frozen"><strong>{session.billing!.name}</strong><span>{session.billing!.email}</span><small>Billing location and shipping are fixed to the verified checkout. To change them, contact the merchant before paying.</small></div><div className="shopper-sdk-box"><div className="shopper-card" ref={cardNode} aria-label="Secure card details" /><div className="shopper-branding" ref={brandingNode} /></div>{elementsReady && cardDirty && !cardComplete && !attempted && !error && <Notice error>Please enter a valid card number, future expiration date, and security code before paying.</Notice>}<button className="button primary shopper-pay" onClick={() => void pay()} disabled={busy || attempted || !elementsReady || cardError}>{busy ? 'Checking payment…' : attempted ? 'Payment submitted — checking ledger' : `Pay ${money(session.checkout.grossMinor)} USD`}</button></>}
           {attempted && ledgerStatus === 'prepared' && <p className="fine-print">A payment request was attempted. It will not be repeated. The same checkout ledger is being checked.</p>}
           {ledgerStatus !== 'succeeded' && <button className="button shopper-status-button" disabled={busy} onClick={() => { const signal = scope.current?.signal; if (signal) void readLedger(signal); }}>Check this checkout’s status</button>}
           <p className="fine-print">Keep this checkout URL to check status. A bank redirect or card verification is not proof of payment. Order synchronization and fulfillment are separate merchant operations.</p>

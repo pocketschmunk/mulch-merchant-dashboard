@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Badge, Brand, Loading, Notice, money } from '../components/UI';
-import { continueShopperPayment, createShopperApi } from '../lib/shopper-checkout';
+import { continueShopperPayment, createShopperApi, preloadShopperSdk } from '../lib/shopper-checkout';
 import type { ShopperCard, ShopperCheckout } from '../lib/shopper-checkout';
 import { createEnrollmentApi, enrollmentCapability, enrollmentOfferCheckoutRequired, enrollmentRequestId, mountSubscriptionSetup, parseEnrollmentRoute, setupFailureMessage } from '../lib/customer-subscription-enrollment';
 import type { EnrollmentSession, EnrollmentTerms, SetupState, SubscriptionState } from '../lib/customer-subscription-enrollment';
@@ -63,7 +63,8 @@ export function CustomerSubscriptionEnrollment(){
     const next=await api.current.setup(setupId.current,signal);if(signal.aborted)return;setSetup(next);
     if(next.status==='requires_action'&&next.clientSecret&&!handled.current.has(next.clientSecret)){handled.current.add(next.clientSecret);await continueShopperPayment(next.clientSecret,signal);}
   }
-  useEffect(()=>{if(!setupId.current||!setup||setup.canCheckStatus===false||!['submitting','processing','requires_action'].includes(setup.status)||!scope.current)return;const signal=scope.current.signal;const timer=setTimeout(()=>{void readSetup(signal).catch(()=>{if(!signal.aborted)setError(problem);});},3000);return()=>clearTimeout(timer);},[setup]);
+  useEffect(()=>{preloadShopperSdk();},[]);
+  useEffect(()=>{if(!setupId.current||!setup||setup.canCheckStatus===false||!['submitting','processing','requires_action'].includes(setup.status)||!scope.current)return;const signal=scope.current.signal;const timer=setTimeout(()=>{void readSetup(signal).catch(()=>{if(!signal.aborted)setError(problem);});},1500);return()=>clearTimeout(timer);},[setup]);
   // A started save must keep its secure SDK and DOM alive until the existing confirmation settles.
   const showSetupCard=(!checkoutExpired||setupPending)&&!subscription&&!setup&&accepted&&future&&(!setupStarted||setupPending);
   const showFirstPayment=!checkoutExpired&&subscription?.state==='enrolled'&&terms?.trialDays===0&&checkout?.status==='prepared'&&!paymentStarted;

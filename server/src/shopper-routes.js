@@ -22,7 +22,11 @@ export function shopperResult(value, row) {
   if (!status) fail('shopper_status_invalid', 'The payment state could not be verified. Do not submit another payment.', 503);
   return { checkout: shopperSummary(value, row), status,
     ...(value.action?.clientSecret ? { clientSecret: value.action.clientSecret } : {}),
-    ...(value.status === 'expired' ? { message: 'This checkout expired. No new payment was submitted.' } : {}) };
+    ...(value.status === 'expired'
+      ? { message: 'This checkout expired. No new payment was submitted.' }
+      : status === 'failed'
+        ? { message: 'Your card was declined or could not be charged. No order was created.' }
+        : {}) };
 }
 export function createShopperRoutes({ checkout, env }) {
   return async function route(req, res, url) {

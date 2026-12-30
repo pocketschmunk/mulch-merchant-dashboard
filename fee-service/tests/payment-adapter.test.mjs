@@ -437,3 +437,21 @@ test('Whop adapter composes the exact guarded native quote/POST transport withou
   assert.deepEqual(sequence,['before-quote','after-quote','before-quote','after-quote','immediately-before-post']);
   assert.equal(native.chargeCount,1);
 });
+for (const substatus of ['blocked','failed','canceled','price_too_low','uncollectible']) {
+  test(`native Whop open payment with terminal substatus ${substatus} fails attempt and releases store lock`,async () => {
+    const f = whop(); f.provider.pending = true; const result = await f.charge();
+    assert.equal(result.status,'pending'); assert.equal(f.repository.store.pending_attempt_id,result.id);
+    const p = f.provider.payments.get(result.payment_id); p.status = 'open'; p.substatus = substatus; p.paid_at = null;
+    const final = await f.service.reconcile(result.id);
+    assert.equal(final.status,'failed'); assert.equal(final.issue,`provider_${substatus}`);
+    assert.equal(f.repository.captureCount,0); assert.equal(f.repository.store.pending_attempt_id,null);
+  });
+}
+test('native Whop paid payment with paid_at is never falsely failed by substatus',async () => {
+  const f = whop(); f.provider.pending = true; const result = await f.charge();
+  const p = f.provider.payments.get(result.payment_id);
+  p.status = 'paid'; p.substatus = 'failed'; p.paid_at = new Date().toISOString();
+  const final = await f.service.reconcile(result.id);
+  assert.equal(final.status,'succeeded'); assert.equal(f.repository.captureCount,1);
+  assert.equal(f.repository.store.pending_attempt_id,null);
+});

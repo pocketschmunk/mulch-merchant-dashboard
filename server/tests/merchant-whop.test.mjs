@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, randomBytes } from 'node:crypto';
-import { merchantWhopConfiguration, merchantCreateBody, validateMerchantRoot, validateMerchantAccount,
+import { merchantWhopConfiguration, merchantCreateBody, merchantTaxUpdateBody, validateMerchantRoot, validateMerchantAccount,
   merchantEvidence, merchantWhopLink, createMerchantWhop, MERCHANT_WHOP_PARENT, MERCHANT_WHOP_BASE } from '../src/merchant-whop.js';
 import { createMerchantOnboarding } from '../src/merchant-onboarding.js';
 
@@ -218,4 +218,45 @@ test('enabled but missing schema gives honest configured/readyfalse status and f
   const view = await service.status(row); assert.equal(view.configured, true); assert.equal(view.ready, false); assert.equal(view.state, 'unconfigured');
   await assert.rejects(service.connection({}, row, 'connect'), { code: 'merchant_whop_schema_unavailable', status: 503 });
   await assert.rejects(service.callback({}, row, { state: randomBytes(32).toString('base64url') }), { status: 503 });
+});
+
+test('merchantTaxUpdateBody allowlists only safe tax fields and updateTax pins PATCH 2026-12-01', async () => {
+  assert.deepEqual(merchantTaxUpdateBody({ tax_remitted_by: 'whop' }), { tax_remitted_by: 'whop' });
+  assert.deepEqual(merchantTaxUpdateBody({
+    tax_remitted_by: 'self', tax_type: 'exclusive', tax_collection_enabled_states: ['TX', 'CA'],
+    business_address: { country: 'US', line1: ' 100 Main St ', city: 'Austin', state: 'TX', postal_code: '78701' },
+  }), {
+    tax_remitted_by: 'self', tax_type: 'exclusive', tax_collection_enabled_states: ['CA', 'TX'],
+    business_address: { country: 'US', line1: '100 Main St', city: 'Austin', state: 'TX', postal_code: '78701' },
+  });
+  for (const invalid of [
+    null, {}, { tax_remitted_by: 'other' }, { tax_remitted_by: 'whop', external_id: 'mulch-store:hijack' },
+    { tax_remitted_by: 'whop', tax_collection_enabled_states: ['CA'] },
+    { tax_remitted_by: 'whop', business_address: { country: 'US', line1: '100 Main St' } },
+    { tax_remitted_by: 'self', tax_collection_enabled_states: [] },
+    { tax_remitted_by: 'self', tax_collection_enabled_states: ['CA', 'CA'] },
+    { tax_remitted_by: 'self', tax_collection_enabled_states: ['XX'] },
+    { tax_remitted_by: 'self', business_address: { country: 'us', line1: '100 Main St' } },
+    { tax_remitted_by: 'whop', tax_type: 'bogus' },
+  ]) assert.throws(() => merchantTaxUpdateBody(invalid), { code: 'invalid_input' });
+
+  const b = binding(), calls = [];
+  const adapter = createMerchantWhop(merchantWhopConfiguration(env()), async (url, options) => {
+    calls.push({ url, ...options });
+    return json({ ...account(b), status: null, tax: { remitted_by: 'whop', price_behavior: 'exclusive', collection_enabled_states: ['CA', 'TX'] } });
+  });
+  await adapter.updateTax(b, { tax_remitted_by: 'whop' }, deadline());
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'PATCH');
+  assert.equal(calls[0].url, `${MERCHANT_WHOP_BASE}/accounts/${b.account_id}`);
+  assert.equal(calls[0].headers['Api-Version-Date'], '2026-12-01');
+  assert.deepEqual(JSON.parse(calls[0].body), { tax_remitted_by: 'whop' });
+
+  const ev = merchantEvidence({ ...account(b), tax: { remitted_by: 'none', price_behavior: 'exclusive',
+    collection_enabled_states: [], identifiers: [{ id: 'PRIVATE_EIN_12345' }] } }, [profile(b)], b);
+  assert.equal(ev.tax_remitted_by_present, true);
+  assert.equal(ev.tax_remitted_by, 'none');
+  assert.equal(ev.tax_price_behavior, 'exclusive');
+  assert.equal(ev.tax_collection_states_count, 0);
+  assert.doesNotMatch(JSON.stringify(ev), /PRIVATE_EIN/);
 });

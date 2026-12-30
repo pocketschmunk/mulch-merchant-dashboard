@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { Requester } from '../src/lib/api';
 import {
   canConnectMerchantPayments, isCurrentMerchantPaymentOperation, loadMerchantPayments, merchantCountryCodes,
-  merchantVerificationFresh, requestMerchantPaymentAction, safeMerchantWhopUrl,
+  merchantVerificationFresh, configureMerchantPaymentTax, requestMerchantPaymentAction, safeMerchantWhopUrl,
 } from '../src/lib/merchant-payments';
 import type { MerchantPaymentScope, MerchantPaymentsStatus } from '../src/lib/merchant-payments';
 import { MerchantPaymentsPanel } from '../src/pages/MerchantPayments';
@@ -112,4 +112,17 @@ test('source follows the same-tab path only after both operation and strict Whop
   assert.match(source, /await onChanged\(\);\s*if \(!current\(scope\)\) return;/);
   assert.match(source, /window.location.assign\(safe\)/);
   assert.doesNotMatch(source, /window.open|localStorage|sessionStorage|document.cookie|URLSearchParams/);
+});
+
+test('tax remittance state renders clearly and configureMerchantPaymentTax posts with CSRF', async () => {
+  const offHtml = render({ ...status, accountCreated: true, state: 'verified', verificationApproved: true, taxRemittedBy: 'none' });
+  assert.match(offHtml, /Not configured \(quotes \$0\.00\)/);
+  assert.match(offHtml, /Enable Whop tax collection/);
+  const onHtml = render({ ...status, accountCreated: true, state: 'verified', verificationApproved: true, taxRemittedBy: 'whop' });
+  assert.match(onHtml, /Whop collects and remits/);
+  assert.doesNotMatch(onHtml, /Enable Whop tax collection/);
+  const calls: { path: string; options: unknown }[] = [];
+  const api: Requester = async <T,>(path: string, options?: unknown) => { calls.push({ path, options }); return status as T; };
+  await configureMerchantPaymentTax(api, scope, 'whop');
+  assert.deepEqual(calls, [{ path: '/api/stores/fixture-store/merchant-onboarding/tax', options: { method: 'POST', csrf: 'FIXTURE_CSRF', body: { taxRemittedBy: 'whop' } } }]);
 });

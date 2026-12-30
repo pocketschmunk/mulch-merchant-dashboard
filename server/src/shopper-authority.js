@@ -23,7 +23,7 @@ function sameStore(row, original) {
   if (row.consent !== true) fail('consent_required', 'Current store policy consent is required for checkout.', 409);
 }
 function sameBinding(a, b) {
-  for (const key of ['storeId', 'ownerId', 'shopDomain', 'shopId', 'parentAccountId', 'accountId', 'email', 'registeredCountry']) {
+  for (const key of ['storeId', 'ownerId', 'shopDomain', 'shopId', 'parentAccountId', 'accountId', 'email', 'registeredCountry', 'taxRemittedBy']) {
     if (a?.[key] !== b?.[key]) changed();
   }
 }

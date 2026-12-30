@@ -64,6 +64,9 @@ export function createShopperReview({ pool, authority, provider, env = {} }) {
     const clean = structuredClone(input); clean.allowedVariants.sort(); clean.expiresAt = new Date(input.expiresAt).toISOString();
     return authority.withStore(clean.storeId, async context => {
       const { row, native, binding } = context;
+      if (binding.taxRemittedBy === 'none') {
+        fail('shopper_tax_remitter_required', 'Configure Whop tax calculation (whop or self) on this store Whop account before approving checkout.', 409);
+      }
       const data = await native.read(SHOPPER_CART_QUERY, { ids: clean.allowedVariants });
       if (data?.shop?.id !== binding.shopId || data.shop.myshopifyDomain !== binding.shopDomain || data.shop.currencyCode !== 'USD'
         || typeof data.shop.taxesIncluded !== 'boolean' || typeof data.shop.taxShipping !== 'boolean'
@@ -88,6 +91,9 @@ export function createShopperReview({ pool, authority, provider, env = {} }) {
         await client.query('SELECT id FROM mulch_app_stores WHERE id=$1 FOR UPDATE', [row.id]);
         const fresh = await context.assertCurrent();
         if (fresh.binding.accountId !== binding.accountId || native.deadline <= Date.now() || Date.parse(clean.expiresAt) <= Date.now()) required();
+        if (fresh.binding.taxRemittedBy === 'none') {
+          fail('shopper_tax_remitter_required', 'Configure Whop tax calculation (whop or self) on this store Whop account before approving checkout.', 409);
+        }
         const admin = await client.query("SELECT id FROM mulch_users WHERE id=$1 AND email=$2 AND auth_provider='email' AND email_verified_at IS NOT NULL FOR SHARE", [OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL]);
         if (admin.rows.length !== 1) fail('shopper_review_admin_required', 'The verified owner administrator approval expired before publication.', 403);
         const pinned = (await client.query("SELECT * FROM mulch_app_resources WHERE id=$1 AND store_id=$2 AND kind='shipping' FOR SHARE", [shipping.id, row.id])).rows[0];

@@ -2,6 +2,7 @@ import type { Requester } from './api';
 import { storePath } from './api';
 
 export type MerchantPaymentAction = 'connect' | 'refresh' | 'payouts';
+export type MerchantTaxRemittedBy = 'whop' | 'self' | 'none';
 export interface MerchantPaymentsStatus {
   environment: 'production';
   configured: boolean;
@@ -10,6 +11,7 @@ export interface MerchantPaymentsStatus {
   state: 'unconfigured' | 'unconnected' | 'provisioning' | 'verification_pending' | 'verified' | 'stale' | 'blocked';
   verificationApproved: boolean;
   registeredCountry?: string;
+  taxRemittedBy?: MerchantTaxRemittedBy | null;
   checkedAt: string | null;
   requiredActions: string[];
   readyForPayments: false;
@@ -74,5 +76,13 @@ export function requestMerchantPaymentAction(
   }
   return api<MerchantPaymentsStatus>(storePath(scope.storeId, 'connections/payments'), {
     method: 'POST', csrf: scope.csrf, body: { action, ...(action === 'connect' ? { country } : {}) },
+  });
+}
+export function configureMerchantPaymentTax(
+  api: Requester, scope: MerchantPaymentScope, taxRemittedBy: MerchantTaxRemittedBy,
+): Promise<MerchantPaymentsStatus> {
+  if (!['whop', 'self', 'none'].includes(taxRemittedBy)) throw new Error('Unsupported Whop tax remittance mode.');
+  return api<MerchantPaymentsStatus>(storePath(scope.storeId, 'merchant-onboarding/tax'), {
+    method: 'POST', csrf: scope.csrf, body: { taxRemittedBy },
   });
 }

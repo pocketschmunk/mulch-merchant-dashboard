@@ -2,7 +2,7 @@ import { isComplimentaryStore } from './complimentary-access.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { AppError, fail, uuid } from './security.js';
-import { merchantWhopConfiguration, createMerchantWhop, merchantCreateBody, merchantEvidence,
+import { merchantWhopConfiguration, createMerchantWhop, merchantCreateBody, merchantTaxUpdateBody, merchantEvidence,
   validateMerchantRoot, validateMerchantAccount, merchantWhopLink, MERCHANT_WHOP_PARENT } from './merchant-whop.js';
 import { OWNER_ADMIN_USER_ID, OWNER_ADMIN_EMAIL } from './owner-admin.js';
 import { NATIVE_CHECKOUT_AUTHORITY_MS } from './checkout-authority-policy.js';
@@ -60,11 +60,13 @@ function publicStatus(configured, ready, binding) {
   if (fresh && !blocked) {
     for (const item of evidence.required_actions || []) required.add(item.action);
     if (!approved) required.add('verify_identity');
+    if (evidence.tax_remitted_by_present && evidence.tax_remitted_by === 'none') required.add('configure_tax_remitter');
     if (!evidence.required_actions_present || !evidence.payment_controls_present || !evidence.merchant_of_record_present
       || evidence.card_capability === 'unknown') required.add('provider_evidence_unavailable');
   } else if (binding?.account_id && ready && !blocked) required.add('refresh_evidence');
   return { environment: 'production', configured, ready, accountCreated: Boolean(binding?.account_id), state,
     verificationApproved: Boolean(approved), ...(binding ? { registeredCountry: binding.country } : {}),
+    ...(binding && fresh && !blocked && evidence.tax_remitted_by_present ? { taxRemittedBy: evidence.tax_remitted_by } : {}),
     checkedAt: Number.isFinite(checked) ? new Date(checked).toISOString() : null,
     requiredActions: [...required], readyForPayments: false, message: messages[state] };
 }
@@ -291,7 +293,8 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
       const expiresAt = Math.min(deadline, checkedAt + FRESH_MS); remaining(expiresAt);
       return Object.freeze({ storeId: current.id, ownerId: current.owner_id, shopDomain: saved.shop_domain,
         shopId: saved.shop_id, parentAccountId: saved.parent_account_id, accountId: saved.account_id,
-        email: saved.email, registeredCountry: saved.country, expiresAt });
+        email: saved.email, registeredCountry: saved.country,
+        ...(evidence.tax_remitted_by_present ? { taxRemittedBy: evidence.tax_remitted_by } : {}), expiresAt });
     } catch (error) {
       if (error instanceof AppError && ['shopper_binding_changed', 'shopper_owner_unverified', 'consent_required', 'shopper_authority_expired'].includes(error.code)) throw error;
       throw safeError(error);
@@ -349,6 +352,12 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
               }
               if (saved.account_id !== id) fail('merchant_whop_binding_changed', messages.blocked, 409);
               await check(client, session, row, deadline, saved, native);
+              // Whop initializes newly created connected subaccounts with tax_remitted_by='none'.
+              // Configure Whop-remitted tax immediately after binding so US quotes calculate tax.
+              if (typeof provider.updateTax === 'function') {
+                await provider.updateTax(saved, { tax_remitted_by: 'whop' }, deadline);
+                await check(client, session, row, deadline, saved, native);
+              }
             }
             await check(client, session, row, deadline, saved, native);
             const account = await provider.account(saved, deadline);
@@ -398,6 +407,60 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
       });
     } catch (error) { throw safeError(error); }
   }
+  async function configureTax(session, row, input) {
+    try {
+      await requireReady();
+      if (!input || typeof input !== 'object' || Object.getPrototypeOf(input) !== Object.prototype) {
+        fail('invalid_input', 'Provide a valid Whop tax remittance mode.');
+      }
+      const allowed = new Set(['taxRemittedBy', 'taxType', 'taxCollectionEnabledStates', 'businessAddress']);
+      for (const key of Object.keys(input)) if (!allowed.has(key)) fail('invalid_input', 'Provide only allowed Whop tax settings.');
+      const taxBody = merchantTaxUpdateBody({
+        tax_remitted_by: input.taxRemittedBy,
+        ...(input.taxType !== undefined ? { tax_type: input.taxType } : {}),
+        ...(input.taxCollectionEnabledStates !== undefined ? { tax_collection_enabled_states: input.taxCollectionEnabledStates } : {}),
+        ...(input.businessAddress !== undefined ? { business_address: input.businessAddress } : {}),
+      });
+      if (typeof provider.updateTax !== 'function') fail('merchant_whop_unconfigured', messages.unconfigured, 503);
+      return await locked(row, async client => {
+        let saved;
+        try {
+          const initial = await owned(session, row, client);
+          saved = await get(initial.current, client);
+          if (saved) assertBinding(saved, initial.current);
+          if (saved?.state === 'blocked') fail('merchant_whop_binding_blocked', messages.blocked, 409);
+          if (!saved?.account_id) fail('merchant_whop_not_connected', errors.merchant_whop_not_connected[1], 409);
+          if (typeof shopify?.withVerifiedOwnership !== 'function') fail('merchant_whop_native_required', errors.merchant_whop_native_required[1], 409);
+          return await shopify.withVerifiedOwnership(session, initial.current, async native => {
+            if (native?.shop !== initial.current.shop_domain || !/^gid:\/\/shopify\/Shop\/[0-9]+$/.test(native?.shopId || '')
+              || !Number.isFinite(native.deadline) || native.deadline <= Date.now()) fail('merchant_whop_native_required', errors.merchant_whop_native_required[1], 409);
+            const deadline = Math.min(native.deadline, Date.now() + 24000);
+            assertBinding(saved, initial.current, native);
+            await check(client, session, row, deadline, saved, native);
+            validateMerchantRoot(await provider.root(deadline));
+            await check(client, session, row, deadline, saved, native);
+            await provider.updateTax(saved, taxBody, deadline);
+            await check(client, session, row, deadline, saved, native);
+            const account = await provider.account(saved, deadline);
+            validateMerchantAccount(account, saved);
+            await check(client, session, row, deadline, saved, native);
+            const profiles = await provider.verifications(saved, deadline);
+            const evidence = merchantEvidence(account, profiles, saved);
+            await check(client, session, row, deadline, saved, native);
+            saved = await transaction(client, async () => {
+              const latest = await owned(session, row, client, true, false);
+              assertBinding(saved, latest.current, native); remaining(deadline);
+              const result = (await client.query(`UPDATE mulch_merchant_whop_accounts SET evidence=$2::jsonb,last_checked_at=clock_timestamp(),
+                issue_code=NULL,updated_at=clock_timestamp() WHERE store_id=$1 AND state='bound' RETURNING *`, [saved.store_id, JSON.stringify(evidence)])).rows[0];
+              await owned(session, row, client, true, false);
+              remaining(deadline); return result;
+            });
+            return publicStatus(true, true, saved);
+          });
+        } catch (error) { const safe = safeError(error); await invalidate(client, saved, safe); throw safe; }
+      });
+    } catch (error) { throw safeError(error); }
+  }
   async function callback(session, row, input) {
     try {
       await requireReady();
@@ -420,5 +483,5 @@ export function createMerchantOnboarding({ pool, env = {}, models, shopify, enti
       });
     } catch (error) { throw safeError(error); }
   }
-  return Object.freeze({ configured, status, connection, callback, paymentBinding, checkoutPaymentBinding });
+  return Object.freeze({ configured, status, connection, configureTax, callback, paymentBinding, checkoutPaymentBinding });
 }

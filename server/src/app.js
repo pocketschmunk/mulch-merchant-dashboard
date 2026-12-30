@@ -282,6 +282,12 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
           if (url.search) fail('invalid_input', 'Merchant onboarding status accepts no query parameters.');
           return send(res, 200, await merchantOnboarding.status(row));
         }
+        if (req.method === 'POST' && part === 'tax') {
+          if (url.search) fail('invalid_input', 'Merchant tax configuration accepts no query parameters.');
+          const body = await readBody(req);
+          object(body, ['taxRemittedBy', 'taxType', 'taxCollectionEnabledStates', 'businessAddress'], ['taxRemittedBy']);
+          return send(res, 200, await merchantOnboarding.configureTax(session, row, body));
+        }
         if (req.method === 'GET' && ['return', 'refresh'].includes(part)) {
           const states = url.searchParams.getAll('state');
           const statuses = url.searchParams.getAll('status');

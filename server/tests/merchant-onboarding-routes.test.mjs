@@ -23,6 +23,10 @@ function fixture() {
       assert.equal(session.user.id, USER.id); assert.equal(store.id, storeId);
       calls.push({ action, country }); return { ...snapshot, readyForPayments: false };
     },
+    async configureTax(session, store, input) {
+      assert.equal(session.user.id, USER.id); assert.equal(store.id, storeId);
+      calls.push({ tax: input }); return { ...snapshot, accountCreated: true, taxRemittedBy: input.taxRemittedBy, readyForPayments: false };
+    },
     async callback(session, store, input) {
       assert.deepEqual(Object.keys(input), ['state']);
       const { state } = input;
@@ -171,4 +175,27 @@ test('disabled and missing-schema real controllers publish honest unavailable st
     assert.equal(action.status, 503); assert.equal(JSON.stringify(action.data).includes('SYNTHETIC_SCHEMA_DETAIL'), false);
   }, { pool: f.pool, env: { MULCH_MERCHANT_WHOP_ONBOARDING_ENABLED: 'yes',
     MULCH_MERCHANT_WHOP_PARENT_ACCOUNT_ID: 'biz_9mMz04b8KEJcd7', MULCH_MERCHANT_WHOP_API_KEY: 'SYNTHETIC_NOT_A_REAL_ACCOUNT_KEY' } });
+});
+
+test('merchant-onboarding tax route enforces auth, paid access, CSRF/origin and strict tax field allowlist', async () => {
+  const f = fixture();
+  const path = `${root}/merchant-onboarding/tax`;
+  await withServer(async request => {
+    assert.equal((await request(path, { method: 'POST', body: { taxRemittedBy: 'whop' }, authenticated: false })).status, 401);
+    assert.equal((await request(path, { method: 'POST', body: { taxRemittedBy: 'whop' }, csrf: null })).status, 403);
+    assert.equal((await request(path, { method: 'POST', body: { taxRemittedBy: 'whop' }, origin: 'https://unsafe-fixture.example.test' })).status, 403);
+    assert.equal((await request(`${path}?account_id=biz_NOT_ALLOWED`, { method: 'POST', body: { taxRemittedBy: 'whop' } })).status, 400);
+    assert.equal((await request(path, { method: 'POST', body: { taxRemittedBy: 'whop', externalId: 'nope' } })).status, 400);
+    assert.equal((await request(path, { method: 'POST', body: {} })).status, 400);
+    const ok = await request(path, { method: 'POST', body: { taxRemittedBy: 'whop' } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.data.taxRemittedBy, 'whop');
+    assert.equal(ok.data.readyForPayments, false);
+  }, f);
+  assert.deepEqual(f.calls, [{ tax: { taxRemittedBy: 'whop' } }]);
+  const unpaid = fixture();
+  await withServer(async request => {
+    assert.equal((await request(path, { method: 'POST', body: { taxRemittedBy: 'whop' } })).status, 402);
+  }, { ...unpaid, entitlements: fakeEntitlements(false) });
+  assert.deepEqual(unpaid.calls, []);
 });

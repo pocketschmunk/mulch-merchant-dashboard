@@ -8,15 +8,16 @@ import { ShopperOperations } from './ShopperOperations';
 import {
   canConnectMerchantPayments, isCurrentMerchantPaymentOperation, loadMerchantPayments,
   merchantCountries, merchantCountryName, merchantVerificationFresh,
-  requestMerchantPaymentAction, safeMerchantWhopUrl,
+  configureMerchantPaymentTax, requestMerchantPaymentAction, safeMerchantWhopUrl,
 } from '../lib/merchant-payments';
-import type { MerchantPaymentAction, MerchantPaymentScope, MerchantPaymentsStatus } from '../lib/merchant-payments';
+import type { MerchantPaymentAction, MerchantPaymentScope, MerchantPaymentsStatus, MerchantTaxRemittedBy } from '../lib/merchant-payments';
 
 export function MerchantPaymentsPanel({ status, shopifyReady, country, busy = false, error = '', message = '', readiness,
-  onCountryChange, onAction, onReload }: {
+  onCountryChange, onAction, onConfigureTax, onReload }: {
   status: MerchantPaymentsStatus | null; shopifyReady: boolean; country: string; busy?: boolean;
   error?: string; message?: string; readiness?: React.ReactNode;
-  onCountryChange?: (country: string) => void; onAction?: (action: MerchantPaymentAction) => void; onReload?: () => void;
+  onCountryChange?: (country: string) => void; onAction?: (action: MerchantPaymentAction) => void;
+  onConfigureTax?: (taxRemittedBy: MerchantTaxRemittedBy) => void; onReload?: () => void;
 }) {
   const available = canConnectMerchantPayments(status, shopifyReady);
   const verified = merchantVerificationFresh(status);
@@ -24,14 +25,19 @@ export function MerchantPaymentsPanel({ status, shopifyReady, country, busy = fa
   const label = !status?.configured || !status.ready ? 'Not configured' : verified ? 'Whop verification complete' :
     status.state === 'blocked' ? 'Onboarding needs review' : status.accountCreated ? 'Verification not finished' :
     status.state === 'provisioning' ? 'Account creation pending' : 'Not connected';
+  const taxLabel = status?.taxRemittedBy === 'whop' ? 'Whop collects and remits' :
+    status?.taxRemittedBy === 'self' ? 'Whop calculates, merchant remits' :
+    status?.taxRemittedBy === 'none' ? 'Not configured (quotes $0.00)' : null;
   return <Panel title="Connect merchant payments" action={onReload && <button type="button" className="button small" disabled={busy} onClick={onReload}>Reload status</button>}>
     {readiness}
     {error && <Notice error>{error}</Notice>}
     {message && <Notice>{message}</Notice>}
     {status === null ? error ? <p className="muted">Current status could not be confirmed. Reload status before continuing; this does not create another account.</p> : <Loading text="Loading merchant onboarding status…" /> : <>
       <div className="data-row"><span>Whop account for this store</span><Badge tone={verified ? 'good' : 'warn'}>{label}</Badge></div>
+      {status.accountCreated && taxLabel && <div className="data-row"><span>Whop sales tax collection</span><Badge tone={status.taxRemittedBy === 'none' ? 'warn' : 'good'}>{taxLabel}</Badge></div>}
       {!status.configured || !status.ready ? <Notice>The merchant-account provider or database setup is not ready. No account can be created yet.</Notice> : null}
       {!shopifyReady && <Notice>Connect and approve this store’s Shopify app in Store &amp; Shopify first.</Notice>}
+      {status.accountCreated && status.taxRemittedBy === 'none' && <Notice>Whop initialized this connected account with tax collection off. Enable Whop tax collection so US checkouts calculate sales tax.</Notice>}
       <p>Each store has its own Whop account and balance. Connect creates a new account for this store using your verified Mulch sign-in email. An existing Whop login can be reused, but a separately created business cannot be attached here.</p>
       <Field label="Country of the person or company being verified" hint="Use the actual registered country, not your customers’ location. Availability is confirmed by Whop during onboarding.">
         <select value={status.registeredCountry ?? country} disabled={busy || !available || Boolean(countryLocked)}
@@ -55,6 +61,7 @@ export function MerchantPaymentsPanel({ status, shopifyReady, country, busy = fa
         </button>
         <button type="button" className="button" disabled={busy || !available || !status.accountCreated} onClick={() => onAction?.('refresh')}>Refresh verification</button>
         <button type="button" className="button" disabled={busy || !available || !verified} onClick={() => onAction?.('payouts')}>Manage payouts</button>
+        {status.accountCreated && status.taxRemittedBy === 'none' && <button type="button" className="button" disabled={busy || !available} onClick={() => onConfigureTax?.('whop')}>Enable Whop tax collection</button>}
       </div>
       {status.checkedAt && <p className="muted">Last verification check: {status.checkedAt}. Evidence expires after five minutes.</p>}
       {status.message && <p className="muted">{status.message}</p>}
@@ -116,10 +123,25 @@ export function MerchantPayments({ store, ownerId, csrf, api, onChanged, readine
       if (current(scope)) { setError(describeError(err)); setStatus(null); }
     } finally { if (current(scope)) setBusy(false); }
   }
+  async function configureTax(taxRemittedBy: MerchantTaxRemittedBy) {
+    if (busy || !canConnectMerchantPayments(status, shopifyReady) || !status?.accountCreated) return;
+    const scope = { ...binding.current, generation: ++generation.current };
+    setBusy(true); setError(''); setMessage('');
+    try {
+      const response = await configureMerchantPaymentTax(api, scope, taxRemittedBy);
+      if (!current(scope)) return;
+      setStatus(response);
+      await onChanged();
+      if (!current(scope)) return;
+      setMessage('Whop sales tax configuration updated and verification evidence refreshed.');
+    } catch (err) {
+      if (current(scope)) { setError(describeError(err)); setStatus(null); }
+    } finally { if (current(scope)) setBusy(false); }
+  }
 
   return <><MerchantPaymentsPanel status={status} shopifyReady={shopifyReady} country={country} busy={busy}
     error={error} message={message} readiness={readiness} onCountryChange={setCountry} onAction={action => { void act(action); }}
-    onReload={() => setRevision(value => value + 1)} />
+    onConfigureTax={mode => { void configureTax(mode); }} onReload={() => setRevision(value => value + 1)} />
     {showOperations && <><ShopperReview storeId={store.id} csrf={csrf} api={api} />
       <ShopperOperations key={store.id} storeId={store.id} api={api} /></>}</>;
 }

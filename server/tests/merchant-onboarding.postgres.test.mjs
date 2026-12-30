@@ -349,5 +349,34 @@ test('neutral merchant onboarding: disposable PostgreSQL and supplied fixture pr
       const markers = (await pool.query('SELECT version FROM mulch_schema_migrations ORDER BY version')).rows.map(row => row.version);
       assert.ok(markers.includes(5)); assert.equal(markers.includes(6), false);
     });
+
+    await t.test('new subaccount connect sets tax_remitted_by to whop and configureTax updates existing bound accounts', async () => {
+      const context = await store();
+      let remittedBy = 'none';
+      const taxUpdates = [];
+      const f = fixture(context, { account: (_saved, base) => ({ ...base, tax: { remitted_by: remittedBy, price_behavior: 'exclusive', collection_enabled_states: remittedBy === 'whop' ? ['CA', 'TX'] : [] } }) });
+      f.provider.updateTax = async (binding, body) => {
+        taxUpdates.push({ account: binding.account_id, body: structuredClone(body) });
+        remittedBy = body.tax_remitted_by;
+        return { ...((await f.provider.account(binding))), status: null };
+      };
+      const connected = await run(f, context, 'connect', 'US');
+      assert.equal(connected.taxRemittedBy, 'whop');
+      assert.equal(connected.requiredActions.includes('configure_tax_remitter'), false);
+      assert.equal(taxUpdates.length, 1);
+      assert.deepEqual(taxUpdates[0].body, { tax_remitted_by: 'whop' });
+      assert.equal((await saved(context)).evidence.tax_remitted_by, 'whop');
+
+      // Simulate an existing account on 'none', refresh to observe warning, then fix via configureTax.
+      remittedBy = 'none';
+      const noneStatus = await run(f, context, 'refresh');
+      assert.equal(noneStatus.taxRemittedBy, 'none');
+      assert.ok(noneStatus.requiredActions.includes('configure_tax_remitter'));
+      const updated = await f.service.configureTax(context.session, context.row, { taxRemittedBy: 'whop' });
+      assert.equal(updated.taxRemittedBy, 'whop');
+      assert.equal(updated.requiredActions.includes('configure_tax_remitter'), false);
+      assert.equal(taxUpdates.length, 2);
+      assert.equal((await saved(context)).evidence.tax_remitted_by, 'whop');
+    });
   } finally { await pool.end(); await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); }
 });

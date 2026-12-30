@@ -12,9 +12,22 @@ const ACTIONS = new Set(['deposit_funds', 'review_held_payments', 'submit_inform
   'accept_payout_terms', 'enable_two_factor_authentication', 'respond_to_abuse_report']);
 const CAPABILITIES = new Set(['accept_card_payments', 'standard_payout', 'instant_payout', 'transfer', 'card_issuing',
   'accept_bank_payments', 'accept_bnpl_payments', 'bank_deposit', 'crypto_deposit', 'crypto_payout', 'card_deposit', 'run_ads']);
+const TAX_REMITTERS = new Set(['whop', 'self', 'none']);
+const TAX_TYPES = new Set(['exclusive', 'inclusive']);
+const US_STATES = new Set(['AL', 'AK', 'AZ', 'AR', 'CA', 'CO', 'CT', 'DE', 'DC', 'FL', 'GA', 'HI', 'ID', 'IL', 'IN', 'IA', 'KS',
+  'KY', 'LA', 'ME', 'MD', 'MA', 'MI', 'MN', 'MS', 'MO', 'MT', 'NE', 'NV', 'NH', 'NJ', 'NM', 'NY', 'NC', 'ND', 'OH', 'OK', 'OR',
+  'PA', 'RI', 'SC', 'SD', 'TN', 'TX', 'UT', 'VT', 'VA', 'WA', 'WV', 'WI', 'WY']);
 const invalid = () => fail('merchant_whop_evidence_invalid', 'Whop did not confirm the permanent merchant account identity.', 409);
+const badTax = () => fail('invalid_input', 'Provide a valid Whop tax remittance mode (whop, self or none) and allowed tax fields only.');
 const country = value => typeof value === 'string' && /^[a-z]{2}$/i.test(value) ? value.toUpperCase() : null;
 const bounded = (value, max = 100) => Array.isArray(value) && value.length <= max;
+const cleanLine = (value, max, required = false) => {
+  if (value === undefined || value === null) { if (required) badTax(); return undefined; }
+  if (typeof value !== 'string') badTax();
+  const trimmed = value.trim();
+  if ((required && !trimmed) || trimmed.length > max || /[\p{Cc}\p{Cf}]/u.test(trimmed)) badTax();
+  return trimmed || undefined;
+};
 
 /** Only the dedicated new Account API key is considered. No billing/sandbox fallback. */
 export function merchantWhopConfiguration(env = {}) {
@@ -43,6 +56,38 @@ export function merchantCreateBody(binding) {
     || /[\p{Cc}\p{Cf}]/u.test(binding.email) || !COUNTRY.test(binding.country || '')) invalid();
   return { email: binding.email, title: `Mulch ${binding.store_id.slice(0, 8)}`, country: binding.country,
     external_id: binding.external_id, metadata: { mulch_store_id: binding.store_id }, send_customer_emails: false };
+}
+export function merchantTaxUpdateBody(input) {
+  if (!input || typeof input !== 'object' || Object.getPrototypeOf(input) !== Object.prototype) badTax();
+  const allowedKeys = new Set(['tax_remitted_by', 'tax_type', 'tax_collection_enabled_states', 'business_address']);
+  for (const key of Object.keys(input)) if (!allowedKeys.has(key)) badTax();
+  if (!TAX_REMITTERS.has(input.tax_remitted_by)) badTax();
+  const body = { tax_remitted_by: input.tax_remitted_by };
+  if (input.tax_type !== undefined) {
+    if (!TAX_TYPES.has(input.tax_type)) badTax();
+    body.tax_type = input.tax_type;
+  }
+  if (input.tax_collection_enabled_states !== undefined) {
+    if (input.tax_remitted_by !== 'self' || !Array.isArray(input.tax_collection_enabled_states)
+      || input.tax_collection_enabled_states.length < 1 || input.tax_collection_enabled_states.length > US_STATES.size
+      || input.tax_collection_enabled_states.some(code => typeof code !== 'string' || !US_STATES.has(code))
+      || new Set(input.tax_collection_enabled_states).size !== input.tax_collection_enabled_states.length) badTax();
+    body.tax_collection_enabled_states = [...input.tax_collection_enabled_states].sort();
+  }
+  if (input.business_address !== undefined) {
+    if (input.tax_remitted_by !== 'self' || !input.business_address || typeof input.business_address !== 'object'
+      || Object.getPrototypeOf(input.business_address) !== Object.prototype) badTax();
+    const addressKeys = new Set(['country', 'line1', 'line2', 'city', 'state', 'postal_code']);
+    for (const key of Object.keys(input.business_address)) if (!addressKeys.has(key)) badTax();
+    if (!COUNTRY.test(input.business_address.country || '')) badTax();
+    const address = { country: input.business_address.country, line1: cleanLine(input.business_address.line1, 200, true) };
+    for (const [key, max] of [['line2', 200], ['city', 100], ['state', 100], ['postal_code', 40]]) {
+      const normalized = cleanLine(input.business_address[key], max, false);
+      if (normalized !== undefined) address[key] = normalized;
+    }
+    body.business_address = address;
+  }
+  return body;
 }
 export function validateMerchantRoot(value) {
   if (value?.id !== MERCHANT_WHOP_PARENT || value.parent_account !== null) invalid();
@@ -123,6 +168,13 @@ export function merchantEvidence(account, profiles, binding) {
   const controlsPresent = !!controls && bounded(controls.restricted_payment_methods)
     && controls.restricted_payment_methods.every(method => typeof method === 'string' && method.length <= 100);
   const morPresent = Object.hasOwn(account, 'merchant_of_record') && [null, 'whop', 'account', 'pending'].includes(account.merchant_of_record);
+  const tax = account.tax && typeof account.tax === 'object' && !Array.isArray(account.tax) ? account.tax : null;
+  const taxRemitterPresent = Boolean(tax && Object.hasOwn(tax, 'remitted_by') && (tax.remitted_by === null || TAX_REMITTERS.has(tax.remitted_by)));
+  const taxRemittedBy = taxRemitterPresent && TAX_REMITTERS.has(tax.remitted_by) ? tax.remitted_by : null;
+  const taxPriceBehavior = tax && TAX_TYPES.has(tax.price_behavior) ? tax.price_behavior : null;
+  const taxStatesCount = tax && bounded(tax.collection_enabled_states, 60)
+    && tax.collection_enabled_states.every(code => typeof code === 'string' && US_STATES.has(code))
+    ? tax.collection_enabled_states.length : 0;
   return { version: 1, verifications_complete: true, identity_approved: identityApproved, registered_country_verified: countryVerified,
     account_active: account.status === 'active', account_country_matches: country(account.country) === binding.country,
     verification_approved: account.status === 'active' && identityApproved && countryVerified,
@@ -133,7 +185,9 @@ export function merchantEvidence(account, profiles, binding) {
     // Whop's explicit null means non-switchable Whop MOR, not missing evidence.
     // Missing, undefined, unknown and pending values still normalize to unknown.
     merchant_of_record: morPresent && account.merchant_of_record === null ? 'whop'
-      : ['account', 'whop'].includes(account.merchant_of_record) ? account.merchant_of_record : null };
+      : ['account', 'whop'].includes(account.merchant_of_record) ? account.merchant_of_record : null,
+    tax_remitted_by_present: taxRemitterPresent, tax_remitted_by: taxRemittedBy,
+    tax_price_behavior: taxPriceBehavior, tax_collection_states_count: taxStatesCount };
 }
 
 function withAbort(promise, signal) {
@@ -161,7 +215,7 @@ async function responseText(res, signal) {
   }
 }
 
-/** Account API key: company:create_child and read permissions, including identity:read.
+/** Account API key: company:create_child, company:update and read permissions, including identity:read.
  * Current Accounts 2026-12-01, Verifications 2026-11-30; Legacy-only links 2026-11-25.
  * Construction is inert. The caller must authorize each explicit service action.
  */
@@ -175,7 +229,8 @@ export function createMerchantWhop(config, fetcher = globalThis.fetch) {
     ready();
     const allowed = (method === 'GET' && (/^\/accounts\/(?:me|biz_[A-Za-z0-9]{1,100})$/.test(path)
       || /^\/verifications\?account_id=biz_[A-Za-z0-9]{1,100}&first=25(?:&after=[A-Za-z0-9%_.~-]{1,600})?$/.test(path)))
-      || (method === 'POST' && ['/accounts', '/account_links'].includes(path));
+      || (method === 'POST' && ['/accounts', '/account_links'].includes(path))
+      || (method === 'PATCH' && /^\/accounts\/biz_[A-Za-z0-9]{1,100}$/.test(path));
     if (!allowed) throw new TypeError('Unexpected merchant API operation.');
     if (!Number.isFinite(deadline) || deadline <= Date.now()) fail('merchant_whop_provider_unavailable', 'The merchant request deadline expired. The intent is retained.', 503);
     const signal = AbortSignal.timeout(Math.max(1, Math.min(10000, Math.floor(deadline - Date.now()))));
@@ -210,6 +265,13 @@ export function createMerchantWhop(config, fetcher = globalThis.fetch) {
     ready(); bound(binding);
     const value = await request('GET', `/accounts/${binding.account_id}`, null, null, deadline); validateMerchantAccount(value, binding); return value;
   }
+  async function updateTax(binding, input, deadline) {
+    ready(); bound(binding);
+    const body = merchantTaxUpdateBody(input);
+    const value = await request('PATCH', `/accounts/${binding.account_id}`, body, null, deadline);
+    validateMerchantAccount(value, binding, { creation: true });
+    return value;
+  }
   async function verifications(binding, deadline) {
     ready(); bound(binding); const result = [], cursors = new Set(); let after;
     for (let page = 0; page < 10; page++) {
@@ -234,5 +296,5 @@ export function createMerchantWhop(config, fetcher = globalThis.fetch) {
     return merchantWhopLink(await request('POST', '/account_links', { account_id: binding.account_id, use_case: useCase,
       return_url: `${route}/return?state=${nonce}`, refresh_url: `${route}/refresh?state=${nonce}` }, null, deadline));
   }
-  return Object.freeze({ root, create, account, verifications, link });
+  return Object.freeze({ root, create, account, updateTax, verifications, link });
 }

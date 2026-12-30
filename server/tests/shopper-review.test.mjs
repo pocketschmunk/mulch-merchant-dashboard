@@ -266,3 +266,15 @@ test('approval cannot durably publish owner-admin evidence after admin verificat
   await assert.rejects(f.review.approve(ADMIN, f.input), error => ['shopper_review_admin_required', 'shopper_review_required'].includes(error.code));
   assert.deepEqual(f.state.reviews, before);
 });
+
+test('approval refuses Whop connected accounts whose tax_remitted_by is none and allows whop or self', async () => {
+  const denied = fixture(); const before = clone(denied.state.reviews);
+  denied.binding.taxRemittedBy = 'none';
+  await rejects(denied.review.approve(ADMIN, denied.input), 'shopper_tax_remitter_required');
+  assert.deepEqual(denied.state.reviews, before); assert.equal(denied.calls.connect, 0);
+  for (const mode of ['whop', 'self']) {
+    const ok = fixture(); ok.binding.taxRemittedBy = mode;
+    const result = await ok.review.approve(ADMIN, ok.input);
+    assert.equal(result.review.approved, true);
+  }
+});

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Field, Notice, Panel } from '../components/UI';
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
+import { useBusinessDataRefresh } from '../lib/business-refresh';
 import { createEngagementPublicApi, engagementCheckoutUrl, engagementMerchantApi, parseEngagementRoute } from '../lib/customer-engagement';
 import type { EngagementPublic, EngagementResource, EngagementStatus, EngagementSurvey, EngagementVisit } from '../lib/customer-engagement';
 
@@ -10,12 +11,22 @@ export function CustomerEngagement({ storeId,csrf,api,resources }: { storeId:str
   const [status,setStatus] = useState<EngagementStatus | null>(null), [error,setError] = useState(''), [message,setMessage] = useState(''), [busy,setBusy] = useState(false);
   const [selected,setSelected] = useState(''), [variant,setVariant] = useState(''), [design,setDesign] = useState(''), [experiment,setExperiment] = useState(''), [survey,setSurvey] = useState(''), [confirmed,setConfirmed] = useState(false), [revision,setRevision] = useState(0);
   const generation = useRef(0);
+  const refreshStatus = useCallback(async () => {
+    const version = ++generation.current;
+    try {
+      const value = await engagementMerchantApi(api, storeId, csrf).status();
+      if (version === generation.current) { setStatus(value); setError(''); }
+    } catch (err) {
+      if (version === generation.current) setError(describeError(err));
+    }
+  }, [api, storeId, csrf]);
   useEffect(() => {
     const version = ++generation.current;
     setStatus(null);setError('');setMessage('');setBusy(false);setConfirmed(false);setSelected('');
     engagementMerchantApi(api,storeId,csrf).status().then(value => { if (version === generation.current) setStatus(value); }).catch(err => { if (version === generation.current) setError(describeError(err)); });
     return () => { generation.current++; };
   },[api,storeId,csrf,revision]);
+  useBusinessDataRefresh(refreshStatus, { enabled: !!storeId, runOnMount: false, scopeKey: `engagement:${storeId}` });
   const choices = resources.filter(item => ['checkout-design','buy-link','survey','experiment'].includes(item.kind));
   const resource = choices.find(item => item.id === selected);
   async function mutate(unpublish = false) {

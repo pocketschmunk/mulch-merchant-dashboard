@@ -13,13 +13,14 @@ import { PurchasePage, StoreCreator } from './pages/Purchase';
 import { DashboardPage } from './pages/Dashboard';
 import { currentStoreBootstrap } from './lib/store-refresh';
 import { shouldRecheckMerchantAccess } from './lib/merchant-billing';
+import { useBusinessDataRefresh } from './lib/business-refresh';
 import { authenticatedLandingPath, clearStoreHint, isDashboardEntryPath, readStoreHint, rememberStoreHint } from './lib/onboarding-navigation';
 export function App() {
   const path = usePath(); const generation = useRef(0); const pollPending = useRef(false);
   const [session, setSession] = useState<Session | null>(null); const [access, setAccess] = useState<Access | null>(null);
   const [config, setConfig] = useState<PublicConfig | null>(null); const [stores, setStores] = useState<Store[]>([]); const [storeId, setStoreId] = useState('');
   const selectedStore = useRef(storeId); selectedStore.current = storeId;
-  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null); const [initialized, setInitialized] = useState(false); const [accessLoading, setAccessLoading] = useState(true);
+  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null); const [bootstrapUpdatedAt, setBootstrapUpdatedAt] = useState<number | null>(null); const [initialized, setInitialized] = useState(false); const [accessLoading, setAccessLoading] = useState(true);
   const [busy, setBusy] = useState(false); const [reconciling, setReconciling] = useState(false); const [error, setError] = useState(''); const [bootstrapError, setBootstrapError] = useState('');
   const [dark, setDark] = useState(() => { try { return localStorage.getItem('mulch-appearance') === 'dark'; } catch { return false; } });
   const gate = paidGate(session, access);
@@ -130,7 +131,10 @@ export function App() {
     const version = generation.current;
     const result = await currentStoreBootstrap(api, storeId, access,
       () => version === generation.current && selectedStore.current === storeId);
-    if (result) setBootstrap(result);
+    if (result) {
+      setBootstrap(result);
+      setBootstrapUpdatedAt(Date.now());
+    }
   }, [api, storeId, access]);
   useEffect(() => {
     if (gate !== 'dashboard' || !storeId) { setBootstrap(null); return; }
@@ -139,9 +143,23 @@ export function App() {
       if (!active || version !== generation.current) return;
       if (!validStoreAccess(result.store, access) || result.store.id !== storeId) { setBootstrapError('No current server-verified paid store binding was returned.'); return; }
       setBootstrap(result);
+      setBootstrapUpdatedAt(Date.now());
     }).catch(err => { if (active) setBootstrapError(describeError(err)); });
     return () => { active = false; };
   }, [api, gate, storeId, bindingKey]);
+  useBusinessDataRefresh(
+    () => loadBootstrap(),
+    { enabled: gate === 'dashboard' && !!storeId, runOnMount: false, scopeKey: `${storeId}:${bindingKey}` },
+  );
+  const lastNavRefreshAt = useRef(0);
+  useEffect(() => {
+    if (gate !== 'dashboard' || !storeId || bootstrap?.store.id !== storeId) return;
+    const now = Date.now();
+    if (bootstrapUpdatedAt && now - bootstrapUpdatedAt < 15_000) return;
+    if (now - lastNavRefreshAt.current < 15_000) return;
+    lastNavRefreshAt.current = now;
+    void loadBootstrap().catch(() => { /* Keep visible verified snapshot on background nav refresh error. */ });
+  }, [path, gate, storeId, bootstrap?.store.id, bootstrapUpdatedAt, loadBootstrap]);
   async function logout() {
     if (!session?.csrfToken) { clearStoreHint(); setSession(null); return; }
     setBusy(true); setError('');
@@ -183,5 +201,5 @@ export function App() {
   const route = resolveRoute(path), store = stores.find(item => item.id === storeId);
   if (!route) return <div className="boot-screen"><Brand /><Notice error>This page does not exist. No public dashboard or bypass route is available.</Notice><button className="button" onClick={() => navigate('/dashboard')}>Return to paid workspace</button></div>;
   if (!store) return <div className="boot-screen"><Notice error>Select a store with current paid membership proof.</Notice><button className="button" onClick={() => onStore(stores[0].id)}>Select available paid store</button></div>;
-  return <Shell route={route} stores={stores} store={store} session={session} onStore={onStore} logout={logout} refreshAccess={refreshAccess} dark={dark} toggleTheme={() => setDark(!dark)}>{error && <Notice error>{error}</Notice>}{bootstrapError ? <Notice error>{bootstrapError}<button className="button small" onClick={async () => { setBootstrapError(''); try { await loadBootstrap(); } catch (err) { setBootstrapError(describeError(err)); } }}>Retry server data</button></Notice> : bootstrap?.store.id === storeId ? <DashboardPage key={`${storeId}:${route.path}`} route={route} bootstrap={bootstrap} access={access} stores={stores} csrf={session.csrfToken} api={api} onChanged={loadBootstrap} onCreated={onCreated} onCorrected={onCorrected} onStore={onStore} refreshAccess={refreshAccess} /> : <Loading text="Loading this paid store’s server data…" />}</Shell>;
+  return <Shell route={route} stores={stores} store={store} session={session} onStore={onStore} logout={logout} refreshAccess={refreshAccess} dark={dark} toggleTheme={() => setDark(!dark)}>{error && <Notice error>{error}</Notice>}{bootstrapError ? <Notice error>{bootstrapError}<button className="button small" onClick={async () => { setBootstrapError(''); try { await loadBootstrap(); } catch (err) { setBootstrapError(describeError(err)); } }}>Retry server data</button></Notice> : bootstrap?.store.id === storeId ? <DashboardPage key={`${storeId}:${route.path}`} route={route} bootstrap={bootstrap} access={access} stores={stores} csrf={session.csrfToken} api={api} onChanged={loadBootstrap} onCreated={onCreated} onCorrected={onCorrected} onStore={onStore} refreshAccess={refreshAccess} lastUpdatedAt={bootstrapUpdatedAt} /> : <Loading text="Loading this paid store’s server data…" />}</Shell>;
 }

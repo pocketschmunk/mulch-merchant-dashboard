@@ -159,10 +159,18 @@ export function ShopifySales({ store, api, csrf, showOrders = false }: ShopifySa
     const onReturn = () => { if (visibleSalesTab()) void refresh('auto'); };
     document.addEventListener('visibilitychange', onReturn);
     window.addEventListener('focus', onReturn);
+    window.addEventListener('pageshow', onReturn);
+    window.addEventListener('online', onReturn);
+    window.addEventListener('pointerdown', onReturn, { passive: true });
+    window.addEventListener('keydown', onReturn, { passive: true });
     return () => {
       invalidateShopifySalesScope(captured);
       document.removeEventListener('visibilitychange', onReturn);
       window.removeEventListener('focus', onReturn);
+      window.removeEventListener('pageshow', onReturn);
+      window.removeEventListener('online', onReturn);
+      window.removeEventListener('pointerdown', onReturn);
+      window.removeEventListener('keydown', onReturn);
     };
   }, [capturedIdentity, refresh]);
 

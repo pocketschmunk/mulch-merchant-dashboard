@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MerchantBillingSnapshot, Store } from '../types';
 import type { Requester } from '../lib/api';
 import { describeError } from '../lib/api';
 import { currentMerchantBilling, loadMerchantBilling } from '../lib/merchant-billing';
+import { useBusinessDataRefresh } from '../lib/business-refresh';
 import { Badge, Loading, Notice, Panel } from '../components/UI';
 import { MerchantBillingRecovery } from '../components/MerchantBillingRecovery';
 import { PlanCards } from './Purchase';
@@ -37,14 +38,22 @@ export function MerchantBillingPage({ store, api, refreshAccess }: { store: Stor
   const [snapshot, setSnapshot] = useState<MerchantBillingSnapshot | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    let active = true;
-    setSnapshot(null); setError('');
-    loadMerchantBilling(api, store, () => active).then(value => {
-      if (active && value) setSnapshot(value);
-    }).catch(err => { if (active) { setSnapshot(null); setError(describeError(err)); } });
-    return () => { active = false; };
+  const generation = useRef(0);
+  const loadBilling = useCallback(async (background = false) => {
+    const version = ++generation.current;
+    if (!background) { setSnapshot(null); setError(''); }
+    try {
+      const value = await loadMerchantBilling(api, store, () => version === generation.current);
+      if (version === generation.current && value) { setSnapshot(value); setError(''); }
+    } catch (err) {
+      if (version === generation.current) { if (!background) setSnapshot(null); setError(describeError(err)); }
+    }
   }, [api, store]);
+  useEffect(() => {
+    void loadBilling(false);
+    return () => { generation.current++; };
+  }, [loadBilling]);
+  useBusinessDataRefresh(() => loadBilling(true), { enabled: !!store.id, runOnMount: false, scopeKey: `billing:${store.id}:${store.plan}` });
   async function refresh() {
     if (busy) return;
     setBusy(true); setError(''); setSnapshot(null);

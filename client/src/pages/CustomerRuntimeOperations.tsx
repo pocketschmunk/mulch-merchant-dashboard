@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Requester } from '../lib/api';
 import { describeError, storePath } from '../lib/api';
+import { useBusinessDataRefresh } from '../lib/business-refresh';
 import type { Resource } from '../types';
 import { Field, Notice, Panel } from '../components/UI';
 
@@ -161,9 +162,18 @@ export function CustomerSubscriptionPublisher({ storeId, csrf, api, resources, o
 
 type RuntimeStatus = { message?: string; configured?: boolean; schemaReady?: boolean; items?: Record<string, unknown>[] };
 export function CustomerSubscriptionRecords({ storeId, api }: { storeId: string; api: Requester }) {
-  const [status,setStatus]=useState<RuntimeStatus|null>(null),[error,setError]=useState('');
-  useEffect(()=>{let active=true;setStatus(null);setError('');api<RuntimeStatus>(storePath(storeId,'customer-subscriptions')).then(value=>{if(active)setStatus(value);}).catch(err=>{if(active)setError(describeError(err));});return()=>{active=false;};},[storeId,api]);
-  return <Panel title="Customer subscription runtime">{error&&<Notice error>{error}</Notice>}{!status&&!error?<p>Loading actual enrolled subscriptions…</p>:status&&<><p>{status.message}</p>{!status.items?.length?<p>No customers have been enrolled. Draft offers are not subscriptions.</p>:<ul>{status.items.map(item=><li key={String(item.id)}>{String(item.title??item.id)} · {String(item.state??item.status??'Not reported')} · next collection {typeof item.nextRenewalAt==='string'?item.nextRenewalAt:'Not scheduled'}</li>)}</ul>}</>}</Panel>;
+  const [status,setStatus]=useState<RuntimeStatus|null>(null),[error,setError]=useState(''),[refreshing,setRefreshing]=useState(false);
+  const generation=useRef(0);
+  const load=useCallback(async(background=false)=>{
+    const version=++generation.current;
+    if(!background){setStatus(null);setError('');}else{setRefreshing(true);}
+    try{const value=await api<RuntimeStatus>(storePath(storeId,'customer-subscriptions'));if(version===generation.current){setStatus(value);setError('');}}
+    catch(err){if(version===generation.current)setError(describeError(err));}
+    finally{if(version===generation.current)setRefreshing(false);}
+  },[storeId,api]);
+  useEffect(()=>{void load(false);return()=>{generation.current++;};},[load]);
+  useBusinessDataRefresh(()=>load(true),{enabled:!!storeId,runOnMount:false,scopeKey:`customer-subscriptions:${storeId}`});
+  return <Panel title="Customer subscription runtime" action={<button type="button" className="button small" disabled={refreshing||(!status&&!error)} onClick={()=>void load(true)}>{refreshing?'Refreshing…':'Refresh'}</button>}>{error&&<Notice error>{error}</Notice>}{!status&&!error?<p>Loading actual enrolled subscriptions…</p>:status&&<><p>{status.message}</p>{!status.items?.length?<p>No customers have been enrolled. Draft offers are not subscriptions.</p>:<ul>{status.items.map(item=><li key={String(item.id)}>{String(item.title??item.id)} · {String(item.state??item.status??'Not reported')} · next collection {typeof item.nextRenewalAt==='string'?item.nextRenewalAt:'Not scheduled'}</li>)}</ul>}</>}</Panel>;
 }
 export function CustomerUpsellPublisher({storeId,csrf,api,resources}:{storeId:string;csrf:string;api:Requester;resources:Resource[]}){
   const [offerId,setOfferId]=useState(''),[variantId,setVariantId]=useState(''),[quantity,setQuantity]=useState(1),[confirmed,setConfirmed]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');

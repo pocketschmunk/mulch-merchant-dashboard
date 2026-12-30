@@ -902,6 +902,227 @@ tbody tr:hover { background: var(--surface-soft); }
 .walkthrough-footer { display: flex; justify-content: flex-end; align-items: center; gap: 16px; padding: 17px 28px; border-top: 1px solid var(--line); background: var(--surface); }
 .walkthrough-footer:has(> .fine-print) { justify-content: space-between; }
 
+/* Central Home Daily Revenue Graph (Shopify-style metric strip + smooth area chart) */
+.revenue-hero {
+  padding: 26px 28px 22px;
+  border-top: 3px solid var(--blue);
+}
+.revenue-hero-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+.revenue-hero-title-row { gap: 10px; margin-bottom: 4px; }
+.revenue-hero-title-row h2 { margin: 0; font-size: 1.24rem; letter-spacing: -.03em; }
+.revenue-hero-sub { margin: 0; font-size: .82rem; }
+.revenue-hero-controls { gap: 10px; }
+.revenue-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .7rem;
+  font-weight: 550;
+  color: var(--muted);
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 10px;
+}
+.revenue-sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+}
+.revenue-sync-dot.pulsing {
+  background: var(--blue);
+  animation: pulse-sync 1.1s ease-in-out infinite;
+}
+@keyframes pulse-sync {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .45; transform: scale(.82); }
+}
+.revenue-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.revenue-kpi {
+  padding: 15px 17px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  min-width: 0;
+  position: relative;
+  transition: border-color .15s ease, background .15s ease;
+}
+.revenue-kpi.active {
+  background: var(--blue-soft);
+  border-color: rgba(40, 84, 255, .28);
+  box-shadow: inset 0 -2px 0 var(--blue);
+}
+:root[data-theme='dark'] .revenue-kpi.active {
+  border-color: rgba(112, 147, 255, .36);
+}
+.revenue-kpi > span {
+  display: block;
+  font-size: .68rem;
+  font-weight: 700;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--muted-soft);
+  margin-bottom: 8px;
+}
+.revenue-kpi.active > span { color: var(--blue); }
+.revenue-kpi > strong {
+  display: block;
+  font-size: clamp(1.36rem, 2.1vw, 1.88rem);
+  font-weight: 700;
+  letter-spacing: -.042em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.12;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.revenue-kpi > small {
+  display: block;
+  margin-top: 6px;
+  font-size: .7rem;
+  color: var(--muted);
+}
+.revenue-chart-stage {
+  position: relative;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--surface) 0%, var(--surface-soft) 100%);
+  padding: 14px 12px 8px;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.revenue-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 240px;
+  overflow: visible;
+}
+.revenue-grid-line {
+  stroke: var(--line);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+.revenue-axis-base {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+}
+.revenue-axis-label {
+  fill: var(--muted-soft);
+  font-size: 11px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.revenue-line {
+  stroke: var(--blue);
+  stroke-width: 2.6;
+}
+.revenue-line.empty-line {
+  stroke: var(--line-strong);
+  stroke-width: 2;
+  stroke-dasharray: 6 5;
+}
+.revenue-point {
+  fill: var(--surface);
+  stroke: var(--blue);
+  stroke-width: 2;
+}
+.revenue-crosshair {
+  stroke: var(--blue);
+  stroke-opacity: .42;
+  stroke-width: 1.25;
+  stroke-dasharray: 4 3;
+}
+.revenue-point-halo {
+  fill: var(--blue);
+  fill-opacity: .18;
+}
+.revenue-point-active {
+  fill: var(--surface);
+  stroke: var(--blue);
+  stroke-width: 2.6;
+}
+.revenue-tooltip {
+  position: absolute;
+  top: 12px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 4;
+  background: var(--rail);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 10px;
+  padding: 8px 12px;
+  box-shadow: 0 10px 28px rgba(10, 18, 38, .28);
+  white-space: nowrap;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.revenue-tooltip-date {
+  font-size: .68rem;
+  color: #b4c3dc;
+  font-weight: 550;
+}
+.revenue-tooltip-value {
+  font-size: .95rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.02em;
+}
+.revenue-empty-overlay {
+  position: absolute;
+  inset: 18px 24px 44px 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 5px;
+  pointer-events: none;
+}
+.revenue-empty-overlay strong {
+  font-size: .88rem;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 6px 14px;
+  box-shadow: var(--shadow-sm);
+}
+.revenue-empty-overlay span {
+  font-size: .76rem;
+  color: var(--muted);
+  max-width: 440px;
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 2px 8px;
+}
+.revenue-hero-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
 /* Responsive Breakpoints */
 @media (min-width: 1450px) { .workspace-main { padding: 40px 48px 60px; } }
 @media (max-width: 1180px) {
@@ -909,6 +1130,7 @@ tbody tr:hover { background: var(--surface-soft); }
   .workspace-main { padding: 28px 24px 44px; }
   .header-account > .badge { display: none; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .revenue-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .two-column { grid-template-columns: 1fr; }
   .builder { grid-template-columns: 1fr; }
   .builder-preview { position: static; }
@@ -931,6 +1153,9 @@ tbody tr:hover { background: var(--surface-soft); }
   .workspace-main { padding: 26px 18px 36px; }
   .page-heading { align-items: start; flex-direction: column; }
   .panel { padding: 20px 18px; }
+  .revenue-hero { padding: 20px 16px 18px; }
+  .revenue-kpi-strip { grid-template-columns: 1fr; }
+  .revenue-svg { min-height: 195px; }
   .workspace-footer { padding: 18px; }
   .auth-layout { grid-template-columns: 1fr; }
   .auth-story { display: none; }

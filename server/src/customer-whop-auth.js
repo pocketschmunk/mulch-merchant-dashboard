@@ -7,7 +7,11 @@ import { openOrderSnapshot } from './shopper-order-contract.js';
 import { customerOAuthCallbackIssue, validCustomerOAuthCode } from './customer-oauth-callback.js';
 import { customerNativeRequest, CustomerNativeRequestError } from './customer-native-request.js';
 
-const ORIGIN = 'https://mulch-merchant-dashboard.onrender.com', APP = 'app_kvKMQEHEskWmPe';
+const ALLOWED_ORIGINS = new Set([
+  'https://mulch-merchant-dashboard.onrender.com',
+  'https://app.mulchcheckout.com',
+]);
+const APP = 'app_kvKMQEHEskWmPe';
 const PARENT = 'biz_9mMz04b8KEJcd7', API = 'https://api.whop.com', VERSION = '2026-11-23-3';
 const COOKIE = '__Host-mulch-customer-auth', SCOPE = 'openid member:payment_methods:use';
 const PATH = /^\/api\/customer-auth\/checkouts\/([0-9a-f-]{36})\/offers\/([0-9a-f-]{36})\/(prepare|start|session|setup)$/i;
@@ -74,8 +78,9 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
   const readKey = settings.MULCH_CUSTOMER_SUBSCRIPTIONS_WHOP_API_KEY;
   const readerConfigured = typeof readKey === 'string' && /^[\x21-\x7e]{1,8000}$/.test(readKey)
     && !['WHOP_API_KEY', 'MULCH_MERCHANT_WHOP_API_KEY', 'MULCH_BILLING_API_KEY'].some(k => readKey === settings[k]);
+  const appOrigin = ALLOWED_ORIGINS.has(settings.APP_ORIGIN) ? settings.APP_ORIGIN : null;
   const configured = settings.MULCH_CUSTOMER_AUTH_ENABLED === 'yes' && settings.MULCH_CUSTOMER_OAUTH_APP_ID === APP
-    && settings.APP_ORIGIN === ORIGIN && isolated && !!pool?.query && !!pool?.connect && !!models?.storeRow
+    && !!appOrigin && isolated && !!pool?.query && !!pool?.connect && !!models?.storeRow
     && /^[a-fA-F0-9]{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY || '') && !/^0{64}$/.test(settings.PAYLOAD_ENCRYPTION_KEY)
     && typeof shopperCheckout?.authorize === 'function' && typeof authority?.context === 'function'
     && typeof authority?.withStore === 'function' && typeof fetcher === 'function'
@@ -126,7 +131,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     return sha(values[0].slice(COOKIE.length + 1));
   }
   function setCookie(res, value, seconds) { res.setHeader('Set-Cookie', `${COOKIE}=${value}; Max-Age=${seconds}; Path=/; HttpOnly; Secure; SameSite=Lax`); }
-  function origin(req) { if (req.headers.origin !== ORIGIN) fail('csrf_invalid', 'Exact application origin required.', 403); }
+  function origin(req) { if (req.headers.origin !== appOrigin) fail('csrf_invalid', 'Exact application origin required.', 403); }
   function privateData(row, kind) { try { return vault.open(row.private_ciphertext, `mulch-customer-${kind}:${row.id}`); } catch { denied(); } }
   function csrf(req, row) { if (!token(req.headers['x-mulch-customer-csrf']) || !equal(sha(req.headers['x-mulch-customer-csrf']), row.csrf_hash)) fail('csrf_invalid', 'Current customer CSRF required.', 403); }
   async function byCookie(req, kind) {
@@ -335,7 +340,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
       const row = await insert(db, tables[2], { id: randomUUID(), session_id: session.row.id, store_id: scope.c.store_id, owner_id: scope.c.owner_id,
         checkout_id: scope.c.id, offer_id: scope.offer.id, account_id: scope.c.account_id, subject: session.row.subject, request_id: input.requestId,
         request_hash: requestHash, terms_hash: input.termsHash, allow_off_session: true, idempotency_key: randomUUID(), api_date: VERSION,
-        return_url: ORIGIN + cleanPage(scope.binding), state: 'reserved' });
+        return_url: appOrigin + cleanPage(scope.binding), state: 'reserved' });
       return { row, created: true };
     });
     if (!reserved.created) return setupDto(reserved.row); // Including a pre-marker crash: never resubmit on replay.
@@ -395,7 +400,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
     if (!token(data.verifier) || !equal(sha(data.state || ''), consumed.state_hash) || !equal(sha(data.nonce || ''), consumed.nonce_hash)) callbackDenied('flow_binding_invalid');
     const tokenAt = Date.now();
     const result = await native('/oauth/token', null, { grant_type: 'authorization_code', code,
-      redirect_uri: `${ORIGIN}/api/customer-auth/callback`, client_id: APP, code_verifier: data.verifier });
+      redirect_uri: `${appOrigin}/api/customer-auth/callback`, client_id: APP, code_verifier: data.verifier });
     const scopes = grantedScopes(result.scope);
     if (typeof result.token_type !== 'string' || result.token_type.toLowerCase() !== 'bearer' || typeof result.access_token !== 'string' || !/^[\x21-\x7e]{1,8000}$/.test(result.access_token)
       || !Number.isFinite(result.expires_in) || result.expires_in <= 0 || scopes === null) callbackDenied('token_response_invalid');
@@ -468,7 +473,7 @@ export function createCustomerWhopAuth({ pool, models, env = {}, shopperCheckout
         if (!started) denied(); flow = started;
       }
       const authorize = new URL(`${API}/oauth/authorize`);
-      for (const [k, v] of Object.entries({ response_type: 'code', client_id: APP, redirect_uri: `${ORIGIN}/api/customer-auth/callback`, scope: SCOPE,
+      for (const [k, v] of Object.entries({ response_type: 'code', client_id: APP, redirect_uri: `${appOrigin}/api/customer-auth/callback`, scope: SCOPE,
         state: data.state, nonce: data.nonce, code_challenge: createHash('sha256').update(data.verifier).digest('base64url'), code_challenge_method: 'S256' })) authorize.searchParams.set(k, v);
       send(res, 200, { authorizeUrl: authorize.href }); return true;
     } catch (e) {

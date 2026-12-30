@@ -236,3 +236,19 @@ test('safe observer logger failures are contained and stop/start is idempotent',
   c.start(); await flush(); await c.stop(); await c.stop(); assert.equal(timers.clears, 1);
   assert.equal(c.start(), true); await flush(); await c.stop(); assert.equal(timers.intervals, 2);
 });
+
+test('observer accepts https://app.mulchcheckout.com canonical origin and bounded store-limit overrides', async () => {
+  const f = goodFixture(), timers = fakeTimers();
+  const appOriginEnv = { ...env, APP_ORIGIN: 'https://app.mulchcheckout.com', MULCH_SHOPPER_OPERATIONS_STORE_LIMIT: '120' };
+  const c = module({ env: appOriginEnv, pool: f.pool, timers: timers.timers });
+  assert.equal(c.start(), true); await flush();
+  assert.ok(f.calls.some(call => call.text.endsWith('ORDER BY id LIMIT 120')));
+  await c.stop();
+  for (const invalidLimit of ['10', '1001', 'abc', '-5', '25.5']) {
+    const g = goodFixture(), t2 = fakeTimers();
+    const m = module({ env: { ...env, MULCH_SHOPPER_OPERATIONS_STORE_LIMIT: invalidLimit }, pool: g.pool, timers: t2.timers });
+    assert.equal(m.start(), true); await flush();
+    assert.ok(g.calls.some(call => call.text.endsWith('ORDER BY id LIMIT 25')));
+    await m.stop();
+  }
+});

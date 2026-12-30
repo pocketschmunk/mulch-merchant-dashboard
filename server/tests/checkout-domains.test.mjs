@@ -5,7 +5,9 @@ import { createServer, request as httpRequest } from 'node:http';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createCheckoutDomains, publicCheckoutDomainPath, CHECKOUT_DOMAIN_BUYER_POLICY,
+  APPLE_PAY_ASSOCIATION_PATH, applePayDomainAssociation,
   CHECKOUT_DOMAIN_RENDER_SERVICE as SERVICE, CHECKOUT_DOMAIN_RENDER_OWNER as OWNER } from '../src/checkout-domains.js';
+import { securityHeaders } from '../src/static.js';
 import { createCheckoutDomainRenderProvider, createCheckoutDomainProbe, checkoutDomainHostname,
   checkoutDomainPublicIPv4 } from '../src/checkout-domains-provider.js';
 import { errorResponse } from '../src/security.js';
@@ -18,7 +20,7 @@ const ENV = { APP_ORIGIN: 'https://merchant.mulchcheckout.com', MULCH_CHECKOUT_D
   MULCH_CHECKOUT_DOMAINS_RENDER_TARGET: TARGET };
   const TLS = { authorized: true, hostname: HOST, notBefore: new Date(Date.now() - 60000).toISOString(),
   notAfter: new Date(Date.now() + 86400000).toISOString(), fingerprint: Array(32).fill('AA').join(':') };
-function fixture({ approval = false, timeout = 20000, admin = false } = {}) {
+function fixture({ approval = false, timeout = 20000, admin = false, extraEnv = {} } = {}) {
   const user = { id: admin ? OWNER_ADMIN_USER_ID : randomUUID(), email: admin ? OWNER_ADMIN_EMAIL : 'owner@domain-merchant.com' };
   const row = { id: randomUUID(), owner_id: user.id, shop_domain: 'domain-merchant.myshopify.com', country: 'US',
     consent: true, plan: 'standard', owner_admin_access: admin,
@@ -111,7 +113,7 @@ function fixture({ approval = false, timeout = 20000, admin = false } = {}) {
     async authorize(id, capability) { assert.equal(id, checkoutId); if (capability !== token) { const error = new Error('Denied'); error.status = 404; error.code = 'not_found'; throw error; } return { ...authorized }; },
     async get() { return { id: checkoutId, summary, status: 'prepared' }; },
     async pay(id, capability, input) { calls.pay++; assert.equal(input.confirmationToken, 'isolated-no-payment'); return { id, summary, status: 'prepared' }; } };
-  const env = { ...ENV, ...(approval ? { MULCH_CHECKOUT_DOMAINS_PROVIDER_MUTATIONS_APPROVED: 'yes', MULCH_CHECKOUT_DOMAINS_COST_APPROVED: 'yes' } : {}) };
+  const env = { ...ENV, ...(approval ? { MULCH_CHECKOUT_DOMAINS_PROVIDER_MUTATIONS_APPROVED: 'yes', MULCH_CHECKOUT_DOMAINS_COST_APPROVED: 'yes' } : {}), ...extraEnv };
   const domains = createCheckoutDomains({ pool, env, models, shopify, entitlements: { access: async () => ({ hasAccess: state.hasAccess }) },
     shopperCheckout, provider, probe, verificationTimeoutMs: timeout });
   const session = { user };
@@ -136,7 +138,8 @@ async function loopback(f, work) {
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers } }, response => {
         const chunks = []; response.on('data', chunk => chunks.push(chunk)); response.on('error', reject);
         response.on('end', () => { const text = Buffer.concat(chunks).toString('utf8');
-          resolve({ status: response.statusCode, headers: response.headers, data: text ? JSON.parse(text) : null }); });
+          const isJson = String(response.headers['content-type'] || '').includes('application/json');
+          resolve({ status: response.statusCode, headers: response.headers, text, data: text && isJson ? JSON.parse(text) : null }); });
       });
       transport.on('error', reject); transport.end(body !== undefined ? JSON.stringify(body) : undefined);
     });
@@ -459,4 +462,68 @@ test('owner capacity reports exact successful counts and decimal estimates witho
     return { includedLimit: 2, used: 1, scope: 'workspace', conservative: true, inventoryComplete: true };
   };
   await assert.rejects(f.domains.status(f.session, f.row));
+});
+
+test('verified custom domain serves Apple Pay domain association only when configured and rejects invalid payloads or methods', async () => {
+  assert.equal(applePayDomainAssociation({}), null);
+  assert.equal(applePayDomainAssociation({ MULCH_APPLE_PAY_DOMAIN_ASSOCIATION: '   ' }), null);
+  assert.equal(applePayDomainAssociation({ MULCH_APPLE_PAY_DOMAIN_ASSOCIATION: 'bad\u0000byte' }), null);
+  const unconfigured = fixture(); await unconfigured.liveFixture();
+  await assert.rejects(unconfigured.domains.guardHost({ method: 'GET', headers: { host: HOST } }, new URL(`https://placeholder${APPLE_PAY_ASSOCIATION_PATH}`)), { code: 'not_found' });
+  await loopback(unconfigured, async request => {
+    assert.equal((await request(APPLE_PAY_ASSOCIATION_PATH)).status, 404);
+  });
+  const payload = '7B2276657273696F6E223A312C226D65726368616E74223A2277686F70227D';
+  const configured = fixture({ extraEnv: { MULCH_APPLE_PAY_DOMAIN_ASSOCIATION: `  ${payload}\n` } });
+  await configured.liveFixture();
+  assert.equal((await configured.domains.guardHost({ method: 'GET', headers: { host: HOST } }, new URL(`https://placeholder${APPLE_PAY_ASSOCIATION_PATH}`))).custom, true);
+  await assert.rejects(configured.domains.guardHost({ method: 'POST', headers: { host: HOST } }, new URL(`https://placeholder${APPLE_PAY_ASSOCIATION_PATH}`)), { code: 'not_found' });
+  await assert.rejects(configured.domains.guardHost({ method: 'GET', headers: { host: HOST } }, new URL(`https://placeholder${APPLE_PAY_ASSOCIATION_PATH}?x=1`)), { code: 'not_found' });
+  await loopback(configured, async request => {
+    const ok = await request(APPLE_PAY_ASSOCIATION_PATH);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers['content-type'], 'text/plain; charset=utf-8');
+    assert.equal(ok.text, payload);
+    assert.equal((await request(APPLE_PAY_ASSOCIATION_PATH, { method: 'POST' })).status, 404);
+    assert.equal((await request(`${APPLE_PAY_ASSOCIATION_PATH}?extra=1`)).status, 404);
+  });
+});
+
+test('verified custom domain redirects portal, subscription enrollment, and offer entrypoints cleanly to canonical APP_ORIGIN while blocking foreign stores and APIs', async () => {
+  const f = fixture(); await f.liveFixture();
+  const offerId = randomUUID();
+  const foreignStoreId = randomUUID();
+  await loopback(f, async request => {
+    const portalRoot = await request('/customer-portal');
+    assert.equal(portalRoot.status, 303);
+    assert.equal(portalRoot.headers.location, `${ENV.APP_ORIGIN}/customer-portal/${f.row.id}`);
+    assert.equal(portalRoot.headers['referrer-policy'], 'no-referrer');
+    const portalBound = await request(`/customer-portal/${f.row.id}`);
+    assert.equal(portalBound.status, 303);
+    assert.equal(portalBound.headers.location, `${ENV.APP_ORIGIN}/customer-portal/${f.row.id}`);
+    assert.equal((await request(`/customer-portal/${foreignStoreId}`)).status, 404);
+    assert.equal((await request('/customer-portal', { method: 'POST' })).status, 404);
+    assert.equal((await request('/customer-portal?foo=bar')).status, 400);
+    const offerPath = `/customer-offers/checkouts/${f.checkoutId}`;
+    const offerRes = await request(offerPath);
+    assert.equal(offerRes.status, 303);
+    assert.equal(offerRes.headers.location, `${ENV.APP_ORIGIN}${offerPath}`);
+    const subPath = `/customer-subscriptions/checkouts/${f.checkoutId}/offers/${offerId}`;
+    const subRes = await request(subPath);
+    assert.equal(subRes.status, 303);
+    assert.equal(subRes.headers.location, `${ENV.APP_ORIGIN}${subPath}`);
+    assert.equal((await request(subPath, { method: 'POST' })).status, 404);
+    assert.equal((await request('/api/customer-portal/session')).status, 404);
+  });
+});
+
+test('Permissions-Policy keeps payment=() by default and allows Whop Elements payment only when MULCH_EXPRESS_WALLETS_VERIFIED=yes on shopper pages', () => {
+  const collect = (env, shopper) => {
+    const headers = {};
+    securityHeaders({ setHeader(k, v) { headers[k] = v; } }, env, shopper, false);
+    return headers['Permissions-Policy'];
+  };
+  assert.equal(collect({}, true), 'camera=(), microphone=(), geolocation=(), payment=()');
+  assert.equal(collect({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' }, false), 'camera=(), microphone=(), geolocation=(), payment=()');
+  assert.equal(collect({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' }, true), 'camera=(), microphone=(), geolocation=(), payment=(self "https://cdn.whop.com")');
 });

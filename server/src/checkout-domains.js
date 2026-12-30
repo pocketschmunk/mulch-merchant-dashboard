@@ -10,15 +10,27 @@ import { createCheckoutDomainRenderProvider, createCheckoutDomainProbe, checkout
 export { createCheckoutDomainRenderProvider, createCheckoutDomainProbe, CHECKOUT_DOMAIN_RENDER_SERVICE,
   CHECKOUT_DOMAIN_RENDER_OWNER } from './checkout-domains-provider.js';
 export const CHECKOUT_DOMAIN_BUYER_POLICY = 'mulch-domain-checkout-2026-12-10';
+export const APPLE_PAY_ASSOCIATION_PATH = '/.well-known/apple-developer-merchantid-domain-association';
 export const CHECKOUT_DOMAIN_SHOP_QUERY = `query MulchCheckoutDomainOwnership {
   shop { id myshopifyDomain primaryDomain { host } }
 }`;
 const UUID_PATH = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
 const PUBLIC_API = new RegExp(`^/api/checkout-domain/(?:store|checkouts(?:/${UUID_PATH}(?:/pay)?)?)$`, 'i');
 const PUBLIC_PAGE = new RegExp(`^/checkout(?:/(?:store|shopper)/${UUID_PATH})?$`, 'i');
+const PORTAL_ENTRY = new RegExp(`^/customer-portal(?:/(${UUID_PATH}))?$`, 'i');
+const SUBSCRIPTION_ENTRY = new RegExp(`^/customer-subscriptions/checkouts/${UUID_PATH}/offers/${UUID_PATH}$`, 'i');
+const OFFER_ENTRY = new RegExp(`^/customer-offers/(?:checkouts|cancellation-intents|acceptances)/${UUID_PATH}$`, 'i');
+const HANDOFF_PAGE = pathname => PORTAL_ENTRY.test(pathname) || SUBSCRIPTION_ENTRY.test(pathname) || OFFER_ENTRY.test(pathname);
 const PROTECTED = new RegExp(`^/api/stores/(${UUID_PATH})/checkout-domain(?:/(claim|provision|verify|disable))?$`, 'i');
+export function applePayDomainAssociation(env = {}) {
+  const raw = env?.MULCH_APPLE_PAY_DOMAIN_ASSOCIATION;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 65536 || !/^[\x20-\x7e\r\n]+$/.test(trimmed)) return null;
+  return trimmed;
+}
 /** Exact public namespace only. NEVER use startsWith('/api') as an auth bypass. */
-export const publicCheckoutDomainPath = pathname => typeof pathname === 'string' && (PUBLIC_API.test(pathname) || PUBLIC_PAGE.test(pathname));
+export const publicCheckoutDomainPath = pathname => typeof pathname === 'string' && (PUBLIC_API.test(pathname) || PUBLIC_PAGE.test(pathname) || HANDOFF_PAGE(pathname));
 export const checkoutDomainAssetPath = pathname => typeof pathname === 'string'
   && /^\/assets\/[A-Za-z0-9_-]+\.(?:js|css|png|jpg|jpeg|webp|svg|woff2)$/.test(pathname);
 const unavailable = () => fail('checkout_domains_unavailable', 'Custom checkout domains require configured exact-service providers and the installed domain schema. No verification or live availability is implied.', 503);
@@ -587,9 +599,19 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
       notFound();
     }
     const binding = await resolveHost(host);
+    if (url.pathname === APPLE_PAY_ASSOCIATION_PATH) {
+      if (req.method !== 'GET' || url.search || !applePayDomainAssociation(settings)) notFound();
+      return Object.freeze({ custom: true, binding });
+    }
     if (!publicCheckoutDomainPath(url.pathname) && !checkoutDomainAssetPath(url.pathname)) notFound();
     const pageStore = new RegExp(`^/checkout/store/(${UUID_PATH})$`, 'i').exec(url.pathname);
     if (pageStore && pageStore[1].toLowerCase() !== binding.storeId) notFound();
+    const portalMatch = PORTAL_ENTRY.exec(url.pathname);
+    if (portalMatch) {
+      if (req.method && req.method !== 'GET') notFound();
+      if (portalMatch[1] && portalMatch[1].toLowerCase() !== binding.storeId) notFound();
+    }
+    if ((SUBSCRIPTION_ENTRY.test(url.pathname) || OFFER_ENTRY.test(url.pathname)) && req.method && req.method !== 'GET') notFound();
     if (url.search) fail('invalid_input', 'Custom checkout routes accept no query parameters.');
     return Object.freeze({ custom: true, binding });
   }
@@ -620,9 +642,31 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
       else notFound();
       send(res, req.method === 'POST' && action === 'claim' ? 201 : 200, result); return true;
     }
+    if (url.pathname === APPLE_PAY_ASSOCIATION_PATH) {
+      const association = applePayDomainAssociation(settings);
+      if (req.method !== 'GET' || url.search || !association) notFound();
+      await resolveHost(requestHost(req));
+      const body = Buffer.from(association, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'public, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer'
+      });
+      res.end(body); return true;
+    }
     if (!publicCheckoutDomainPath(url.pathname)) return false;
     if (url.search) fail('invalid_input', 'Custom checkout routes accept no query parameters.');
     const binding = await resolveHost(requestHost(req));
+    if (HANDOFF_PAGE(url.pathname)) {
+      if (req.method !== 'GET') notFound();
+      const portalMatch = PORTAL_ENTRY.exec(url.pathname);
+      if (portalMatch && portalMatch[1] && portalMatch[1].toLowerCase() !== binding.storeId) notFound();
+      const targetPath = portalMatch ? `/customer-portal/${binding.storeId}` : url.pathname;
+      res.writeHead(303, { Location: `${settings.APP_ORIGIN}${targetPath}`, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
+      res.end(); return true;
+    }
     if (url.pathname === '/checkout' && req.method === 'GET') {
       res.writeHead(303, { Location: `/checkout/store/${binding.storeId}`, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' });
       res.end(); return true;

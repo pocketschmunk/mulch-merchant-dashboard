@@ -10,7 +10,10 @@ export function securityHeaders(res, env, shopper = false, trackingPage = false)
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  const expressWallets = shopper && env.MULCH_EXPRESS_WALLETS_VERIFIED === 'yes';
+  res.setHeader('Permissions-Policy', expressWallets
+    ? 'camera=(), microphone=(), geolocation=(), payment=(self "https://cdn.whop.com")'
+    : 'camera=(), microphone=(), geolocation=(), payment=()');
   // Generated from @whop/elements1.10.0 contentSecurityPolicy().directives.
   // Card-only configuration is enforced by the shopper SDK and server token check.
   const sources = directive => elementsDirectives[directive].join(' ');

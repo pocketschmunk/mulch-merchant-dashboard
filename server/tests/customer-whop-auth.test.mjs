@@ -143,7 +143,7 @@ function fixture(overrides = {}) {
     if (path === '/oauth/token') {
       assert.ok([...data[names[0]].values()].every(r => r.consumed_at));
       assert.ok(f.commitCount > 0, 'Consumption COMMIT must finish before native token exchange');
-      assert.equal(body.client_id, APP); assert.equal(body.redirect_uri, `${ORIGIN}/api/customer-auth/callback`);
+      assert.equal(body.client_id, APP); assert.equal(body.redirect_uri, `${env.APP_ORIGIN}/api/customer-auth/callback`);
       assert.equal(body.grant_type, 'authorization_code'); assert.equal(body.client_secret, undefined);
       if (f.throwToken) throw new Error(`DO_NOT_EXPOSE ${f.access}`);
       value = { access_token: f.access, refresh_token: f.refresh, expires_in: f.tokenExpires, token_type: 'Bearer', scope: f.scopes, ...f.tokenOverride };
@@ -858,4 +858,25 @@ test('failed outcome persistence leaves the committed submission sealed and neve
   assert.equal(f.setupRow().state,'submitting');noPrivate(failed.value);noPrivate(output);
   f.throwOutcome=false;const read=await f.call('setup',{body:command});assert.equal(read.value.status,'unknown');assert.equal(read.value.canCheckStatus,false);
   assert.equal(count(f,'/api/v1/setup_intents','POST'),1);assert.equal(f.outcomes.size,0);
+});
+
+test('customer Whop OAuth accepts https://app.mulchcheckout.com canonical origin for authorize, callback and setup return_url', async () => {
+  const appOrigin = 'https://app.mulchcheckout.com';
+  const f = fixture({ APP_ORIGIN: appOrigin });
+  assert.equal(f.controller.configured, true);
+  await f.call('prepare', { headers: { origin: appOrigin } });
+  const start = await f.call('start', { headers: { origin: appOrigin } });
+  assert.equal(start.status, 200);
+  const authUrl = new URL(start.value.authorizeUrl);
+  assert.equal(authUrl.searchParams.get('redirect_uri'), `${appOrigin}/api/customer-auth/callback`);
+  const state = authUrl.searchParams.get('state');
+  const cb = await f.call(`/api/customer-auth/callback?${new URLSearchParams({ state, code: 'code_AppOrigin' })}`);
+  assert.equal(cb.status, 303);
+  assert.equal(f.calls.find(c => c.path === '/oauth/token').body.redirect_uri, `${appOrigin}/api/customer-auth/callback`);
+  const sess = await f.call('session', { headers: { origin: appOrigin } });
+  assert.equal(sess.status, 200);
+  assert.equal(sess.value.signedIn, true);
+  const setup = await f.call('setup', { headers: { origin: appOrigin }, body: f.command() });
+  assert.equal(setup.status, 200);
+  assert.equal(f.calls.find(c => c.path === '/api/v1/setup_intents').body.return_url, `${appOrigin}/customer-subscriptions/checkouts/${f.c.id}/offers/${f.offer.id}`);
 });

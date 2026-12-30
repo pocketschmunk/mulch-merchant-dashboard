@@ -1,7 +1,15 @@
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const SERVICE_ID = 'srv-dc3mffl9el5s738v1960';
-const ORIGIN = 'https://mulch-merchant-dashboard.onrender.com';
-const QUERY_TIMEOUT_MS = 3000, INTERVAL_MS = 60000, STORE_LIMIT = 25, BATCH = 5, INCIDENT_LIMIT = 50;
+const ALLOWED_ORIGINS = new Set([
+  'https://mulch-merchant-dashboard.onrender.com',
+  'https://app.mulchcheckout.com',
+]);
+const QUERY_TIMEOUT_MS = 3000, INTERVAL_MS = 60000, DEFAULT_STORE_LIMIT = 25, MAX_STORE_LIMIT = 1000, BATCH = 5, INCIDENT_LIMIT = 50;
+function configuredStoreLimit(raw) {
+  if (typeof raw !== 'string' || !/^[1-9][0-9]*$/.test(raw.trim())) return DEFAULT_STORE_LIMIT;
+  const parsed = Number(raw.trim());
+  return Number.isSafeInteger(parsed) && parsed >= DEFAULT_STORE_LIMIT && parsed <= MAX_STORE_LIMIT ? parsed : DEFAULT_STORE_LIMIT;
+}
 const COUNTS = Object.freeze({ fee_review: 'feeReview', fee_pending: 'feePending', order_review: 'orderReview',
   missing_order: 'missingOrders', completion_review: 'completionReview', stalled_job: 'stalledJobs' });
 const FEE_ISSUES = Object.freeze(['manual_reconciliation_required', 'provider_outcome_unknown',
@@ -117,10 +125,11 @@ const countValue = value => {
 export function createShopperOperations({ pool, env = {}, logger = value => console.warn(value),
   clock = () => Date.now(), timers = { setInterval, clearInterval } } = {}) {
   const settings = Object.freeze({ ...env });
-  const configured = settings.RENDER_SERVICE_ID === SERVICE_ID && settings.APP_ORIGIN === ORIGIN
+  const storeLimit = configuredStoreLimit(settings.MULCH_SHOPPER_OPERATIONS_STORE_LIMIT);
+  const configured = settings.RENDER_SERVICE_ID === SERVICE_ID && ALLOWED_ORIGINS.has(settings.APP_ORIGIN)
     && typeof pool?.query === 'function';
   let timer = null, busy = null, stopped = true, rotation = 0, monitorUnavailable = false;
-  const signatures = new Map(); // At most the current bounded list of 25 stores.
+  const signatures = new Map(); // Bounded to the current storeLimit list.
   const query = (text, values = []) => pool.query({ text, values, query_timeout: QUERY_TIMEOUT_MS });
   const checkedAt = () => {
     try { const result = new Date(clock()).toISOString(); return result; }
@@ -182,8 +191,8 @@ export function createShopperOperations({ pool, env = {}, logger = value => cons
     if (stopped) return;
     let stores;
     try {
-      stores = (await query(`SELECT id,owner_id FROM mulch_app_stores ORDER BY id LIMIT ${STORE_LIMIT}`)).rows;
-      if (!Array.isArray(stores) || stores.length > STORE_LIMIT
+      stores = (await query(`SELECT id,owner_id FROM mulch_app_stores ORDER BY id LIMIT ${storeLimit}`)).rows;
+      if (!Array.isArray(stores) || stores.length > storeLimit
         || stores.some(row => !validId(row.id) || !validId(row.owner_id))
         || new Set(stores.map(row => row.id.toLowerCase())).size !== stores.length) throw new Error('unavailable');
     } catch { unavailableLog(); return; }

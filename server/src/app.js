@@ -22,6 +22,7 @@ import { buildCheckoutLoader } from './checkout-loader.js';
 import { merchantEmbedBinding } from './shopify-merchant-apps.js';
 import { createShopperOperations } from './shopper-operations.js';
 import { createProductRuntimes, isProductRuntimePublicPath } from './product-runtimes.js';
+import { APPLE_PAY_ASSOCIATION_PATH, applePayDomainAssociation } from './checkout-domains.js';
 import { createMerchantPaymentActivation } from './merchant-payment-activation.js';
 
 const MUTATIONS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -128,6 +129,19 @@ export function createApp({ pool, env = process.env, auth, entitlements, shopify
         return send(res, 200, await shopperCompletion.webhook(req));
       }
       if (req.method === 'GET' && pathname === '/healthz') return send(res, 200, { ok: true, sourceOnly: true });
+      if (pathname === APPLE_PAY_ASSOCIATION_PATH) {
+        const association = applePayDomainAssociation(env);
+        if (req.method !== 'GET' || url.search || !association) fail('not_found', 'Route not found.', 404);
+        const body = Buffer.from(association, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Length': body.length,
+          'Cache-Control': 'public, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer'
+        });
+        return res.end(body);
+      }
       if (req.method === 'GET' && pathname === '/api/public-config') return send(res, 200, {
         brand: 'Mulch Checkout', authMode: 'email', authConfigured: auth.configured === true,
         checkoutOrigin: 'https://pay.mulchcheckout.com', policy: { tiers: TIERS, monthlyPlans: { standard: 150, premium: 250 } }, sourceOnly: true

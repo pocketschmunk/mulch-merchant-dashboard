@@ -131,8 +131,9 @@ test('native financial and posting queries select the documented order taxesIncl
   for(const query of [CUSTOMER_REFUND_ORDER_QUERY,CUSTOMER_REFUND_POSTING_QUERY]) {
     assert.equal((query.match(/\btaxesIncluded\b/g)||[]).length,1);
     assert.match(query,/order\(id: \$id\) \{[^]*?\bid taxesIncluded\b/);
-    assert.match(query,/refundLineItems\(first: 100\).*?[^]*?subtotalSet/);
-    assert.match(query,/refundShippingLines\(first: 100\).*?[^]*?subtotalAmountSet/);
+    assert.match(query,/refundLineItems\(first: 25\).*?[^]*?subtotalSet/);
+    assert.match(query,/refundShippingLines\(first: 5\).*?[^]*?subtotalAmountSet/);
+    assert.doesNotMatch(query,/first: (100|250)\b/);
   }
 });
 test('inclusive line, shipping and mixed partial/full/zero-tax refunds normalize once and keep immutable receipts',async t=>{

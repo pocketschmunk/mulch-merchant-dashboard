@@ -133,11 +133,17 @@ export function createProvider(config, transport) {
         }
         const throttled = status === 429 || (Array.isArray(gql) && gql.length > 0 && gql.every(error => error?.extensions?.code === 'THROTTLED'));
         if (throttled && attempt < 2) { await sleep(Math.min(500 * (attempt + 1), remaining(deadline))); continue; }
+        console.error(JSON.stringify({ event: 'mulch_shopify_graphql_read_error', status: status ?? null,
+          gqlCodes: Array.isArray(gql) ? gql.map(e => e?.extensions?.code ?? null).slice(0, 5) : null }));
         providerFail();
       }
       if (!result?.data || typeof result.data !== 'object') providerFail();
       const cost = result.extensions?.cost;
-      if (cost && (Number(cost.requestedQueryCost) > 1000 || Number(cost.actualQueryCost) > 1000)) providerFail();
+      if (cost && (Number(cost.requestedQueryCost) > 1000 || Number(cost.actualQueryCost) > 1000)) {
+        console.error(JSON.stringify({ event: 'mulch_shopify_graphql_cost_exceeded',
+          requestedQueryCost: Number(cost.requestedQueryCost), actualQueryCost: Number(cost.actualQueryCost) }));
+        providerFail();
+      }
       const throttle = cost?.throttleStatus;
       if (throttle && Number.isFinite(throttle.currentlyAvailable) && throttle.currentlyAvailable < 200 && Number.isFinite(throttle.restoreRate) && throttle.restoreRate > 0) {
         const wait = Math.min(1000, Math.ceil((200 - throttle.currentlyAvailable) / throttle.restoreRate * 1000));

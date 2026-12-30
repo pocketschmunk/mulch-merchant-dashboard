@@ -49,13 +49,13 @@ export const CUSTOMER_REFUND_ORDER_QUERY = `query MulchCustomerRefundFinancialOr
   order(id: $id) { id taxesIncluded sourceIdentifier tags customAttributes { key value } test cancelledAt currencyCode presentmentCurrencyCode
     totalPriceSet { ${MONEY_FIELDS} } totalTaxSet { ${MONEY_FIELDS} }
     totalReceivedSet { ${MONEY_FIELDS} } totalRefundedSet { ${MONEY_FIELDS} } netPaymentSet { ${MONEY_FIELDS} }
-    transactions(first: 250) { ${TRANSACTION_FIELDS} } transactionsCount { count precision }
-    lineItems(first: 100) { pageInfo { hasNextPage } nodes { id quantity } }
+    transactions(first: 50) { ${TRANSACTION_FIELDS} } transactionsCount { count precision }
+    lineItems(first: 50) { pageInfo { hasNextPage } nodes { id quantity } }
     refunds { id order { id } totalRefundedSet { ${MONEY_FIELDS} }
-      transactions(first: 250) { pageInfo { hasNextPage } nodes { ${TRANSACTION_FIELDS} } }
-      refundLineItems(first: 100) { pageInfo { hasNextPage } nodes { lineItem { id } quantity restockType restocked
+      transactions(first: 10) { pageInfo { hasNextPage } nodes { ${TRANSACTION_FIELDS} } }
+      refundLineItems(first: 25) { pageInfo { hasNextPage } nodes { lineItem { id } quantity restockType restocked
         subtotalSet { ${MONEY_FIELDS} } totalTaxSet { ${MONEY_FIELDS} } } }
-      refundShippingLines(first: 100) { pageInfo { hasNextPage } nodes { id subtotalAmountSet { ${MONEY_FIELDS} } taxAmountSet { ${MONEY_FIELDS} } } }
+      refundShippingLines(first: 5) { pageInfo { hasNextPage } nodes { id subtotalAmountSet { ${MONEY_FIELDS} } taxAmountSet { ${MONEY_FIELDS} } } }
     }
   }
 }`;
@@ -77,7 +77,7 @@ export function verifyCustomerRefundFinancialProof(data, binding, attempt, order
     mulch_payment_id: binding.paymentId, mulch_store_id: binding.storeId, mulch_account_id: binding.accountId, mulch_shop_id: binding.shopId })) {
     if (order.customAttributes.filter(a => a.key === key).length !== 1 || order.customAttributes.find(a => a.key === key)?.value !== value) mismatch();
   }
-  if (!Array.isArray(order.transactions) || order.transactions.length > 250 || order.transactionsCount?.precision !== 'EXACT'
+  if (!Array.isArray(order.transactions) || order.transactions.length > 50 || order.transactionsCount?.precision !== 'EXACT'
     || order.transactionsCount.count !== order.transactions.length || !Array.isArray(order.refunds) || order.refunds.length > 1000) mismatch();
   const sales = order.transactions.filter(t => ['SALE', 'CAPTURE'].includes(t.kind));
   if (sales.length !== 1) mismatch();
@@ -96,7 +96,7 @@ export function verifyCustomerRefundFinancialProof(data, binding, attempt, order
   const total = refundNativeMoney(order.totalRefundedSet);
   if (total !== transactionTotal || total > gross || total > cents(refundedMinor) || refundNativeMoney(order.netPaymentSet) !== gross - total) mismatch();
   const lines = new Map();
-  for (const line of nodes(order.lineItems, 100)) {
+  for (const line of nodes(order.lineItems, 50)) {
     if (!refundGid('LineItem', line.id) || lines.has(line.id) || !Number.isSafeInteger(line.quantity) || line.quantity < 1) mismatch();
     lines.set(line.id, line);
   }
@@ -104,7 +104,7 @@ export function verifyCustomerRefundFinancialProof(data, binding, attempt, order
   for (const refund of order.refunds) {
     if (!refundGid('Refund', refund.id) || refund.order?.id !== orderId || refunds.has(refund.id)) mismatch();
     const amount = refundNativeMoney(refund.totalRefundedSet); let actual = 0n;
-    const refundTransactions = nodes(refund.transactions, 250);
+    const refundTransactions = nodes(refund.transactions, 10);
     for (const t of refundTransactions) {
       const original = transactions.get(t.id);
       if (t.kind !== 'REFUND' || !original || seenTransactions.has(t.id) || !isDeepStrictEqual(original, t)) mismatch();
@@ -137,7 +137,7 @@ export function verifyCustomerRefundFinancialAllocation(input, refund, native, p
   }).sort((a,b) => a.lineItemId.localeCompare(b.lineItemId));
   const amounts = Object.fromEntries(['goodsMinor','taxMinor','shippingMinor','otherMinor'].map(k => [k, cents(input[k]).toString()]));
   if (Object.values(amounts).reduce((n,v) => n + cents(v), 0n) !== cents(refund.amountMinor) || cents(refund.amountMinor) <= 0n) mismatch();
-  const nativeLines = nodes(refund.refund.refundLineItems, 100), shipping = nodes(refund.refund.refundShippingLines, 100);
+  const nativeLines = nodes(refund.refund.refundLineItems, 25), shipping = nodes(refund.refund.refundShippingLines, 5);
   if (typeof native.order.taxesIncluded !== 'boolean') mismatch();
   let goods = 0n, tax = 0n, shippingMinor = 0n;
   const actual = nativeLines.map(l => {
@@ -278,14 +278,14 @@ export function customerRefundPostingAllocation(input, refund, native) {
   const used = { goods: 0n, tax: 0n, shipping: 0n, quantities: new Map() };
   for (const existing of native.refunds.values()) {
     const existingLines = new Set();
-    for (const l of nodes(existing.refund.refundLineItems, 100)) {
+    for (const l of nodes(existing.refund.refundLineItems, 25)) {
       if (!native.lines.has(l.lineItem?.id) || existingLines.has(l.lineItem.id)) mismatch();
       existingLines.add(l.lineItem.id); integer(l.quantity, 'Previously refunded quantity', 1, 100000);
       const component = exclusiveRefundComponent(l.subtotalSet, l.totalTaxSet, native.order.taxesIncluded);
       used.tax += component.tax; used.goods += component.amount;
       used.quantities.set(l.lineItem?.id, (used.quantities.get(l.lineItem?.id) ?? 0) + l.quantity);
     }
-    for (const s of nodes(existing.refund.refundShippingLines, 100)) {
+    for (const s of nodes(existing.refund.refundShippingLines, 5)) {
       const component = exclusiveRefundComponent(s.subtotalAmountSet, s.taxAmountSet, native.order.taxesIncluded);
       used.tax += component.tax; used.shipping += component.amount;
     }
@@ -349,14 +349,26 @@ async function recordManualRefund({ shop, accessToken, deadline, checkOwnership,
   postingVariables(variables);
   await checkOwnership();
   let read = await client.request(CUSTOMER_REFUND_POSTING_QUERY, { variables, retries: 0 });
-  if (read.errors) unavailable();
+  if (read.errors) {
+    const gql = Array.isArray(read.errors) ? read.errors : read.errors.graphQLErrors;
+    console.error(JSON.stringify({ event: 'mulch_customer_refund_native_read_error', stage: 'initial',
+      status: read.errors?.networkStatusCode ?? null,
+      gqlCodes: Array.isArray(gql) ? gql.map(e => e?.extensions?.code ?? null).slice(0, 5) : null }));
+    unavailable();
+  }
   let native = verifyCustomerRefundFinancialProof(read.data, binding, command.attempt, variables.id, command.refundedMinor);
   const corrected = findCustomerRefundPosting(native, customerRefundReference(binding, command.refund.id)) ? variables
     : customerRefundInclusiveShippingVariables(variables, native, command.allocations);
   if (!isDeepStrictEqual(corrected, variables)) {
     variables = corrected; await checkOwnership();
     read = await client.request(CUSTOMER_REFUND_POSTING_QUERY, { variables, retries: 0 });
-    if (read.errors) unavailable();
+    if (read.errors) {
+      const gql = Array.isArray(read.errors) ? read.errors : read.errors.graphQLErrors;
+      console.error(JSON.stringify({ event: 'mulch_customer_refund_native_read_error', stage: 'inclusive_shipping',
+        status: read.errors?.networkStatusCode ?? null,
+        gqlCodes: Array.isArray(gql) ? gql.map(e => e?.extensions?.code ?? null).slice(0, 5) : null }));
+      unavailable();
+    }
     native = verifyCustomerRefundFinancialProof(read.data, binding, command.attempt, variables.id, command.refundedMinor);
   }
   const found = findCustomerRefundPosting(native, customerRefundReference(binding, command.refund.id));

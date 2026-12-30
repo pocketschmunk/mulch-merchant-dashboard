@@ -110,7 +110,7 @@ BEGIN
     RETURN NEW;
   END IF;
   SELECT * INTO original FROM mulch_fee_attempts WHERE id=NEW.attempt_id FOR UPDATE;
-  IF NOT FOUND OR original.store_id IS DISTINCT FROM NEW.store_id OR original.payment_id IS DISTINCT FROM NEW.payment_id
+  IF NOT FOUND OR original.store_id::text IS DISTINCT FROM NEW.store_id::text OR original.payment_id IS DISTINCT FROM NEW.payment_id
     OR (NEW.command->'originalSale'->'amountSet'->'shopMoney'->>'currencyCode') IS DISTINCT FROM 'USD'
     OR (NEW.command->'originalSale'->'amountSet'->'presentmentMoney'->>'currencyCode') IS DISTINCT FROM 'USD'
     OR ((NEW.command->'originalSale'->'amountSet'->'shopMoney'->>'amount')::numeric*100) IS DISTINCT FROM original.gross_minor::numeric

@@ -60,7 +60,7 @@ BEGIN
   END IF;
   -- Serialize ONLY the local insert; never hold a transaction over provider I/O.
   SELECT * INTO original FROM mulch_fee_attempts WHERE id=NEW.attempt_id FOR UPDATE;
-  IF NOT FOUND OR original.store_id IS DISTINCT FROM NEW.store_id OR original.payment_id IS DISTINCT FROM NEW.payment_id
+  IF NOT FOUND OR original.store_id::text IS DISTINCT FROM NEW.store_id::text OR original.payment_id IS DISTINCT FROM NEW.payment_id
     OR original.counted_at IS NULL THEN
     RAISE EXCEPTION 'Original counted payment is required' USING ERRCODE='23514';
   END IF;

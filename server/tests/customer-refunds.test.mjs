@@ -257,6 +257,7 @@ test('posting suggestion and existing proof share exact inclusive/exclusive comp
 test('construction is inert, default gates disabled, no public customer self-refund bypass',async()=>{
   assert.equal(isCustomerRefundPublicPath('/api/shopper/refunds'),false);
   assert.equal(isCustomerRefundMerchantPath(`/api/stores/${STORE}/customer-refunds/reconcile`),true);
+  assert.equal(isCustomerRefundMerchantPath(`/api/stores/${STORE}/customer-refunds/sync`),true);
   let reads=0;const c=createCustomerRefunds({pool:{query:async()=>{reads++;throw Error('no schema');}}});assert.equal(reads,0);
   assert.equal(c.configured,false);assert.equal(c.nativeMutationSupported,false);
   await assert.rejects(c.reconcile(SESSION,ROW,body()),e=>e.code==='customer_refunds_unavailable');
@@ -443,4 +444,27 @@ test('new migration is append-only, cumulative bounded and leaves all old money/
   assert.ok(sql.includes("TG_OP <> 'INSERT'"));assert.ok(sql.includes('FOR UPDATE'));assert.ok(sql.includes('prior+NEW.amount_minor > original.gross_minor'));
   assert.ok(sql.includes('UNIQUE(shop_id,shopify_refund_id)'));assert.ok(sql.includes('IS TRUE'));
   assert.ok(!/\b(?:GRANT|DELETE FROM|TRUNCATE|DROP TABLE|ALTER TABLE mulch_fee|ALTER TABLE mulch_customer_refunds)\b/i.test(sql.replace(/--[^\n]*/g,'')));
+});
+test('automated order sync validates owner confirmation, surfaces no_refund_found, and reports already-recorded refunds without requiring manual refund IDs',async()=>{
+  const f=fixture();
+  const origQuery=f.pool.query;
+  f.pool.query=async(sql,args=[])=>{
+    if(sql.includes('mulch_customer_refund_posting_intents')&&sql.includes('to_regclass'))return {rows:[{intents:'table',receipts:'table'}]};
+    if(sql.includes('version=27'))return {rows:[{version:27}]};
+    if(sql.includes('UNION SELECT refund_id FROM mulch_customer_refund_reconciliations'))return {rows:[...f.records.keys()].map(refund_id=>({refund_id}))};
+    return origQuery(sql,args);
+  };
+  await assert.rejects(f.controller.sync(SESSION,ROW,{attemptId:ATTEMPT,confirmed:false,inventoryPolicy:'no_restock'}),e=>e.code==='customer_refund_intent_required');
+  const origStoreRow=f.models.storeRow;
+  f.models.storeRow=async()=>({...structuredClone(ROW),plan:'standard'});
+  await assert.rejects(f.controller.sync(SESSION,ROW,{attemptId:ATTEMPT,confirmed:true,inventoryPolicy:'no_restock'}),e=>e.code==='premium_required');
+  f.models.storeRow=origStoreRow;
+  f.rawRefunds.length=0;
+  const empty=await f.controller.sync(SESSION,ROW,{attemptId:ATTEMPT,confirmed:true,inventoryPolicy:'no_restock'});
+  assert.equal(empty.state,'no_refund_found');assert.deepEqual(empty.refunds,[]);assert.equal(f.calls.nativeWrites,0);
+  f.rawRefunds.push(refund('rf_first','2.00'));
+  await f.controller.reconcile(SESSION,ROW,body());
+  const done=await f.controller.sync(SESSION,ROW,{attemptId:ATTEMPT,confirmed:true,inventoryPolicy:'no_restock'});
+  assert.equal(done.state,'recorded');assert.equal(done.alreadyRecorded,true);assert.equal(done.refunds[0].refundId,'rf_first');
+  assert.equal(f.calls.nativeWrites,0);
 });

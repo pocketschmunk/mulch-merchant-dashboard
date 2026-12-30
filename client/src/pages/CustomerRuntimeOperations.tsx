@@ -3,7 +3,7 @@ import type { Requester } from '../lib/api';
 import { describeError, storePath } from '../lib/api';
 import { useBusinessDataRefresh } from '../lib/business-refresh';
 import type { Resource } from '../types';
-import { Field, Notice, Panel } from '../components/UI';
+import { Badge, Field, Notice, Panel, money } from '../components/UI';
 
 export type CustomerSubscriptionPublicationResult = {
   offerId: string; version: number; published: boolean; paymentsEnabled: boolean; nativeVerified: false;
@@ -182,29 +182,128 @@ export function CustomerUpsellPublisher({storeId,csrf,api,resources}:{storeId:st
   async function publish(unpublish=false){if(!offer||!confirmed||busy||!csrf)return;const version=scope.current;setBusy(true);setError('');try{await api(storePath(storeId,`customer-upsells/offers/${offer.id}/${unpublish?'unpublish':'publish'}`),{method:'POST',csrf,body:unpublish||offer.kind==='cancel-flow'?{version:offer.version}:{version:offer.version,variantId,quantity}});if(version===scope.current){setMessage(unpublish?'Offer publication revoked.':offer.kind==='cancel-flow'?'Retention version published. The customer must accept a fresh exact-total quote; the discount replaces rather than stacks with the original discount for one next renewal only. Publication does not enable payments.':'Offer version published. Every additional purchase needs explicit buyer acceptance; a verified previously saved card is available only with current genuine customer consent. Publication does not enable payments.');setConfirmed(false);}}catch(err){if(version===scope.current)setError(describeError(err));}finally{if(version===scope.current)setBusy(false);}}
   return <Panel title="Post-purchase offer publication">{error&&<Notice error>{error}</Notice>}{message&&<Notice>{message}</Notice>}<p>Saving an offer does not publish it. Published merchandise discounts use server-owned pricing and fresh tax and shipping quotes. Retention offers apply to one explicitly accepted future renewal; separately accepted delivery changes cannot be combined without a fresh combined agreement. Live payment configuration and native acceptance remain separate.</p><Field label="Saved offer"><select value={offerId} disabled={busy} onChange={event=>{setOfferId(event.target.value);setConfirmed(false);}}><option value="">Choose an owned draft</option>{offers.map(item=><option key={item.id} value={item.id}>{item.title} · version {item.version}{item.kind==='cancel-flow'?' · retention':''}</option>)}</select></Field>{offer?.kind!=='cancel-flow'&&<><Field label="Shopify Variant GID"><input value={variantId} onChange={event=>setVariantId(event.target.value)} autoComplete="off" placeholder="gid://shopify/ProductVariant/…"/></Field><Field label="Quantity"><input type="number" min={1} max={20} step={1} value={quantity} onChange={event=>setQuantity(Number(event.target.value))}/></Field></>}<label><input type="checkbox" checked={confirmed} disabled={busy} onChange={event=>setConfirmed(event.target.checked)}/> I explicitly authorize publishing or revoking this saved offer.</label><div className="row wrap"><button className="button primary" disabled={!offer||!confirmed||busy||!csrf} onClick={()=>void publish()}>Publish offer</button><button className="button" disabled={!offer||!confirmed||busy||!csrf} onClick={()=>void publish(true)}>Unpublish offer</button></div></Panel>;
 }
+type RefundOrderSummary = {
+  attemptId: string; shopifyOrderId: string; orderName: string; paymentId: string;
+  grossMinor: string; taxMinor: string; refundedMinor: string; currency: string; recordedAt: string | null;
+};
+type DiscoveredWhopRefund = {
+  refundId: string; status: string; amountMinor: string; networkInitiated: boolean;
+};
+type RefundRecordSummary = {
+  attemptId: string; refundId: string; amountMinor: string; state: string; issue?: string;
+  shopifyOrderId: string; shopifyRefundId?: string; nativeFinancialPostingVerified?: boolean; recordedAt?: string | null;
+};
+type RefundListResponse = {
+  orders?: RefundOrderSummary[];
+  items?: RefundRecordSummary[];
+  postingItems?: RefundRecordSummary[];
+  postingConfigured?: boolean;
+  reconciliationConfigured?: boolean;
+};
+type RefundActionResponse = {
+  message?: string; state?: string; issue?: string; refundedMinor?: string;
+  refunds?: DiscoveredWhopRefund[]; items?: RefundRecordSummary[];
+  alreadyRecorded?: boolean; nativeFinancialPostingVerified?: boolean;
+};
 export function CustomerRefundReconciliation({storeId,csrf,api}:{storeId:string;csrf:string;api:Requester}){
-  const [attemptId,setAttemptId]=useState(''),[refundId,setRefundId]=useState(''),[shopifyRefundId,setShopifyRefundId]=useState(''),[lineItemId,setLineItemId]=useState(''),[quantity,setQuantity]=useState(1),[amounts,setAmounts]=useState({goodsMinor:'0',taxMinor:'0',shippingMinor:'0',otherMinor:'0'}),[confirmed,setConfirmed]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
-  const [allocated,setAllocated]=useState(false);
-  const scope=useRef(0);useEffect(()=>{scope.current++;setAttemptId('');setRefundId('');setShopifyRefundId('');setLineItemId('');setAllocated(false);setConfirmed(false);setBusy(false);setError('');setMessage('');return()=>{scope.current++;};},[storeId,csrf,api]);
-  async function act(action:'inspect'|'reconcile'|'post'='inspect'){
-    if(busy||!csrf||!attemptId||(action!=='inspect'&&(!confirmed||!refundId))||(action==='reconcile'&&!shopifyRefundId))return;
+  const [orders,setOrders]=useState<RefundOrderSummary[]>([]),[recorded,setRecorded]=useState<RefundRecordSummary[]>([]),[loadingList,setLoadingList]=useState(false);
+  const [attemptId,setAttemptId]=useState(''),[discovered,setDiscovered]=useState<DiscoveredWhopRefund[]>([]),[refundId,setRefundId]=useState(''),[shopifyRefundId,setShopifyRefundId]=useState('');
+  const [lineItemId,setLineItemId]=useState(''),[quantity,setQuantity]=useState(1),[amounts,setAmounts]=useState({goodsMinor:'0',taxMinor:'0',shippingMinor:'0',otherMinor:'0'});
+  const [allocated,setAllocated]=useState(false),[confirmed,setConfirmed]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
+  const scope=useRef(0);
+  const loadList=useCallback(async()=>{
+    const version=scope.current;setLoadingList(true);
+    try{
+      const data=await api<RefundListResponse>(storePath(storeId,'customer-refunds'));
+      if(version!==scope.current)return;
+      const nextOrders=Array.isArray(data.orders)?data.orders:[];
+      const combined=[...(Array.isArray(data.postingItems)?data.postingItems:[]),...(Array.isArray(data.items)?data.items:[])];
+      setOrders(nextOrders);setRecorded(combined);
+      setAttemptId(prev=>prev&&nextOrders.some(o=>o.attemptId===prev)?prev:nextOrders[0]?.attemptId??'');
+    }catch(err){if(version===scope.current)setError(describeError(err));}
+    finally{if(version===scope.current)setLoadingList(false);}
+  },[storeId,api]);
+  useEffect(()=>{scope.current++;setOrders([]);setRecorded([]);setAttemptId('');setDiscovered([]);setRefundId('');setShopifyRefundId('');setLineItemId('');setAllocated(false);setConfirmed(false);setBusy(false);setError('');setMessage('');void loadList();return()=>{scope.current++;};},[storeId,csrf,api,loadList]);
+  const selectedOrder=orders.find(o=>o.attemptId===attemptId)??null;
+  const orderLabel=(order:RefundOrderSummary)=>{
+    const posted=recorded.filter(r=>r.attemptId===order.attemptId&&r.state==='recorded');
+    const postedMinor=posted.reduce((sum,r)=>sum+Number(r.amountMinor||0),0);
+    const whopRefunded=Number(order.refundedMinor||0);
+    const status=postedMinor>0&&postedMinor>=whopRefunded&&whopRefunded>0?'Synced to Shopify'
+      :whopRefunded>0?`Whop refunded ${money(whopRefunded)} · Ready to sync`
+      :'Paid';
+    return `${order.orderName} · ${money(Number(order.grossMinor))} USD · ${status}`;
+  };
+  async function act(action:'sync'|'inspect'|'reconcile'|'post'='sync'){
+    if(busy||!csrf||!attemptId)return;
+    if(action==='sync'&&!confirmed)return;
+    if((action==='post'||action==='reconcile')&&(!confirmed||!refundId))return;
+    if(action==='reconcile'&&!shopifyRefundId)return;
     const version=scope.current;setBusy(true);setError('');
     const allocation={lines:lineItemId?[{lineItemId,quantity}]:[],...amounts};
-    const body=action==='inspect'?{attemptId}:{attemptId,refundId,confirmed:true,inventoryPolicy:'no_restock',
-      ...(action==='reconcile'?{shopifyRefundId,...allocation}:allocated?allocation:{})};
-    try{const result=await api<{message?:string;state?:string;nativeFinancialPostingVerified?:boolean}>(storePath(storeId,`customer-refunds/${action}`),{method:'POST',csrf,body});if(version===scope.current){setMessage(result.message??`Response: ${result.state??'received'}. ${action==='post'?(result.nativeFinancialPostingVerified===true?'The native monetary Shopify record was independently verified.':'The native record is not yet verified; an uncertain attempt is reconciled, never written again.'):'No new refund was issued.'} No Whop refund, transfer or restock is performed here.`);setConfirmed(false);}}catch(err){if(version===scope.current)setError(describeError(err));}finally{if(version===scope.current)setBusy(false);}
+    const body=action==='inspect'?{attemptId}
+      :action==='sync'?{attemptId,confirmed:true,inventoryPolicy:'no_restock'}
+      :{attemptId,refundId,confirmed:true,inventoryPolicy:'no_restock',...(action==='reconcile'?{shopifyRefundId,...allocation}:allocated?allocation:{})};
+    try{
+      const result=await api<RefundActionResponse>(storePath(storeId,`customer-refunds/${action}`),{method:'POST',csrf,body});
+      if(version!==scope.current)return;
+      if(Array.isArray(result.refunds)){
+        setDiscovered(result.refunds);
+        const firstSucceeded=result.refunds.find(r=>r.status==='succeeded'&&!r.networkInitiated);
+        if(firstSucceeded)setRefundId(firstSucceeded.refundId);
+      }
+      if(action==='inspect'){
+        const count=Array.isArray(result.refunds)?result.refunds.length:0;
+        setMessage(count>0
+          ?`Found ${count} Whop refund${count===1?'':'s'} (${money(Number(result.refundedMinor||0))} USD total refunded on Whop). Check the confirmation box and click Sync Whop refund to Shopify to record it automatically.`
+          :'No Whop refunds found yet for this order. Issue the refund in Whop first, then check or sync again.');
+      }else{
+        setMessage(result.message??`Response: ${result.state??'received'}. ${result.nativeFinancialPostingVerified===true?'The native monetary Shopify record was independently verified.':'Review the refund status below.'} No Whop refund, transfer or restock is performed here.`);
+        setConfirmed(false);
+        await loadList();
+      }
+    }catch(err){if(version===scope.current)setError(describeError(err));}
+    finally{if(version===scope.current)setBusy(false);}
   }
-  return <Panel title="Owner-issued refund reconciliation">
+  return <Panel title="Owner-issued refund reconciliation" action={<button type="button" className="button small" disabled={busy||loadingList} onClick={()=>void loadList()}>{loadingList?'Refreshing…':'Refresh orders'}</button>}>
     {error&&<Notice error>{error}</Notice>}{message&&<Notice>{message}</Notice>}
-    <p>After you personally issue a Whop refund, Mulch can record its exact succeeded amount in Shopify only when the original transaction is natively verified as a manual payment gateway. Nonmanual gateways are blocked to prevent a second transfer. The automatic worker uses this same verified path; no customer can issue a refund here. Fees and earned volume remain preserved.</p>
-    <Field label="Original Mulch payment attempt UUID"><input disabled={busy} value={attemptId} onChange={event=>{setAttemptId(event.target.value);setConfirmed(false);}} autoComplete="off"/></Field>
-    <button className="button" disabled={busy||!attemptId||!csrf} onClick={()=>void act()}>Inspect original refund evidence</button>
-    <Field label="Already-succeeded Whop refund ID"><input disabled={busy} value={refundId} onChange={event=>{setRefundId(event.target.value);setConfirmed(false);}} autoComplete="off"/></Field>
-    <label><input type="checkbox" disabled={busy} checked={allocated} onChange={event=>{setAllocated(event.target.checked);setConfirmed(false);}}/> Supply explicit item, goods, tax and shipping allocations (otherwise record the exact refund amount without item allocation).</label>
-    {allocated&&<><Field label="Original Shopify line item GID"><input disabled={busy} value={lineItemId} onChange={event=>setLineItemId(event.target.value)} autoComplete="off"/></Field><Field label="Refunded item quantity"><input disabled={busy} type="number" min={1} max={20} step={1} value={quantity} onChange={event=>setQuantity(Number(event.target.value))}/></Field>{Object.entries(amounts).map(([key,value])=><Field key={key} label={`${key.replace('Minor','')} in whole USD cents`}><input disabled={busy} inputMode="numeric" pattern="[0-9]+" value={value} onChange={event=>setAmounts({...amounts,[key]:event.target.value})}/></Field>)}</>}
-    <label><input type="checkbox" disabled={busy} checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/> I confirm the owner-issued Whop refund succeeded, authorize its exact manual-gateway Shopify record, and require no inventory restock.</label>
-    <button className="button primary" disabled={busy||!confirmed||!attemptId||!refundId||!csrf} onClick={()=>void act('post')}>Record owner-issued refund in Shopify</button>
-    <Field label="Existing monetary Shopify Refund GID (reconciliation only)"><input disabled={busy} value={shopifyRefundId} onChange={event=>setShopifyRefundId(event.target.value)} autoComplete="off" placeholder="gid://shopify/Refund/…"/></Field>
-    <button className="button" disabled={busy||!confirmed||!attemptId||!refundId||!shopifyRefundId||!csrf} onClick={()=>void act('reconcile')}>Reconcile existing monetary refund</button>
+    <p>After you issue a refund in Whop, choose the Shopify order below and click <strong>Sync Whop refund to Shopify</strong>. Mulch automatically discovers the Whop refund ID and records the exact manual-gateway refund in Shopify without restocking inventory. Earned Mulch fees and lifetime volume remain preserved.</p>
+    <Field label="Shopify order">
+      <select disabled={busy||loadingList||orders.length===0} value={attemptId} onChange={event=>{setAttemptId(event.target.value);setDiscovered([]);setRefundId('');setConfirmed(false);setError('');setMessage('');}}>
+        {orders.length===0?<option value="">{loadingList?'Loading recorded orders…':'No Mulch-recorded Shopify orders yet'}</option>
+          :orders.map(order=><option key={order.attemptId} value={order.attemptId}>{orderLabel(order)}</option>)}
+      </select>
+    </Field>
+    {selectedOrder&&<p className="muted">Order {selectedOrder.orderName} · Total {money(Number(selectedOrder.grossMinor))} USD (tax {money(Number(selectedOrder.taxMinor))}) · Whop refunded {money(Number(selectedOrder.refundedMinor))} USD</p>}
+    <label><input type="checkbox" disabled={busy||!attemptId} checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/> I issued the refund in Whop and authorize Mulch to automatically record the exact manual-gateway refund in Shopify without restocking inventory.</label>
+    <div className="row wrap">
+      <button type="button" className="button primary" disabled={busy||!confirmed||!attemptId||!csrf} onClick={()=>void act('sync')}>Sync Whop refund to Shopify</button>
+      <button type="button" className="button" disabled={busy||!attemptId||!csrf} onClick={()=>void act('inspect')}>Check Whop refund status</button>
+    </div>
+    {discovered.length>0&&<div className="stack">
+      <strong>Whop refunds discovered for {selectedOrder?.orderName??'selected order'}</strong>
+      <ul>{discovered.map(r=><li key={r.refundId}><code>{r.refundId}</code> · {money(Number(r.amountMinor))} USD · <Badge tone={r.status==='succeeded'?'good':'blue'}>{r.status}</Badge>{r.networkInitiated?' · network-initiated':''}</li>)}</ul>
+    </div>}
+    {recorded.length>0&&<div className="stack">
+      <strong>Recorded Shopify refunds</strong>
+      <ul>{recorded.map(r=>{
+        const order=orders.find(o=>o.attemptId===r.attemptId);
+        return <li key={`${r.refundId}-${r.shopifyRefundId??r.state}`}>{order?.orderName??r.shopifyOrderId} · <code>{r.refundId}</code> · {money(Number(r.amountMinor))} USD · <Badge tone={r.state==='recorded'?'good':'blue'}>{r.state}</Badge>{r.shopifyRefundId?<> · <code>{r.shopifyRefundId}</code></>:''}{r.issue?` (${r.issue})`:''}</li>;
+      })}</ul>
+    </div>}
+    <details>
+      <summary className="muted">Advanced manual allocation or existing Shopify refund reconciliation</summary>
+      <div className="stack" style={{marginTop:'0.75rem'}}>
+        <Field label="Original Mulch payment attempt UUID"><input disabled={busy} value={attemptId} onChange={event=>{setAttemptId(event.target.value);setConfirmed(false);}} autoComplete="off"/></Field>
+        <Field label="Whop refund ID (auto-filled after Check Whop refund status)"><input disabled={busy} value={refundId} onChange={event=>{setRefundId(event.target.value);setConfirmed(false);}} autoComplete="off" placeholder="rf_…"/></Field>
+        <label><input type="checkbox" disabled={busy} checked={allocated} onChange={event=>{setAllocated(event.target.checked);setConfirmed(false);}}/> Supply explicit item, goods, tax and shipping allocations (otherwise record the exact refund amount without item allocation).</label>
+        {allocated&&<><Field label="Original Shopify line item GID"><input disabled={busy} value={lineItemId} onChange={event=>setLineItemId(event.target.value)} autoComplete="off"/></Field><Field label="Refunded item quantity"><input disabled={busy} type="number" min={1} max={20} step={1} value={quantity} onChange={event=>setQuantity(Number(event.target.value))}/></Field>{Object.entries(amounts).map(([key,value])=><Field key={key} label={`${key.replace('Minor','')} in whole USD cents`}><input disabled={busy} inputMode="numeric" pattern="[0-9]+" value={value} onChange={event=>setAmounts({...amounts,[key]:event.target.value})}/></Field>)}</>}
+        <div className="row wrap">
+          <button type="button" className="button" disabled={busy||!confirmed||!attemptId||!refundId||!csrf} onClick={()=>void act('post')}>Post specific Whop refund ID</button>
+        </div>
+        <Field label="Existing monetary Shopify Refund GID (reconciliation only)"><input disabled={busy} value={shopifyRefundId} onChange={event=>setShopifyRefundId(event.target.value)} autoComplete="off" placeholder="gid://shopify/Refund/…"/></Field>
+        <button type="button" className="button" disabled={busy||!confirmed||!attemptId||!refundId||!shopifyRefundId||!csrf} onClick={()=>void act('reconcile')}>Reconcile existing monetary refund</button>
+      </div>
+    </details>
   </Panel>;
 }

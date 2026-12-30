@@ -158,7 +158,16 @@ export function createProductRuntimes(options) {
     let count=0;
     for (const row of rows) {
       refundCursor=row.attempt_id;
-      try { await refunds.postEvent({attemptId:row.attempt_id,storeId:row.store_id,paymentId:row.payment_id,accountId:row.account_id}); count++; } catch {}
+      try { await refunds.postEvent({attemptId:row.attempt_id,storeId:row.store_id,paymentId:row.payment_id,accountId:row.account_id}); count++; }
+      catch (error) {
+        console.warn(JSON.stringify({
+          event: 'mulch_customer_refund_dispatch_error',
+          attemptId: row.attempt_id,
+          storeId: row.store_id,
+          code: typeof error?.code === 'string' ? error.code : 'unknown_error',
+          status: Number.isSafeInteger(error?.status) ? error.status : null,
+        }));
+      }
     }
     return count;
   }

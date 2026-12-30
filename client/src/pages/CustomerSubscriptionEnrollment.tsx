@@ -141,8 +141,9 @@ export function CustomerSubscriptionEnrollment(){
           {showSetupCard&&<div className="shopper-section-card">
             <span className="eyebrow">STEP 2 · PAYMENT METHOD</span>
             <h2>Save your card</h2>
-            <p className="muted">This step saves a freshly entered card only. It does not charge the first payment.</p>
-            <div className="shopper-sdk-box"><div ref={emailNode}/><div ref={setupNode}/>{storedMethodSelected&&<Notice>Select the Card option and enter your card details directly. Previously saved Whop cards cannot be submitted in this setup form.</Notice>}<div ref={setupBrand}/></div>
+            <p className="muted">Enter your card details directly below (previously saved Whop wallet cards cannot be submitted for new recurring setups). This step does not charge the first payment.</p>
+            {storedMethodSelected&&<Notice error>A previously saved Whop card is selected. Click the Card option below and enter your card number, expiry, and CVC directly to enable Save card.</Notice>}
+            <div className="shopper-sdk-box"><div ref={emailNode}/><div ref={setupNode}/><div ref={setupBrand}/></div>
             <button className="button primary shopper-pay" disabled={busy||checkoutExpired||!ready||!complete||storedMethodSelected} onClick={()=>void saveMethod()}>Save card — no charge</button>
           </div>}
           {setup&&setup.termsHash!==terms.termsHash&&<Notice error>The recurring terms changed after this card setup. Contact the merchant; these new terms have not been accepted.</Notice>}

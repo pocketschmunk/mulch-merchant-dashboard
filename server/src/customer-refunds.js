@@ -37,7 +37,7 @@ const publicRecord = row => ({ ...state(row.state, row.issue), refundId: row.ref
   recordedAt: iso(row.recorded_at) ?? null });
 // Explicitly no public route. Customers cannot request or create refunds here.
 export function isCustomerRefundPublicPath() { return false; }
-export function isCustomerRefundMerchantPath(path) { return /^\/api\/stores\/[^/]+\/customer-refunds(?:\/(?:inspect|reconcile|post))?$/.test(path); }
+export function isCustomerRefundMerchantPath(path) { return /^\/api\/stores\/[^/]+\/customer-refunds(?:\/(?:inspect|reconcile|post|sync))?$/.test(path); }
 
 /** Strictly GET-only dedicated shopper key, no onboarding/billing credential.
  * Constructor is inert. Each path/version is fixed; pages/cursors/time/bytes bounded.
@@ -215,10 +215,22 @@ export function createCustomerRefunds({ pool, env = {}, models, provider = new C
     const postings = postingReady ? (await pool.query(`SELECT i.*, r.shopify_refund_id, r.receipt, r.receipt_hash, r.recorded_at
       FROM mulch_customer_refund_posting_intents i LEFT JOIN mulch_customer_refund_posting_receipts r USING(refund_id)
       WHERE i.store_id=$1 AND i.owner_id=$2 ORDER BY i.write_started_at DESC,i.refund_id LIMIT 100`, [row.id,session.user.id])).rows : [];
+    const orderRows = (await pool.query(`SELECT o.attempt_id, o.shopify_order_id, o.shopify_order_name, o.payment_id,
+      a.gross_minor, a.tax_minor, a.refunded_minor, a.counted_at, o.recorded_at
+      FROM mulch_shopper_orders o JOIN mulch_fee_attempts a ON a.id=o.attempt_id AND a.payment_id=o.payment_id
+      WHERE o.store_id=$1 AND o.owner_id=$2 AND o.state='recorded' AND a.status='succeeded' AND a.counted_at IS NOT NULL
+      ORDER BY COALESCE(o.recorded_at, a.counted_at) DESC, o.attempt_id LIMIT 100`, [row.id, session.user.id])).rows;
+    const orders = orderRows
+      .filter(r => r && typeof r.attempt_id === 'string' && gid('Order', r.shopify_order_id) && r.gross_minor != null)
+      .map(r => ({ attemptId: r.attempt_id, shopifyOrderId: r.shopify_order_id,
+        orderName: typeof r.shopify_order_name === 'string' && r.shopify_order_name ? r.shopify_order_name : r.shopify_order_id,
+        paymentId: r.payment_id, grossMinor: String(r.gross_minor), taxMinor: String(r.tax_minor ?? '0'),
+        refundedMinor: String(r.refunded_minor ?? '0'), currency: 'usd',
+        recordedAt: iso(r.recorded_at ?? r.counted_at) ?? null }));
     for (const r of postings) if (r.intent_hash !== hash(r.command) || (r.receipt && (r.receipt_hash !== hash(r.receipt)
       || r.receipt.intentHash !== r.intent_hash || r.receipt.nativeFinancialPostingVerified !== true))) mismatch();
     await owned(session, row);
-    return { ...state('saved'), items: records.map(financialRecord), legacyItems: legacy.map(r => publicRecord({ ...r,
+    return { ...state('saved'), orders, items: records.map(financialRecord), legacyItems: legacy.map(r => publicRecord({ ...r,
       state: r.state === 'recorded' ? 'review' : r.state, issue: 'legacy_zero_money_record' })), available: false,
       postingItems: postings.map(r => postingRecord(r, r.receipt ? r : null)), postingConfigured: postingReady && enabled && provider?.configured === true,
       reconciliationConfigured: enabled && provider?.configured === true
@@ -321,6 +333,49 @@ export function createCustomerRefunds({ pool, env = {}, models, provider = new C
     if (input.confirmed !== true || input.inventoryPolicy !== 'no_restock') fail('customer_refund_intent_required', 'Confirm recording an already-issued external refund without restocking.', 409);
     await ready(); await owned(session, row);
     return postOne(session, row, input);
+  }
+  async function sync(session, row, input) {
+    object(input, ['attemptId','confirmed','inventoryPolicy'], ['attemptId','confirmed','inventoryPolicy']);
+    uuid(input.attemptId);
+    if (input.confirmed !== true || input.inventoryPolicy !== 'no_restock') fail('customer_refund_intent_required', 'Confirm recording an already-issued external refund without restocking.', 409);
+    await ready(); if (!await postingSchemaReady()) unavailable();
+    const currentOwner = await owned(session, row);
+    if (currentOwner.plan !== 'premium') fail('premium_required', 'A currently paid-owned Premium store is required for automatic refund posting.', 403);
+    const proof = await load(pool, input.attemptId, row.id);
+    const value = await truth(proof, Date.now() + 24000);
+    const refunds = value.refunds.map(r => ({ refundId: r.id, status: r.status, amountMinor: r.amountMinor, networkInitiated: r.networkInitiated }));
+    const succeeded = value.refunds.filter(r => r.status === 'succeeded' && !r.networkInitiated && cents(r.amountMinor) > 0n);
+    if (!succeeded.length) {
+      return { ...state('no_refund_found'), attemptId: input.attemptId, shopifyOrderId: proof.orderId,
+        refundedMinor: value.refundedMinor, refunds, items: [],
+        message: 'No succeeded Whop refund was found for this order yet. Issue the refund in Whop first, then run Sync again.' };
+    }
+    const saved = (await pool.query(`SELECT refund_id FROM mulch_customer_refund_posting_receipts WHERE refund_id IN
+      (SELECT refund_id FROM mulch_customer_refund_posting_intents WHERE attempt_id=$1)
+      UNION SELECT refund_id FROM mulch_customer_refund_reconciliations WHERE attempt_id=$1`, [input.attemptId])).rows;
+    const complete = new Set(saved.map(r => r.refund_id));
+    let eligible = succeeded.filter(r => !complete.has(r.id));
+    if (!eligible.length) {
+      return { ...state('recorded'), attemptId: input.attemptId, shopifyOrderId: proof.orderId,
+        refundedMinor: value.refundedMinor, refunds, items: [], alreadyRecorded: true,
+        nativeFinancialPostingVerified: true,
+        message: 'All succeeded Whop refunds for this order are already verified and recorded in Shopify.' };
+    }
+    const remaining = Math.max(0, eligible.length - 20); eligible = eligible.slice(0, 20);
+    const items = [];
+    for (const refund of eligible) {
+      const result = await postOne(session, row, { attemptId: input.attemptId, refundId: refund.id });
+      items.push(result); if (result.state !== 'recorded') break;
+    }
+    const allRecorded = items.length > 0 && items.every(r => r.state === 'recorded');
+    const firstIssue = items.find(r => r.issue)?.issue;
+    return { ...state(allRecorded ? 'recorded' : 'review', firstIssue), attemptId: input.attemptId,
+      shopifyOrderId: proof.orderId, refundedMinor: value.refundedMinor, refunds, items, remaining,
+      nativeFinancialPostingVerified: allRecorded && items.every(r => r.nativeFinancialPostingVerified === true),
+      nativeWrite: items.some(r => r.nativeWrite === true),
+      message: allRecorded
+        ? `Synced ${items.length} Whop refund${items.length === 1 ? '' : 's'} to Shopify and independently verified the manual-gateway record. No inventory was restocked and earned Mulch fees remain preserved.`
+        : (items.find(r => r.message)?.message ?? 'A discovered Whop refund could not yet be verified in Shopify. Review the status below before taking any further action.') };
   }
   async function postEvent(job) {
     object(job, ['attemptId','storeId','paymentId','accountId','refundId'], ['attemptId','storeId','paymentId','accountId']);
@@ -482,18 +537,18 @@ export function createCustomerRefunds({ pool, env = {}, models, provider = new C
   async function handle(req, res, url, context = {}) {
     if (!isCustomerRefundMerchantPath(url.pathname)) return false;
     if (url.search) fail('invalid_input', 'Refund reconciliation accepts no query parameters.');
-    const match = /^\/api\/stores\/([^/]+)\/customer-refunds(?:\/(inspect|reconcile|post))?$/.exec(url.pathname);
+    const match = /^\/api\/stores\/([^/]+)\/customer-refunds(?:\/(inspect|reconcile|post|sync))?$/.exec(url.pathname);
     uuid(match[1]);
     if (!context.session?.user || context.row?.id !== match[1]) fail('unauthenticated', 'Protected owner context is required.', 401);
     if (!match[2] && req.method === 'GET') { send(res, 200, await list(context.session, context.row)); return true; }
     if (match[2] && req.method === 'POST') {
-      const action = match[2] === 'inspect' ? inspect : match[2] === 'post' ? post : reconcile;
+      const action = match[2] === 'inspect' ? inspect : match[2] === 'post' ? post : match[2] === 'sync' ? sync : reconcile;
       const result = await action(context.session, context.row, await readBody(req));
       send(res, 200, result); return true;
     }
     fail('not_found', 'Refund reconciliation route not found.', 404);
   }
-  return Object.freeze({ handle, inspect, reconcile, reconcileEvent, post, postEvent, list, schemaReady, postingSchemaReady,
+  return Object.freeze({ handle, inspect, reconcile, reconcileEvent, post, postEvent, sync, list, schemaReady, postingSchemaReady,
     configured: enabled && provider?.configured === true,
     nativeMutationSupported: false });
 }

@@ -23,8 +23,9 @@ export class WhopProvider {
     if (!/^\/[a-z_]+(?:\/pay_[A-Za-z0-9]+(?:\/fees)?|\/biz_[A-Za-z0-9]+)?$/.test(path)) throw new FeeError('invalid_provider_path', 'Provider path is not allowed.');
     let response;
     try {
+      const timeoutMs = method === 'POST' && path === '/payments' ? 25000 : 15000;
       response = await this.fetcher(`${ORIGINS[this.mode]}${path}`, {
-        method, redirect:'error', signal:AbortSignal.timeout(15000),
+        method, redirect:'error', signal:AbortSignal.timeout(timeoutMs),
         headers:{ Authorization:`Bearer ${this.env.WHOP_API_KEY}`, 'Content-Type':'application/json',
           'Api-Version-Date':legacy ? '2026-11-23' : API_VERSION_DATE,
           ...(idempotencyKey ? {'Idempotency-Key':idempotencyKey} : {}) },

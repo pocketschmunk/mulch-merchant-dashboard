@@ -1,7 +1,7 @@
 # Mulch Checkout — Terms of Service
 
-**Effective Date:** *[Insert Launch Date]*  
-**Status:** Draft for owner & legal-counsel review prior to public GA publication on `https://mulchcheckout.com/pages/terms`
+**Effective Date:** January 1, 2027  
+**Published URL:** `https://mulchcheckout.com/pages/terms`
 
 ---
 
@@ -35,7 +35,7 @@ Access to the Mulch Merchant Dashboard requires an active, server-verified paid 
 
 ## 4. Exclusive Checkout Routing and Product Boundaries
 
-- **Card-Only Verified Routing:** Mulch routes eligible Shopify carts directly into Mulch's verified checkout powered by Whop. Mulch does **not** offer Shop Pay, native Shopify checkout fallback, or traffic splitting to native Shopify checkout.
+- **Exclusive Verified Routing:** Mulch routes eligible Shopify carts directly into Mulch's verified checkout powered by Whop (supporting major payment cards plus optional Apple Pay and Google Pay via Whop Elements). Mulch does **not** offer Shop Pay, native Shopify checkout fallback, or traffic splitting to native Shopify checkout.
 - **No Customer Failed-Renewal Recovery or Dunning:** Neither Standard nor Premium includes automated failed-renewal payment retries, catch-up charges, or customer dunning workflows.
 - **Exact-Store Review Requirement:** Live customer payments require a current, unexpired Mulch exact-store review covering your store domain, product variants, tax mode, and shipping configuration. Mulch may hold or suspend checkout approval if your catalog, tax configuration, Whop account standing, or fee reconciliation requires review.
 
@@ -43,7 +43,7 @@ Access to the Mulch Merchant Dashboard requires an active, server-verified paid 
 
 You are solely responsible as the seller of record for your products, pricing, product descriptions, sales-tax nexus determinations, shipping, order fulfillment, customer support, warranties, and compliance with applicable consumer laws.
 
-- **Refunds:** Mulch does not provide customer self-service refunds. All customer refund requests are contact-only and merchant-managed. You are solely responsible for evaluating refund requests under your store's refund policy, issuing approved refunds in your Whop Payouts Portal, and recording refunds/restocks in Shopify Admin.
+- **Refunds:** Mulch does not provide customer self-service refunds. All customer refund requests are contact-only and merchant-managed. You are solely responsible for evaluating refund requests under your store's refund policy and issuing approved monetary refunds in your Whop Payouts Portal; Mulch reconciles completed refunds to Shopify with `no_restock` and `moneyMovement: false` (while preserving earned Mulch platform fees), and you manage any inventory restock directly in Shopify Admin.
 - **Chargebacks and Disputes:** You are solely responsible for all chargebacks, disputes, and associated processor fees incurred on your store-bound Whop account.
 
 ## 6. Prohibited Businesses and Acceptable Use
@@ -74,4 +74,4 @@ You may cancel your monthly Mulch subscription at any time via your Whop billing
 
 ## 12. Governing Law and Contact
 
-These Terms are governed by the laws of *[Insert State / Jurisdiction]*, without regard to conflict-of-law principles. For account, billing, or legal inquiries, contact **support@mulchcheckout.com**.
+These Terms are governed by the laws of the State of California, without regard to conflict-of-law principles. For account, billing, or legal inquiries, contact **support@mulchcheckout.com**.

@@ -1,7 +1,7 @@
 # Mulch Checkout — Prohibited & Restricted Business Policy
 
-**Effective Date:** *[Insert Launch Date]*  
-**Status:** Draft for owner & legal-counsel review prior to public GA publication on `https://mulchcheckout.com/pages/prohibited-businesses`
+**Effective Date:** January 1, 2027  
+**Published URL:** `https://mulchcheckout.com/pages/prohibited-businesses`
 
 ---
 

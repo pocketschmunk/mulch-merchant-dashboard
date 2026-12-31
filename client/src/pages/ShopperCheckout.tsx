@@ -274,7 +274,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
         if (!signal.aborted) { try { tracking.current?.paymentAttempt(id); } catch { /* Optional tracking never controls payment. */ } }
         return api.pay(id, token, confirmationToken, signal);
       } };
-      const result = await submitShopperPayment(mounted, current.billing, attemptApi, current.checkout.id, current.token, controller.signal);
+      const result = await submitShopperPayment(mounted, current.billing, attemptApi, current.checkout.id, current.token, controller.signal, current.checkout.expressWalletsEnabled === true);
       if (controller.signal.aborted) return;
       if (paidCheckout.current === current.checkout.id) return;
       if (result.status === 'succeeded') paidCheckout.current = result.checkout.id;
@@ -311,6 +311,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
     }
   }
   const showCard = !!session?.billing && ledgerStatus === 'prepared' && !expired && !cardError;
+  const walletsEnabled = (session?.checkout.expressWalletsEnabled ?? store?.expressWalletsEnabled) === true;
   const activeStep = !session ? 1 : ledgerStatus === 'succeeded' ? 3 : 2;
   const statusTone = ledgerStatus === 'succeeded' ? 'good' : ledgerStatus === 'failed' || ledgerStatus === 'review' ? 'warn' : 'blue';
   return <div className="shopper-checkout"><header className="shopper-header"><Brand /><span>Secure shopper checkout</span></header><main className="shopper-main"><div className="shopper-heading"><span className="eyebrow">SHOPPER CHECKOUT</span><h1>{session?.checkout.storeName || store?.storeName || 'A simpler way to checkout.'}</h1><p className="muted">Your cart. Your verified total. One card payment.</p></div>
@@ -330,7 +331,7 @@ export function ShopperCheckoutPage({ api: suppliedApi }: { api?: ShopperApi } =
           {ledgerStatus !== 'succeeded' && <button className="button shopper-status-button" disabled={busy} onClick={() => { const signal = scope.current?.signal; if (signal) void readLedger(signal); }}>Check this checkout’s status</button>}
           <p className="fine-print">Keep this checkout URL to check status. A bank redirect or card verification is not proof of payment. Order synchronization and fulfillment are separate merchant operations.</p>
           <ShopperPublishedExtras checkoutId={session.checkout.id} token={session.token} status={ledgerStatus} /></>}
-      </section>{session ? <ShopperSummary checkout={session.checkout} /> : <aside className="panel shopper-summary"><div className="shopper-section-head"><span className="eyebrow">BEFORE YOU PAY</span>{cart && <Badge tone="blue">{cart.items.reduce((sum, item) => sum + item.quantity, 0)} {cart.items.reduce((sum, item) => sum + item.quantity, 0) === 1 ? 'item' : 'items'}</Badge>}</div><h2>First, verify your total.</h2><p className="muted">We’ll check the current product prices and calculate shipping, discounts and tax using your address before card fields load.</p><div className="shopper-trust-row"><span className="shopper-trust-chip">Card only</span><span className="shopper-trust-chip">Verified server total</span><span className="shopper-trust-chip">Zero extra buyer fee</span></div><p className="fine-print">Card only. No Shop Pay, wallet, native checkout fallback, or extra buyer fee.</p></aside>}</div>}
+      </section>{session ? <ShopperSummary checkout={session.checkout} /> : <aside className="panel shopper-summary"><div className="shopper-section-head"><span className="eyebrow">BEFORE YOU PAY</span>{cart && <Badge tone="blue">{cart.items.reduce((sum, item) => sum + item.quantity, 0)} {cart.items.reduce((sum, item) => sum + item.quantity, 0) === 1 ? 'item' : 'items'}</Badge>}</div><h2>First, verify your total.</h2><p className="muted">We’ll check the current product prices and calculate shipping, discounts and tax using your address before payment fields load.</p><div className="shopper-trust-row"><span className="shopper-trust-chip">{walletsEnabled ? 'Card, Apple Pay & Google Pay' : 'Card only'}</span><span className="shopper-trust-chip">Verified server total</span><span className="shopper-trust-chip">Zero extra buyer fee</span></div><p className="fine-print">{walletsEnabled ? 'Card, Apple Pay, and Google Pay where available on your device. No Shop Pay, native checkout fallback, or extra buyer fee.' : 'Card only. No Shop Pay, wallet, native checkout fallback, or extra buyer fee.'}</p></aside>}</div>}
       {trackingStoreId && (session || cart) && <ShopperTrackingConsent key={`${location}:${trackingStoreId}`} state={trackingNotice} onConsent={choices => {
         tracking.current?.consent(choices);
         const buyer = sessionRef.current;

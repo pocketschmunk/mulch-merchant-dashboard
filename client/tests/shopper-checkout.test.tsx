@@ -123,6 +123,22 @@ test('declared vanilla SDK uses exact gross/card-only configuration, mandatory b
   controller.abort(); assert.equal(sdk.destroyed, 1); sdk.options.get('card')!.onChange({ complete: true }); assert.deepEqual(completed, [false, true]);
   mounted.destroy(); assert.ok(sdk.destroyed >= 1);
 });
+test('opt-in expressWalletsEnabled mounts Whop payment element with apple_pay and google_pay while keeping shop_pay disabled', async () => {
+  const sdk = fakeSdk(), controller = new AbortController();
+  const walletCheckout = { ...checkout, expressWalletsEnabled: true };
+  const mounted = await mountShopperCard(walletCheckout, `${origin}/checkout/shopper/${checkoutId}#token=${token}`, { card: {} as HTMLElement, branding: {} as HTMLElement },
+    { onComplete() {}, onReady() {}, onError() {} }, controller.signal, sdk.loader);
+  assert.deepEqual(sdk.groupConfig, { accountId: 'biz_TestChild', mode: 'payment', currency: 'usd', amount: 2500, returnUrl: `${origin}/checkout/shopper/${checkoutId}#token=${token}`, paymentMethodConfiguration: { enabled: ['card', 'apple_pay', 'google_pay'], disabled: ['shop_pay'], include_platform_defaults: false } });
+  assert.deepEqual(sdk.mounts, ['branding', 'payment']);
+  const api = createShopperApi(async () => json(ledger('succeeded')), origin);
+  const appleCard = { createConfirmationToken: async () => ({ type: 'apple_pay', confirmationToken: 'ctok_ApplePay1' }), destroy() {} };
+  const paid = await submitShopperPayment(appleCard, billing, api, checkoutId, token, controller.signal, true);
+  assert.equal(paid.status, 'succeeded');
+  const shopPayCard = { createConfirmationToken: async () => ({ type: 'shop_pay', confirmationToken: 'ctok_ShopPay1' }), destroy() {} };
+  await assert.rejects(() => submitShopperPayment(shopPayCard, billing, api, checkoutId, token, controller.signal, true), (err: unknown) => err instanceof Error && err.name === 'ShopperError' && (err as { submitted?: boolean }).submitted === false);
+  await assert.rejects(() => submitShopperPayment(appleCard, billing, api, checkoutId, token, controller.signal, false), (err: unknown) => err instanceof Error && err.name === 'ShopperError' && (err as { submitted?: boolean }).submitted === false);
+  mounted.destroy();
+});
 test('stale/aborted SDK loads never construct a payment group or mount card fields', async () => {
   const sdk = fakeSdk(), controller = new AbortController(); let release!: (value: WhopConstructor) => void;
   const loader: WhopLoader = () => new Promise(resolve => { release = resolve; });

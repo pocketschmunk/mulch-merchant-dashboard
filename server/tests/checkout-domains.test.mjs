@@ -521,9 +521,15 @@ test('Permissions-Policy keeps payment=() by default and allows Whop Elements pa
   const collect = (env, shopper) => {
     const headers = {};
     securityHeaders({ setHeader(k, v) { headers[k] = v; } }, env, shopper, false);
-    return headers['Permissions-Policy'];
+    return headers;
   };
-  assert.equal(collect({}, true), 'camera=(), microphone=(), geolocation=(), payment=()');
-  assert.equal(collect({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' }, false), 'camera=(), microphone=(), geolocation=(), payment=()');
-  assert.equal(collect({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' }, true), 'camera=(), microphone=(), geolocation=(), payment=(self "https://cdn.whop.com")');
+  assert.equal(collect({}, true)['Permissions-Policy'], 'camera=(), microphone=(), geolocation=(), payment=()');
+  assert.doesNotMatch(collect({}, true)['Content-Security-Policy'], /pay\.google\.com|applepay\.cdn-apple\.com/);
+  assert.equal(collect({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' }, false)['Permissions-Policy'], 'camera=(), microphone=(), geolocation=(), payment=()');
+  assert.doesNotMatch(collect({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' }, false)['Content-Security-Policy'], /pay\.google\.com|applepay\.cdn-apple\.com/);
+  const enabled = collect({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' }, true);
+  assert.equal(enabled['Permissions-Policy'], 'camera=(), microphone=(), geolocation=(), payment=(self "https://cdn.whop.com")');
+  assert.match(enabled['Content-Security-Policy'], /https:\/\/pay\.google\.com/);
+  assert.match(enabled['Content-Security-Policy'], /https:\/\/applepay\.cdn-apple\.com/);
+  assert.doesNotMatch(enabled['Content-Security-Policy'], /paypal\.com|braintree/i);
 });

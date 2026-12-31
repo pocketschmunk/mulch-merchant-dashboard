@@ -683,7 +683,8 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
     if (req.method === 'POST' && req.headers.origin !== `https://${binding.hostname}`) fail('csrf_invalid', 'Custom checkout mutations require the exact verified HTTPS origin.', 403);
     if (url.pathname === '/api/checkout-domain/store' && req.method === 'GET') {
       const result = await shopperCheckout.storeInfo(binding.storeId); await resolveHost(binding.hostname);
-      send(res, 200, { ...result, storeId: binding.storeId, hostname: binding.hostname, buyerPolicyVersion: CHECKOUT_DOMAIN_BUYER_POLICY }); return true;
+      send(res, 200, { ...result, ...(settings.MULCH_EXPRESS_WALLETS_VERIFIED === 'yes' ? { expressWalletsEnabled: true } : {}),
+        storeId: binding.storeId, hostname: binding.hostname, buyerPolicyVersion: CHECKOUT_DOMAIN_BUYER_POLICY }); return true;
     }
     const token = req.headers['x-mulch-checkout-token'];
     if (url.pathname === '/api/checkout-domain/checkouts' && req.method === 'POST') {
@@ -710,7 +711,7 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
         [created.id, binding.id, binding.storeId, binding.ownerId, binding.shopDomain, CHECKOUT_DOMAIN_BUYER_POLICY, capabilityHash(created.token)]);
         await buyerConsent(created.id, created.token, binding, client);
       });
-      send(res, 201, { checkout: shopperSummary(created, authorized), token: created.token,
+      send(res, 201, { checkout: shopperSummary(created, authorized, settings), token: created.token,
         checkoutUrl: `https://${binding.hostname}/checkout/shopper/${created.id}#token=${created.token}` }); return true;
     }
     const checkout = new RegExp(`^/api/checkout-domain/checkouts/(${UUID_PATH})(/pay)?$`, 'i').exec(url.pathname);
@@ -727,7 +728,7 @@ export function createCheckoutDomains({ pool, env = {}, models, shopify, entitle
       result = await shopperCheckout.pay(id, token, input);
     } else result = await shopperCheckout.get(id, token);
     await resolveHost(binding.hostname);
-    send(res, 200, shopperResult(result, authorized)); return true;
+    send(res, 200, shopperResult(result, authorized, settings)); return true;
   }
   return Object.freeze({ configured, handle, guardHost, resolveHost, status, claim, provision, verify, disable,
     schemaReady: () => checkoutDomainsSchemaReady(pool), provisioningSchemaReady: () => checkoutDomainProvisioningSchemaReady(pool) });

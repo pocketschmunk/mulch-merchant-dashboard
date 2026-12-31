@@ -143,6 +143,24 @@ test('confirmation token must be matching, unexpired, pending and both card type
   }
 });
 
+test('apple_pay and google_pay wallet tokens are accepted only when MULCH_EXPRESS_WALLETS_VERIFIED=yes while shop_pay and paypal remain rejected', async () => {
+  for (const walletType of ['apple_pay', 'google_pay']) {
+    const blocked = whopFixture();
+    blocked.token.payment_method_preview = { id: null, type: walletType, category: 'wallet', display_name: walletType };
+    await rejects(blocked.provider.verifyToken(TOKEN, ACCOUNT, LOCATION, blocked.deadline()), 'shopper_token_invalid');
+
+    const allowed = whopFixture({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' });
+    allowed.token.payment_method_preview = { id: null, type: walletType, category: 'wallet', display_name: walletType };
+    const verified = await allowed.provider.verifyToken(TOKEN, ACCOUNT, LOCATION, allowed.deadline());
+    assert.equal(verified.id, TOKEN);
+  }
+  for (const bad of [{ type: 'shop_pay', category: 'wallet' }, { type: 'paypal_express', category: 'wallet' }, { type: 'apple_pay', category: 'card' }]) {
+    const f = whopFixture({ MULCH_EXPRESS_WALLETS_VERIFIED: 'yes' });
+    f.token.payment_method_preview = { id: null, ...bad, display_name: bad.type };
+    await rejects(f.provider.verifyToken(TOKEN, ACCOUNT, LOCATION, f.deadline()), 'shopper_token_invalid');
+  }
+});
+
 test('wrong-account token is rejected through exact native account_id query and cannot fall back to another account', async () => {
   const f = whopFixture();
   f.state.hook = async url => {

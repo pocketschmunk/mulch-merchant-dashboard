@@ -11,12 +11,12 @@ export type ShopperCart = { requestId: string; items: CartItem[] };
 export type ShopperAddress = { country: string; state: string; postal_code: string; city: string; line1: string; line2?: string };
 export type ShopperBilling = { email: string; name: string; address: ShopperAddress };
 export type ShopperStatus = 'prepared' | 'pending' | 'unknown' | 'review' | 'failed' | 'succeeded';
-export type ShopperStore = { storeName: string; sourceImplemented: boolean; paymentsEnabled: boolean; schemaReady: boolean; message?: string };
+export type ShopperStore = { storeName: string; sourceImplemented: boolean; paymentsEnabled: boolean; schemaReady: boolean; expressWalletsEnabled?: boolean; message?: string };
 export type ShopperCheckout = {
   id: string; storeName: string; currency: 'usd'; paymentAccountId: string;
   grossMinor: number; taxMinor: number; subtotalMinor: number; shippingMinor: number; discountMinor: number;
   items: (CartItem & { title: string; unitPriceMinor: number; lineTotalMinor: number })[];
-  expiresAt: string; status?: ShopperStatus;
+  expiresAt: string; status?: ShopperStatus; expressWalletsEnabled?: boolean;
 };
 export type ShopperRead = { checkout: ShopperCheckout; status: ShopperStatus; clientSecret?: string; message?: string; paymentRejected?: boolean };
 export type ShopperCreated = { checkout: ShopperCheckout; token: string; checkoutUrl: string };
@@ -103,7 +103,8 @@ function checkoutSummary(value: unknown, expectedId?: string): ShopperCheckout {
     !text(value.storeName, 200) || value.currency !== 'usd' || !text(value.paymentAccountId, 100) || !/^biz_[A-Za-z0-9]+$/.test(value.paymentAccountId) ||
     !['grossMinor', 'taxMinor', 'subtotalMinor', 'shippingMinor', 'discountMinor'].every(key => minor(value[key])) || Number(value.grossMinor) < 1 ||
     !text(value.expiresAt, 100) || !Number.isFinite(Date.parse(value.expiresAt)) || !Array.isArray(value.items) || value.items.length < 1 || value.items.length > 10 ||
-    (value.status !== undefined && !status(value.status))) throw invalid();
+    (value.status !== undefined && !status(value.status)) ||
+    (value.expressWalletsEnabled !== undefined && typeof value.expressWalletsEnabled !== 'boolean')) throw invalid();
   const seen = new Set<string>();
   const items = value.items.map(item => {
     if (!record(item) || !text(item.variantId, 100) || !VARIANT.test(item.variantId) || seen.has(item.variantId) ||
@@ -115,7 +116,8 @@ function checkoutSummary(value: unknown, expectedId?: string): ShopperCheckout {
   return { id: value.id.toLowerCase(), storeName: value.storeName, currency: 'usd', paymentAccountId: value.paymentAccountId,
     grossMinor: value.grossMinor as number, taxMinor: value.taxMinor as number, subtotalMinor: value.subtotalMinor as number,
     shippingMinor: value.shippingMinor as number, discountMinor: value.discountMinor as number, expiresAt: value.expiresAt, items,
-    ...(value.status ? { status: value.status as ShopperStatus } : {}) };
+    ...(value.status ? { status: value.status as ShopperStatus } : {}),
+    ...(value.expressWalletsEnabled === true ? { expressWalletsEnabled: true } : {}) };
 }
 export function validateShopperCheckoutUrl(url: string, id: string, token: string, origin: string): string {
   let parsed: URL;
@@ -155,7 +157,8 @@ export function createShopperApi(fetcher: typeof fetch = fetch, origin = window.
     async store(id: string, signal: AbortSignal): Promise<ShopperStore> {
       const value = await request(`/api/shopper/stores/${idPath(id)}`, 'GET', signal);
       if (!record(value) || !text(value.storeName) || !['sourceImplemented', 'paymentsEnabled', 'schemaReady'].every(key => typeof value[key] === 'boolean')) throw invalid();
-      return { storeName: value.storeName, sourceImplemented: value.sourceImplemented as boolean, paymentsEnabled: value.paymentsEnabled as boolean, schemaReady: value.schemaReady as boolean, ...(text(value.message, 500) ? { message: value.message } : {}) };
+      if (value.expressWalletsEnabled !== undefined && typeof value.expressWalletsEnabled !== 'boolean') throw invalid();
+      return { storeName: value.storeName, sourceImplemented: value.sourceImplemented as boolean, paymentsEnabled: value.paymentsEnabled as boolean, schemaReady: value.schemaReady as boolean, ...(value.expressWalletsEnabled === true ? { expressWalletsEnabled: true } : {}), ...(text(value.message, 500) ? { message: value.message } : {}) };
     },
     async create(id: string, cart: ShopperCart, billing: ShopperBilling, shippingAddress: ShopperAddress, discountCode: string | undefined, signal: AbortSignal): Promise<ShopperCreated> {
       if (!UUID.test(cart.requestId)) throw invalid();
@@ -184,16 +187,20 @@ export async function mountShopperCard(checkout: ShopperCheckout, returnUrl: str
   const constructor = await loader();
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
   const whop = constructor({ environment: 'production' });
+  const walletsEnabled = checkout.expressWalletsEnabled === true;
   const payments = whop.payments.create({ accountId: checkout.paymentAccountId, mode: 'payment', currency: 'usd', amount: checkout.grossMinor, returnUrl,
-    paymentMethodConfiguration: { enabled: ['card'], disabled: ['shop_pay'], include_platform_defaults: false } });
+    paymentMethodConfiguration: { enabled: walletsEnabled ? ['card', 'apple_pay', 'google_pay'] : ['card'], disabled: ['shop_pay'], include_platform_defaults: false } });
   const destroy = () => payments.destroy();
   signal.addEventListener('abort', destroy, { once: true });
   let cardReady = false, brandingReady = false;
   const ready = () => { if (!signal.aborted && cardReady && brandingReady) callbacks.onReady(); };
   try {
     const branding = payments.create('branding', { onReady: () => { brandingReady = true; ready(); }, onError: () => { if (!signal.aborted) callbacks.onError(); } });
-    const card = payments.create('card', { layout: 'stacked', onChange: event => { if (!signal.aborted) callbacks.onComplete(event.complete === true); },
-      onReady: () => { cardReady = true; ready(); }, onError: () => { if (!signal.aborted) callbacks.onError(); } });
+    const card = walletsEnabled
+      ? payments.create('payment', { onChange: event => { if (!signal.aborted) callbacks.onComplete(event.complete === true); },
+        onReady: () => { cardReady = true; ready(); }, onError: () => { if (!signal.aborted) callbacks.onError(); } })
+      : payments.create('card', { layout: 'stacked', onChange: event => { if (!signal.aborted) callbacks.onComplete(event.complete === true); },
+        onReady: () => { cardReady = true; ready(); }, onError: () => { if (!signal.aborted) callbacks.onError(); } });
     branding.mount(nodes.branding); card.mount(nodes.card);
     return { createConfirmationToken: input => payments.createConfirmationToken(input), destroy: () => { signal.removeEventListener('abort', destroy); payments.destroy(); } };
   } catch (error) { signal.removeEventListener('abort', destroy); payments.destroy(); throw error; }
@@ -206,12 +213,13 @@ export async function continueShopperPayment(clientSecret: string, signal: Abort
   // The SDK result, redirect and query string are NOT paid evidence. The scoped ledger must be read afterward.
   await whop.payments.handleNextAction({ clientSecret });
 }
-export async function submitShopperPayment(card: ShopperCard, billing: ShopperBilling, api: ShopperApi, id: string, token: string, signal: AbortSignal): Promise<ShopperRead> {
+export async function submitShopperPayment(card: ShopperCard, billing: ShopperBilling, api: ShopperApi, id: string, token: string, signal: AbortSignal, expressWalletsEnabled = false): Promise<ShopperRead> {
   let confirmationToken: string;
+  const allowedTypes = expressWalletsEnabled ? ['card', 'apple_pay', 'google_pay'] : ['card'];
   try {
     const result = await card.createConfirmationToken({ billingDetails: cleanShopperBilling(billing) });
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (result.type !== 'card' || typeof result.confirmationToken !== 'string' || !/^ctok_[A-Za-z0-9_-]{1,300}$/.test(result.confirmationToken)) {
+    if (!allowedTypes.includes(result.type) || typeof result.confirmationToken !== 'string' || !/^ctok_[A-Za-z0-9_-]{1,300}$/.test(result.confirmationToken)) {
       throw new ShopperError('Your card details could not be verified. Check your card number, expiration date, and security code and try again.', { code: 'card_validation_failed', submitted: false });
     }
     confirmationToken = result.confirmationToken;

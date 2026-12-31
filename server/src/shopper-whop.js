@@ -61,10 +61,14 @@ export class ShopperWhopProvider extends WhopProvider {
     // Whop's exact account_id query is authoritative: a token for another account
     // returns 404. The token object does not itself contain an account_id field.
     const value = await this.shopperRead(`/confirmation_tokens/${confirmationToken}?account_id=${accountId}`, deadline);
+    const preview = value.payment_method_preview;
+    const cardToken = preview?.type === 'card' && preview?.category === 'card';
+    const expressWalletToken = this.env.MULCH_EXPRESS_WALLETS_VERIFIED === 'yes'
+      && (preview?.type === 'apple_pay' || preview?.type === 'google_pay')
+      && preview?.category === 'wallet';
     if (value.id !== confirmationToken || value.object !== 'confirmation_token' || value.status !== 'pending'
       || typeof value.expires_at !== 'string' || !Number.isFinite(Date.parse(value.expires_at))
-      || Date.parse(value.expires_at) <= Date.now() || value.payment_method_preview?.type !== 'card'
-      || value.payment_method_preview?.category !== 'card' || !value.billing_address) {
+      || Date.parse(value.expires_at) <= Date.now() || !(cardToken || expressWalletToken) || !value.billing_address) {
       fail('shopper_token_invalid', 'The buyer confirmation token is not an unexpired card token for this merchant.', 409);
     }
     for (const field of ['country', 'state', 'postal_code', 'city', 'line1', 'line2']) {

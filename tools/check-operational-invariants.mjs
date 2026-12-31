@@ -19,6 +19,13 @@ import { Pool } from 'pg';
 
 const QUERY_TIMEOUT_MS = 5000;
 const REVIEW_EXPIRY_WARNING_DAYS = Number(process.env.MULCH_REVIEW_WARNING_DAYS || 7);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function parseUuidList(raw) {
+  if (!raw) return [];
+  return String(raw).split(',').map(v => v.trim().toLowerCase()).filter(v => UUID_RE.test(v));
+}
+const IGNORE_ATTEMPT_IDS = parseUuidList(process.env.MULCH_INVARIANT_IGNORE_ATTEMPT_IDS);
+const IGNORE_JOB_IDS = parseUuidList(process.env.MULCH_INVARIANT_IGNORE_JOB_IDS);
 
 if (!process.env.DATABASE_URL) {
   console.error(JSON.stringify({ ok: false, error: 'DATABASE_URL is required.' }));
@@ -65,6 +72,7 @@ async function run() {
        AND a.order_reference = 'mulch-checkout:' || c.id::text
       WHERE a.counted_at IS NOT NULL
         AND a.counted_at < clock_timestamp() - interval '15 minutes'
+        AND NOT (a.id::text = ANY($1::text[]))
         AND NOT EXISTS (
           SELECT 1 FROM mulch_shopper_orders o
           WHERE o.checkout_id = c.id
@@ -75,18 +83,21 @@ async function run() {
         )
       ORDER BY a.counted_at ASC
       LIMIT 25
-    `)).rows;
+    `, [IGNORE_ATTEMPT_IDS])).rows;
 
     const stalledJobs = (await client.query(`
       SELECT id::text AS job_id, checkout_id::text AS checkout_id, store_id::text AS store_id,
              state, last_issue, next_attempt_at, lease_until, updated_at
       FROM mulch_shopper_completion_jobs
-      WHERE state = 'review'
-         OR (state = 'pending' AND next_attempt_at < clock_timestamp() - interval '5 minutes' AND updated_at < clock_timestamp() - interval '5 minutes')
-         OR (state = 'running' AND lease_until <= clock_timestamp() AND updated_at < clock_timestamp() - interval '5 minutes')
+      WHERE NOT (id::text = ANY($1::text[]))
+        AND (
+          state = 'review'
+          OR (state = 'pending' AND next_attempt_at < clock_timestamp() - interval '5 minutes' AND updated_at < clock_timestamp() - interval '5 minutes')
+          OR (state = 'running' AND lease_until <= clock_timestamp() AND updated_at < clock_timestamp() - interval '5 minutes')
+        )
       ORDER BY updated_at ASC
       LIMIT 25
-    `)).rows;
+    `, [IGNORE_JOB_IDS])).rows;
 
     const stalledRenewals = (await client.query(`
       SELECT id::text AS subscription_id, store_id::text AS store_id, state, current_cycle, next_renewal_at, updated_at
@@ -121,6 +132,10 @@ async function run() {
 
     const summary = {
       checkedAt: new Date().toISOString(),
+      baselined: {
+        ignoredAttemptIds: IGNORE_ATTEMPT_IDS.length,
+        ignoredJobIds: IGNORE_JOB_IDS.length,
+      },
       counts: {
         feeMismatches: feeMismatches.length,
         storeFeeHolds: storeFeeHolds.length,

@@ -30,6 +30,14 @@ test('all additive schemas are prepared, installed and table-verified without pr
   assert.equal(f.calls.filter(call => call.sql?.startsWith('BEGIN')).length, RUNTIME_SCHEMAS.length);
   assert.deepEqual(f.calls.at(-1), { end: true });
 });
+test('product schemas also accept canonical https://app.mulchcheckout.com origin', async () => {
+  const f = fixture();
+  const branded = { ...env, APP_ORIGIN: 'https://app.mulchcheckout.com' };
+  const result = await applyProductRuntimeSchemas({ ...f, env: branded, approved: true });
+  assert.equal(result.installed, true);
+  assert.equal(result.providerOperations, 0);
+  assert.equal(result.financialActivation, false);
+});
 test('destructive or unrelated schema text stops before any schema is submitted', async () => {
   for (const sql of ['DROP TABLE mulch_app_stores;', 'CREATE TABLE other_service(id int);', 'CREATE TABLE mulch_x(id int); DELETE FROM mulch_app_stores;', 'CREATE TABLE mulch_x(id int); TRUNCATE mulch_x;']) {
     const f = fixture();

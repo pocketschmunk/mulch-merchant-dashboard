@@ -14,12 +14,15 @@ export const RUNTIME_SCHEMAS = Object.freeze([
   '030_merchant_payment_authorizations.sql', '031_customer_setup_outcomes.sql'
 ]);
 const SERVICE = 'srv-dc3mffl9el5s738v1960';
-const ORIGIN = 'https://mulch-merchant-dashboard.onrender.com';
+const ALLOWED_ORIGINS = new Set([
+  'https://mulch-merchant-dashboard.onrender.com',
+  'https://app.mulchcheckout.com',
+]);
 const stopped = () => { throw new Error('Product runtime schema installation was not confirmed. Existing data and financial gates must be reconciled before retrying. No provider operation was requested.'); };
 
 export async function applyProductRuntimeSchemas({ env = process.env, approved = false, poolFactory,
   readSchema = file => readFile(new URL('../server/migrations/' + file, import.meta.url), 'utf8') } = {}) {
-  if (approved !== true || env.RENDER_SERVICE_ID !== SERVICE || env.APP_ORIGIN !== ORIGIN || !env.DATABASE_URL) stopped();
+  if (approved !== true || env.RENDER_SERVICE_ID !== SERVICE || !ALLOWED_ORIGINS.has(env.APP_ORIGIN) || !env.DATABASE_URL) stopped();
   let pool;
   try {
     const factory = poolFactory ?? (async options => { const { Pool } = await import('pg'); return new Pool(options); });

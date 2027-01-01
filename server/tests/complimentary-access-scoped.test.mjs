@@ -208,3 +208,29 @@ test('missing or revoked entitlement lookup fails closed without updating or rea
     }
   `);
 });
+
+test('second store-scoped test complimentary identity works independently and blocks duplicates', () => {
+  const secondFixture = {
+    MULCH_TEST_COMPLIMENTARY_2_USER_ID: '00000000-0000-4000-8000-000000000031',
+    MULCH_TEST_COMPLIMENTARY_2_EMAIL: 'test-complimentary-2-fixture@example.invalid',
+    MULCH_TEST_COMPLIMENTARY_2_SHOP_DOMAIN: 'second-scoped-fixture.myshopify.com'
+  };
+  runIsolated({ ...configured, ...secondFixture }, `
+    assert.deepEqual(config.TEST_COMPLIMENTARY_2_IDENTITY, {
+      userId: '00000000-0000-4000-8000-000000000031',
+      email: 'test-complimentary-2-fixture@example.invalid',
+      shopDomain: 'second-scoped-fixture.myshopify.com'
+    });
+    assert.deepEqual(config.COMPLIMENTARY_IDENTITIES, [
+      config.COMPLIMENTARY_IDENTITY, config.TEST_COMPLIMENTARY_IDENTITY, config.TEST_COMPLIMENTARY_2_IDENTITY
+    ]);
+    const secondUser = { id: '00000000-0000-4000-8000-000000000031', email: 'test-complimentary-2-fixture@example.invalid' };
+    assert.equal(access.complimentaryStoreDomainAllowed(secondUser, 'second-scoped-fixture.myshopify.com'), true);
+    assert.equal(access.complimentaryStoreDomainAllowed(secondUser, shopDomain), false);
+    assert.equal(access.complimentaryStoreDomainAllowed(scoped, 'second-scoped-fixture.myshopify.com'), false);
+  `);
+  runIsolated({ ...configured, ...secondFixture, MULCH_TEST_COMPLIMENTARY_2_EMAIL: scopedUser.email }, `
+    assert.equal(config.TEST_COMPLIMENTARY_2_IDENTITY, null);
+    assert.deepEqual(config.COMPLIMENTARY_IDENTITIES, [config.COMPLIMENTARY_IDENTITY, config.TEST_COMPLIMENTARY_IDENTITY]);
+  `);
+});

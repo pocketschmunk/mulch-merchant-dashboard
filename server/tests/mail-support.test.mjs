@@ -10,8 +10,8 @@ const env = {
 };
 const email = 'isolated-account@example.test';
 const token = `${'A'.repeat(41)}_-`;
-const supportText = 'For Mulch account or billing support, email main@mulchcheckout.com.';
-const supportHtml = '<p>For Mulch account or billing support, email <a href="mailto:main@mulchcheckout.com">main@mulchcheckout.com</a>.</p>';
+const supportText = 'For Mulch account or billing support, email support@mulchcheckout.com.';
+const supportHtml = '<p>For Mulch account or billing support, email <a href="mailto:support@mulchcheckout.com">support@mulchcheckout.com</a>.</p>';
 const cases = [
   {
     method: 'sendVerification', subject: 'Verify your Mulch email', path: '/verify-email', label: 'Verify email',

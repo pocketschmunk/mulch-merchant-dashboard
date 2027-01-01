@@ -51,7 +51,7 @@ test('connection shows distinct saved-review and disabled-payment blockers with 
     assert.match(text, /not a connection or activation link/);
     const link = win.document.querySelector<HTMLAnchorElement>('a[target="_blank"]')!;
     assert.equal(link.pathname, '/checkout/store/store-a');
-    assert.ok(win.document.querySelector('a[href^="mailto:main@mulchcheckout.com"]'));
+    assert.ok(win.document.querySelector('a[href^="mailto:support@mulchcheckout.com"]'));
     assert.equal(f.calls.length, 1); assert.equal(f.calls[0].options, undefined);
   } finally { await f.close(); }
 });

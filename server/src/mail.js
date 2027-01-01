@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { AppError } from './security.js';
 
-const supportText = 'For Mulch account or billing support, email main@mulchcheckout.com.';
-const supportHtml = '<p>For Mulch account or billing support, email <a href="mailto:main@mulchcheckout.com">main@mulchcheckout.com</a>.</p>';
+const supportText = 'For Mulch account or billing support, email support@mulchcheckout.com.';
+const supportHtml = '<p>For Mulch account or billing support, email <a href="mailto:support@mulchcheckout.com">support@mulchcheckout.com</a>.</p>';
 
 export function authOrigin(value) {
   if (typeof value !== 'string' || value.length > 2048 ||

@@ -5,13 +5,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { HelpPage, guides } from '../src/pages/Help';
 import { PlanCards, purchasePlans } from '../src/pages/Purchase';
 
-const supportLink = '<a href="mailto:main@mulchcheckout.com">main@mulchcheckout.com</a>';
+const supportLink = '<a href="mailto:support@mulchcheckout.com">support@mulchcheckout.com</a>';
 
 test('dashboard Help provides a clickable Mulch account and billing support address', () => {
   const html = renderToStaticMarkup(<HelpPage />);
   assert.match(html, /Mulch account &amp; billing support/);
   assert.ok(html.includes(`For Mulch account or billing support, email ${supportLink}.`));
-  assert.equal(html.split('href="mailto:main@mulchcheckout.com"').length - 1, 1);
+  assert.equal(html.split('href="mailto:support@mulchcheckout.com"').length - 1, 1);
   assert.ok(html.indexOf(supportLink) < html.indexOf('class="help-search"'));
   assert.match(html, /Search help &amp; guides/);
   for (const guide of guides) assert.ok(html.includes(guide.title), guide.title);
@@ -23,7 +23,7 @@ test('account support does not become merchant shopper support or self-service r
   assert.match(html, /Customer payments remain disabled pending real-store activation and acceptance testing/);
   assert.match(html, /Tokens are expiring and single-use, submitted through POST only/);
   assert.match(html, /Password reset revokes sessions and does not sign you in/);
-  assert.ok(guides.every(guide => !guide.text.includes('main@mulchcheckout.com')));
+  assert.ok(guides.every(guide => !guide.text.includes('support@mulchcheckout.com') && !guide.text.includes('main@mulchcheckout.com')));
   assert.doesNotMatch(html, /self-service refunds|customer self-refunds/);
 });
 

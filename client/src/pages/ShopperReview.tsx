@@ -235,7 +235,7 @@ export function ShopperReview({ storeId, shopDomain = '', csrf, api, showConnect
             <button className="button" disabled={releaseBusy || !releaseConfirmed || !status.schemaReady} onClick={() => { void releaseStaleAttempt(); }}>Release stale attempt lock</button>
           </div>
         </section>
-      </> : <p>Mulch must review this store’s catalog, shipping and payment setup before activation. <a href={`mailto:main@mulchcheckout.com?subject=${encodeURIComponent(`Checkout review for ${shopDomain || storeId}`)}`}>Contact Mulch for store review</a>.</p>}
+      </> : <p>Mulch must review this store’s catalog, shipping and payment setup before activation. <a href={`mailto:support@mulchcheckout.com?subject=${encodeURIComponent(`Checkout review for ${shopDomain || storeId}`)}`}>Contact Mulch for store review</a>.</p>}
     </>}
   </Panel>;
 }
